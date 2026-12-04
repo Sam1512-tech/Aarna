@@ -267,14 +267,24 @@ exchange counterpart of `return_received` — deliberately says nothing about a
 refund, and makes no promise of a separate "shipped" message (Delhivery sends its
 own shipping updates).
 
-**Status:** created in Interakt Dec 4, 2026 — see the status note at the bottom
-for whether Meta has approved it yet. Until a template is Approved, a send for it
+**Status:** created and submitted in Interakt on Dec 4, 2026 (Utility, English,
+no buttons, the body/footer/samples above) — see the status note at the bottom for
+whether Meta has approved it yet. Until a template is Approved, a send for it
 fails (a failed `message_log` row + a `[whatsapp] send failed` log line); the
 customer simply gets no message, exactly as they would for any unapproved template.
 
 ---
 
-## Status — all 8 submitted (Jul 18)
+## Status — `exchange_received` submitted Dec 4, 2026
+
+`exchange_received` (§9) was created in Interakt and submitted to Meta on
+Dec 4, 2026 (Utility, English, sample values Priya / AARNA-000123). Its review
+status is whatever Interakt → Market → Templates → Active shows — it was
+**Pending** straight after submission. The code that sends it
+(`lib/returns/messages.ts`) is in place, so it starts working the moment it's
+Approved, with no further change.
+
+## Status — the first 8 (Jul 18)
 
 - **All 8 templates created and submitted in Interakt.** `order_placed`,
   `delivered`, `return_received`, `refund_processed`, `return_approved`,
