@@ -46,6 +46,56 @@ export function receivedMessage(
 }
 
 /**
+ * WhatsApp rejects a body variable that contains a newline, a tab or a run of
+ * more than four spaces, and a free-text value an admin typed can contain any
+ * of them (a pasted tracking line, say). Collapses all whitespace to single
+ * spaces, trims, and caps the length so one odd value can't make the whole
+ * message fail to send.
+ */
+export function cleanTemplateVariable(text: string, maxLength = 120): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > maxLength ? `${flat.slice(0, maxLength - 1).trimEnd()}…` : flat;
+}
+
+/**
+ * The "Sent via: …" line of the `exchange_shipped` message — how the
+ * replacement is travelling, in words a customer can use.
+ *
+ *  - A Delhivery shipment gives the waybill so they can track it.
+ *  - A shipment sent some other way (Porter, hand-delivered…) gives the carrier
+ *    the admin typed, plus their tracking reference if they entered one.
+ */
+export function shippedViaText(
+  how: { kind: "delhivery"; awb: string } | { kind: "manual"; carrier: string; reference?: string | null },
+): string {
+  if (how.kind === "delhivery") {
+    return cleanTemplateVariable(`Delhivery · tracking number ${how.awb}`);
+  }
+  const reference = how.reference?.trim();
+  return cleanTemplateVariable(reference ? `${how.carrier} · ${reference}` : how.carrier);
+}
+
+/**
+ * The "your replacement is on its way" WhatsApp, sent the moment an admin
+ * books or records an exchange's replacement shipment. It is the follow-up to
+ * `exchange_received` ("once it's cleared, we'll ship your replacement") — and
+ * for a replacement sent by Porter or in person, the only notice the customer
+ * gets, since Delhivery's own updates only cover parcels it carries.
+ *
+ * `via` is the already-built "Sent via" text (see `shippedViaText`).
+ */
+export function exchangeShippedMessage(v: {
+  firstName: string;
+  orderNumber: string;
+  via: string;
+}): { templateKey: Extract<WhatsappTemplateKey, "exchange_shipped">; bodyValues: string[] } {
+  return {
+    templateKey: "exchange_shipped",
+    bodyValues: [v.firstName, v.orderNumber, v.via],
+  };
+}
+
+/**
  * The outcome sentence that fills `{{4}}` of the `return_qc_failed` template
  * when an item fails inspection.
  *

@@ -23,16 +23,20 @@ customer-comms system owns those, and we don't duplicate them.
 
 **Templates to submit: `order_placed`, `delivered`, `return_received`, `refund_processed`,
 `return_requested`, `return_approved`, `return_rejected`, `return_qc_failed`,
-`exchange_received` (added Dec 4, 2026).**
+`exchange_received`, `exchange_shipped` (both added Dec 4, 2026).**
 
-Deliberately **not** submitting an `exchange_shipped` / `exchange_delivered`
-template. (Earlier this note said it was because outbound swap-shipment tracking
-wasn't built — that is no longer true: `createExchangeShipment` books the
-replacement and `applyExchangeShipmentStatus` tracks it to `exchange_delivered`.)
-The reason now is the same no-duplication rule as for orders: shipped / in
-transit / out for delivery / delivered are **Delhivery's** customer messages, not
-ours. Revisit only if exchange customers turn out not to get Delhivery's updates
-for the replacement parcel.
+`exchange_shipped` (§10) tells an exchange customer their replacement is on its way.
+It exists because most real exchanges (5 of the first 9 shipped) were sent by Porter
+or in person, where **no one** else tells the customer anything — Delhivery's own
+updates only cover parcels Delhivery carries. It fires for Delhivery-booked
+replacements too: it announces our decision ("cleared, shipping"), which
+`exchange_received` promised, not the parcel's progress.
+
+Deliberately **no** `exchange_delivered` template: it could only ever fire for
+Delhivery-booked replacements (a manual shipment has no tracking and never reaches
+"delivered"), and Delhivery sends its own delivered notice. If it's ever wanted, the
+existing approved `delivered` template reads fine for it ("your Aarna order X has
+been delivered") — it only needs wiring, not a new template.
 
 ## Submission notes
 
@@ -280,7 +284,49 @@ as with any unapproved template.)
 
 ---
 
-## Status — all 9 Approved (Dec 4, 2026)
+## 10. `exchange_shipped`  ·  UTILITY · en
+
+**Body**
+```
+Hi {{1}}, your replacement for order *{{2}}* is on its way to you. 🤍
+
+Sent via: {{3}}
+
+We hope this one's a perfect fit. If anything's not right, reach out at hello@shopaarna.in.
+```
+**Footer:** `Aarna by Arpitha Abhishek`
+
+| Var | Meaning | Sample |
+|---|---|---|
+| {{1}} | Customer first name | Priya |
+| {{2}} | Order number | AARNA-000123 |
+| {{3}} | How it's travelling (built by `shippedViaText`) | Delhivery · tracking number 55173410000044 |
+
+`{{3}}` is `Delhivery · tracking number <waybill>` for a Delhivery booking, or the
+carrier the admin typed (plus their tracking reference, if any) for a manual one —
+e.g. `Porter · ORD-9921` or `hand-delivered`. Whitespace is collapsed and the text
+capped at 120 characters (`cleanTemplateVariable`), because WhatsApp rejects a
+variable containing a newline, a tab or a long run of spaces and the carrier is
+admin free text.
+
+**Trigger:** the moment the replacement is booked or recorded —
+`createExchangeShipment` (Delhivery) and `markExchangeShippedManually`
+(Porter / hand-delivered), both in `lib/actions/admin/returns.ts`. It is sent only
+after the shipment is **recorded**: a Delhivery booking whose final database write
+was lost (the reconciliation-alert path) does not announce itself.
+
+**Status:** created and submitted in Interakt on Dec 4, 2026 (Utility, English, no
+buttons) — **Pending** straight after submission. Until it's Approved a send fails
+(a failed `message_log` row + a `[whatsapp] send failed` log line); the admin
+action itself still succeeds and the customer simply gets no message.
+
+---
+
+## Status — all 9 Approved (Dec 4, 2026), plus `exchange_shipped` Pending
+
+A tenth template, `exchange_shipped` (§10), was submitted later the same day and
+was **Pending** when this was written — check Interakt → Market → Templates →
+Active.
 
 `exchange_received` (§9) was created in Interakt and submitted to Meta on
 Dec 4, 2026 (Utility, English, sample values Priya / AARNA-000123), was Pending
