@@ -33,8 +33,9 @@ replacements too: it announces our decision ("cleared, shipping"), which
 `exchange_received` promised, not the parcel's progress.
 
 Deliberately **no** `exchange_delivered` template: it could only ever fire for
-Delhivery-booked replacements (a manual shipment has no tracking and never reaches
-"delivered"), and Delhivery sends its own delivered notice. If it's ever wanted, the
+Delhivery-booked replacements (a manual shipment has no tracking, so nothing marks it
+delivered on its own — an admin does that with the "Replacement arrived?" button on
+`/studio/returns`, which sends no message), and Delhivery sends its own delivered notice. If it's ever wanted, the
 existing approved `delivered` template reads fine for it ("your Aarna order X has
 been delivered") — it only needs wiring, not a new template.
 

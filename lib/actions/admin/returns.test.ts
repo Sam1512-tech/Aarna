@@ -32,6 +32,7 @@ const h = vi.hoisted(() => {
     fetchWaybill: vi.fn(async () => "WB-REQUESTED"),
     createShipment: vi.fn(async (..._args: unknown[]) => ({ waybill: "AWB-EXC-1" })),
     alertAdmin: vi.fn(async (_input: unknown) => {}),
+    requireAdmin: vi.fn(async () => ({ id: "admin-1" })),
     state: {
       selectQueue: [] as unknown[][],
       /** Results handed out one per db.update() call, before falling back to updateResult. */
@@ -39,15 +40,22 @@ const h = vi.hoisted(() => {
       updateResult: [] as unknown[],
       txSelectQueue: [] as unknown[][],
       txUpdateResult: [] as unknown[],
+      /** How many times the code reached for db.update(). */
+      updateCalls: 0,
+      /** The WHERE condition of each db.update(), in order. */
+      updateWheres: [] as unknown[],
     },
   };
 });
 
+// and / eq / like return descriptions of themselves so a test can read back
+// which conditions a write was actually guarded by.
 vi.mock("drizzle-orm", () => ({
-  and: () => ({}),
+  and: (...conditions: unknown[]) => ({ and: conditions }),
   desc: () => ({}),
-  eq: () => ({}),
+  eq: (col: unknown, val: unknown) => ({ eq: [col, val] }),
   isNull: () => ({}),
+  like: (col: unknown, pattern: unknown) => ({ like: [col, pattern] }),
   notInArray: () => ({}),
   sql: Object.assign(() => ({}), {}),
 }));
@@ -57,8 +65,18 @@ vi.mock("@/lib/db", () => {
   const schema = new Proxy({}, { get: (_t, p) => (p === "then" ? undefined : table()) });
   const db = {
     select: () => h.chain(() => h.state.selectQueue.shift() ?? []),
-    update: () =>
-      h.chain(() => (h.state.updateQueue.length ? h.state.updateQueue.shift() : h.state.updateResult)),
+    update: () => {
+      h.state.updateCalls++;
+      const c = h.chain(() =>
+        h.state.updateQueue.length ? h.state.updateQueue.shift() : h.state.updateResult,
+      );
+      // remember what each write was guarded by
+      c.where = (condition: unknown) => {
+        h.state.updateWheres.push(condition);
+        return c;
+      };
+      return c;
+    },
     transaction: async (cb: (tx: unknown) => unknown) =>
       cb({
         select: () => h.chain(() => h.state.txSelectQueue.shift() ?? []),
@@ -67,7 +85,7 @@ vi.mock("@/lib/db", () => {
   };
   return { db, schema };
 });
-vi.mock("@/lib/actions/auth", () => ({ requireAdmin: async () => ({ id: "admin-1" }) }));
+vi.mock("@/lib/actions/auth", () => ({ requireAdmin: h.requireAdmin }));
 vi.mock("@/lib/delhivery", () => ({
   requestReversePickup: async () => ({ waybill: "AWB-TEST" }),
   fetchWaybill: h.fetchWaybill,
@@ -91,6 +109,7 @@ vi.mock("@/lib/security/alert-admin", () => ({ alertAdminSuspiciousActivity: h.a
 
 import {
   createExchangeShipment,
+  markExchangeDeliveredManually,
   markExchangeShippedManually,
   markReturnQc,
   updateReturnStatus,
@@ -164,6 +183,9 @@ beforeEach(() => {
   h.createShipment.mockClear();
   h.alertAdmin.mockClear();
   h.state.updateQueue = [];
+  h.state.updateCalls = 0;
+  h.state.updateWheres = [];
+  h.requireAdmin.mockClear();
 });
 
 describe("marking a request 'received'", () => {
@@ -382,5 +404,87 @@ describe("recording a replacement sent some other way", () => {
       /already exists/,
     );
     expect(h.notifyWhatsApp).not.toHaveBeenCalled();
+  });
+});
+
+// ── closing out a replacement that was sent by hand ─────────────────────────
+
+const deliveredRow = (over: Record<string, unknown> = {}) => ({
+  status: "exchange_shipped",
+  type: "exchange",
+  outboundAwb: "MANUAL:Porter · ORD-9921",
+  ...over,
+});
+
+describe("marking a hand-delivered replacement as delivered", () => {
+  it("marks it delivered, and tells nobody — no message, no stock change, no Delhivery", async () => {
+    h.state.selectQueue = [[deliveredRow()]];
+    h.state.updateResult = [{ id: "ret-1" }];
+    await expect(markExchangeDeliveredManually("ret-1")).resolves.toEqual({ id: "ret-1" });
+    expect(h.state.updateCalls).toBe(1);
+    expect(h.notifyWhatsApp).not.toHaveBeenCalled();
+    expect(h.applyStockMovement).not.toHaveBeenCalled();
+    expect(h.createShipment).not.toHaveBeenCalled();
+  });
+
+  it("works for a hand-delivered one with no tracking reference", async () => {
+    h.state.selectQueue = [[deliveredRow({ outboundAwb: "MANUAL:hand-delivered" })]];
+    h.state.updateResult = [{ id: "ret-1" }];
+    await expect(markExchangeDeliveredManually("ret-1")).resolves.toBeTruthy();
+  });
+
+  it("refuses a replacement Delhivery is carrying — its tracking closes that one", async () => {
+    h.state.selectQueue = [[deliveredRow({ outboundAwb: "55173410000044" })]];
+    await expect(markExchangeDeliveredManually("ret-1")).rejects.toThrow(/Delhivery/);
+    expect(h.state.updateCalls).toBe(0);
+  });
+
+  it("refuses one that hasn't been shipped yet", async () => {
+    h.state.selectQueue = [[deliveredRow({ status: "refunded", outboundAwb: null })]];
+    await expect(markExchangeDeliveredManually("ret-1")).rejects.toThrow(/shipped first/);
+    expect(h.state.updateCalls).toBe(0);
+  });
+
+  it("refuses one already marked delivered", async () => {
+    h.state.selectQueue = [[deliveredRow({ status: "exchange_delivered" })]];
+    await expect(markExchangeDeliveredManually("ret-1")).rejects.toThrow(/already marked delivered/);
+    expect(h.state.updateCalls).toBe(0);
+  });
+
+  it("refuses a plain return", async () => {
+    h.state.selectQueue = [[deliveredRow({ type: "return" })]];
+    await expect(markExchangeDeliveredManually("ret-1")).rejects.toThrow(/Only exchanges/);
+    expect(h.state.updateCalls).toBe(0);
+  });
+
+  it("refuses a return that doesn't exist", async () => {
+    h.state.selectQueue = [[]];
+    await expect(markExchangeDeliveredManually("nope")).rejects.toThrow(/not found/);
+    expect(h.state.updateCalls).toBe(0);
+  });
+
+  it("reports a lost race instead of claiming success (changed between the read and the write)", async () => {
+    h.state.selectQueue = [[deliveredRow()]];
+    h.state.updateResult = []; // the conditional write matched no row
+    await expect(markExchangeDeliveredManually("ret-1")).rejects.toThrow(/status changed/);
+  });
+
+  it("only lets the write land on a request that is still shipped AND still manual", async () => {
+    h.state.selectQueue = [[deliveredRow()]];
+    h.state.updateResult = [{ id: "ret-1" }];
+    await markExchangeDeliveredManually("ret-1");
+    const where = JSON.stringify(h.state.updateWheres[0]);
+    // still "exchange_shipped" — so a request that changed meanwhile is left alone…
+    expect(where).toContain('{"eq":["col:status","exchange_shipped"]}');
+    // …and still carrying a hand-recorded reference — so a Delhivery waybill never matches
+    expect(where).toContain('{"like":["col:outboundAwb","MANUAL:%"]}');
+  });
+
+  it("checks the caller is an admin before reading or writing anything", async () => {
+    h.requireAdmin.mockRejectedValueOnce(new Error("Unauthorized — admin access required"));
+    h.state.selectQueue = [[deliveredRow()]];
+    await expect(markExchangeDeliveredManually("ret-1")).rejects.toThrow(/Unauthorized/);
+    expect(h.state.updateCalls).toBe(0);
+    expect(h.state.selectQueue).toHaveLength(1); // never even read the return
   });
 });

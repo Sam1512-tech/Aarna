@@ -1,8 +1,9 @@
-import { and, eq, isNotNull } from "drizzle-orm";
+import { and, eq, isNotNull, notLike } from "drizzle-orm";
 import { after } from "next/server";
 import { db, schema } from "@/lib/db";
 import { mapDelhiveryStatus, trackShipment } from "@/lib/delhivery";
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
+import { isManualShipmentRef, MANUAL_SHIPMENT_LIKE } from "@/lib/returns/manual-shipment";
 
 const { returns } = schema;
 
@@ -120,11 +121,26 @@ export async function syncInFlightExchangeShipmentStatuses(): Promise<{
     .select({ outboundAwb: returns.outboundAwb })
     .from(returns)
     .where(
-      and(eq(returns.status, "exchange_shipped"), isNotNull(returns.outboundAwb)),
+      and(
+        eq(returns.status, "exchange_shipped"),
+        isNotNull(returns.outboundAwb),
+        // A replacement recorded by hand (markExchangeShippedManually — handed
+        // to Porter, or delivered in person) holds a `MANUAL:…` reference, not
+        // a Delhivery waybill. Delhivery has no record of it (it answers "Data
+        // does not exists for provided Waybill(s)", which the loop below skips
+        // silently), so without this every such exchange cost a wasted
+        // tracking call every 5 minutes, forever, and learned nothing. Same
+        // exclusion the order sweep (syncInFlightShipmentStatuses) has.
+        notLike(returns.outboundAwb, MANUAL_SHIPMENT_LIKE),
+      ),
     );
 
+  // The SQL above already guarantees both of these; the filter narrows the TS
+  // type from `string | null` to `string` and keeps a manual reference out of
+  // the loop even if the query is ever changed.
   const withAwb = inFlight.filter(
-    (r): r is { outboundAwb: string } => r.outboundAwb !== null,
+    (r): r is { outboundAwb: string } =>
+      r.outboundAwb !== null && !isManualShipmentRef(r.outboundAwb),
   );
 
   let updated = 0;

@@ -131,8 +131,9 @@ export function ReturnStatusSelect({
 
   // Terminal (or automation-only) states — "refunded"/"refund_pending" are
   // only reachable via ReturnQcPanel, "exchange_shipped"/"exchange_delivered"
-  // only via createExchangeShipment and the Delhivery status sync, and a
-  // rejected request isn't reopened from here. Show a fixed pill instead of
+  // only via createExchangeShipment / markExchangeShippedManually and the
+  // Delhivery status sync (or markExchangeDeliveredManually for a replacement
+  // recorded by hand), and a rejected request isn't reopened from here. Show a fixed pill instead of
   // a dropdown that implies more transitions are possible.
   if (
     current === "refund_pending" ||

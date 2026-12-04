@@ -13,6 +13,8 @@ import { ReturnQcTrigger } from "@/components/admin/return-qc-trigger";
 import { RecordExternalRefundTrigger } from "@/components/admin/record-external-refund-trigger";
 import { ShipExchangeTrigger } from "@/components/admin/ship-exchange-trigger";
 import { ShipExchangeManuallyTrigger } from "@/components/admin/ship-exchange-manually-trigger";
+import { MarkExchangeDeliveredTrigger } from "@/components/admin/mark-exchange-delivered-trigger";
+import { isManualShipmentRef } from "@/lib/returns/manual-shipment";
 import { RecordCodRefundTrigger } from "@/components/admin/record-cod-refund-trigger";
 import { REJECT_REASONS } from "@/lib/returns/reject-reasons";
 import { getAdminReturns } from "@/lib/actions/admin/returns";
@@ -395,6 +397,12 @@ export default async function AdminReturnsPage({
                         </Link>
                       )}
                     </div>
+                  ) : null}
+
+                  {r.type === "exchange" &&
+                  r.status === "exchange_shipped" &&
+                  isManualShipmentRef(r.outboundAwb) ? (
+                    <MarkExchangeDeliveredTrigger returnId={r.id} />
                   ) : null}
 
                   {/* Meta footer */}
