@@ -114,7 +114,38 @@ Our team is inspecting it now, and your refund of ₹{{3}} will be initiated sho
 | {{2}} | Order number | AARNA-000123 |
 | {{3}} | Refund amount (₹) | 4,999 |
 
-**Trigger:** admin marks a return `received` (returns flow).
+**Trigger:** admin marks a **return** `received` (`updateReturnStatus`).
+
+**Not sent for exchanges (fixed Dec 4, 2026).** This template's text is fixed by
+Meta and is about a *return* and a *refund* ("we've received your return… your
+refund of ₹X will be initiated shortly"), so sending it when an exchange reached
+`received` told a customer who asked for a swap that money was coming. The send
+is now gated by `shouldSendReturnReceivedMessage()` (`lib/returns/messages.ts`);
+an exchange gets **no** message at this step. (Requested / approved / rejected
+already pass `{{2}}` = `return` or `exchange`, so those were always fine.)
+
+### Not yet created: `exchange_received`
+
+The right message for this moment, if wanted, needs a **new template** (Meta
+won't let an approved one be reworded). Draft to submit in Interakt — UTILITY,
+`en`, footer `Aarna by Arpitha Abhishek`:
+
+```
+Hi {{1}}, we've received the item you sent back for your exchange on order *{{2}}*. 🤍
+
+Our team is inspecting it now. If everything looks good, we'll ship your replacement and let you know once it's on its way.
+```
+
+| Var | Meaning | Sample |
+|---|---|---|
+| {{1}} | Customer first name | Priya |
+| {{2}} | Order number | AARNA-000123 |
+
+Once it shows **Approved**, wiring it up is a few lines: add `"exchange_received"`
+to `WhatsappTemplateKey` (`lib/whatsapp/index.ts`) and send it from the
+`received` branch of `updateReturnStatus` for `type === "exchange"`. Deliberately
+**not** wired before it's approved — an unapproved template fails the send and
+leaves a failed `message_log` row each time.
 
 ---
 
