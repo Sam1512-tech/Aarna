@@ -21,6 +21,7 @@ const h = vi.hoisted(() => {
     }
     c.then = (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) =>
       Promise.resolve(result()).then(res, rej);
+    c.catch = (rej: (e: unknown) => unknown) => Promise.resolve(result()).catch(rej);
     return c;
   }
   return {
@@ -28,8 +29,13 @@ const h = vi.hoisted(() => {
     notifyWhatsApp: vi.fn(async (_input: unknown) => {}),
     createRefund: vi.fn(async (..._args: unknown[]) => ({ id: "rfnd_test" })),
     applyStockMovement: vi.fn(async (..._args: unknown[]) => {}),
+    fetchWaybill: vi.fn(async () => "WB-REQUESTED"),
+    createShipment: vi.fn(async (..._args: unknown[]) => ({ waybill: "AWB-EXC-1" })),
+    alertAdmin: vi.fn(async (_input: unknown) => {}),
     state: {
       selectQueue: [] as unknown[][],
+      /** Results handed out one per db.update() call, before falling back to updateResult. */
+      updateQueue: [] as unknown[][],
       updateResult: [] as unknown[],
       txSelectQueue: [] as unknown[][],
       txUpdateResult: [] as unknown[],
@@ -51,7 +57,8 @@ vi.mock("@/lib/db", () => {
   const schema = new Proxy({}, { get: (_t, p) => (p === "then" ? undefined : table()) });
   const db = {
     select: () => h.chain(() => h.state.selectQueue.shift() ?? []),
-    update: () => h.chain(() => h.state.updateResult),
+    update: () =>
+      h.chain(() => (h.state.updateQueue.length ? h.state.updateQueue.shift() : h.state.updateResult)),
     transaction: async (cb: (tx: unknown) => unknown) =>
       cb({
         select: () => h.chain(() => h.state.txSelectQueue.shift() ?? []),
@@ -63,8 +70,8 @@ vi.mock("@/lib/db", () => {
 vi.mock("@/lib/actions/auth", () => ({ requireAdmin: async () => ({ id: "admin-1" }) }));
 vi.mock("@/lib/delhivery", () => ({
   requestReversePickup: async () => ({ waybill: "AWB-TEST" }),
-  fetchWaybill: vi.fn(),
-  createShipment: vi.fn(),
+  fetchWaybill: h.fetchWaybill,
+  createShipment: h.createShipment,
 }));
 vi.mock("@/lib/razorpay", () => ({
   createRefund: h.createRefund,
@@ -80,9 +87,14 @@ vi.mock("@/lib/whatsapp/notify", async (orig) => ({
   notifyWhatsApp: h.notifyWhatsApp,
 }));
 vi.mock("@/lib/audit/log-admin-action", () => ({ logAdminAction: vi.fn() }));
-vi.mock("@/lib/security/alert-admin", () => ({ alertAdminSuspiciousActivity: vi.fn() }));
+vi.mock("@/lib/security/alert-admin", () => ({ alertAdminSuspiciousActivity: h.alertAdmin }));
 
-import { markReturnQc, updateReturnStatus } from "./returns";
+import {
+  createExchangeShipment,
+  markExchangeShippedManually,
+  markReturnQc,
+  updateReturnStatus,
+} from "./returns";
 
 const ADDRESS = {
   fullName: "Priya Sharma",
@@ -149,6 +161,9 @@ beforeEach(() => {
   h.notifyWhatsApp.mockClear();
   h.createRefund.mockClear();
   h.applyStockMovement.mockClear();
+  h.createShipment.mockClear();
+  h.alertAdmin.mockClear();
+  h.state.updateQueue = [];
 });
 
 describe("marking a request 'received'", () => {
@@ -238,5 +253,134 @@ describe("QC passes", () => {
       "AARNA-000123",
       "5–7 business days",
     ]);
+  });
+});
+
+// ── the "your replacement is on its way" message ────────────────────────────
+
+const shipRow = (over: Record<string, unknown> = {}) => ({
+  status: "refunded",
+  type: "exchange",
+  outboundAwb: null,
+  desiredVariantId: "variant-2",
+  orderId: "order-1",
+  orderNumber: "AARNA-000123",
+  phone: "9999999999",
+  whatsappOptIn: true,
+  quantity: 1,
+  shippingAddress: ADDRESS,
+  total: 250000,
+  ...over,
+});
+
+/** A passed exchange with the replacement in stock, ready to ship. */
+function givenShippableExchange(row = shipRow()) {
+  h.state.selectQueue = [[row], [{ stock: 5, weightGrams: null }]];
+}
+
+describe("booking the replacement through Delhivery", () => {
+  it("tells the customer, with the tracking number Delhivery confirmed", async () => {
+    givenShippableExchange();
+    // claim succeeds, then the final conditional write returns the saved row
+    h.state.updateQueue = [[{ id: "ret-1" }], [{ id: "ret-1", outboundAwb: "AWB-EXC-1" }]];
+    await createExchangeShipment("ret-1");
+    expect(sentTemplates()).toEqual(["exchange_shipped"]);
+    expect(sentWith("exchange_shipped")?.bodyValues).toEqual([
+      "Priya",
+      "AARNA-000123",
+      "Delhivery · tracking number AWB-EXC-1",
+    ]);
+  });
+
+  it("uses the waybill Delhivery confirmed, not the one we asked for", async () => {
+    givenShippableExchange();
+    h.state.updateQueue = [[{ id: "ret-1" }], [{ id: "ret-1", outboundAwb: "AWB-CONFIRMED" }]];
+    h.fetchWaybill.mockResolvedValueOnce("WB-ASKED-FOR");
+    h.createShipment.mockResolvedValueOnce({ waybill: "AWB-CONFIRMED" });
+    await createExchangeShipment("ret-1");
+    expect(sentWith("exchange_shipped")?.bodyValues[2]).toBe(
+      "Delhivery · tracking number AWB-CONFIRMED",
+    );
+  });
+
+  it("does NOT announce a shipment that was booked but never recorded", async () => {
+    givenShippableExchange();
+    // the claim worked, but the return changed state mid-request so the final write matched nothing
+    h.state.updateQueue = [[{ id: "ret-1" }], []];
+    await expect(createExchangeShipment("ret-1")).rejects.toThrow();
+    expect(h.createShipment).toHaveBeenCalledTimes(1);
+    expect(h.alertAdmin).toHaveBeenCalledTimes(1);
+    expect(h.notifyWhatsApp).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing when Delhivery rejects the booking", async () => {
+    givenShippableExchange();
+    h.state.updateQueue = [[{ id: "ret-1" }], [{ id: "ret-1" }]];
+    h.createShipment.mockRejectedValueOnce(new Error("Delhivery: bad pincode"));
+    await expect(createExchangeShipment("ret-1")).rejects.toThrow("bad pincode");
+    expect(h.notifyWhatsApp).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing for a return that isn't an exchange", async () => {
+    givenShippableExchange(shipRow({ type: "return" }));
+    await expect(createExchangeShipment("ret-1")).rejects.toThrow(/Only exchanges/);
+    expect(h.createShipment).not.toHaveBeenCalled();
+    expect(h.notifyWhatsApp).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing when QC hasn't passed yet", async () => {
+    givenShippableExchange(shipRow({ status: "received" }));
+    await expect(createExchangeShipment("ret-1")).rejects.toThrow(/QC must pass/);
+    expect(h.notifyWhatsApp).not.toHaveBeenCalled();
+  });
+});
+
+describe("recording a replacement sent some other way", () => {
+  it("tells the customer the carrier and their tracking reference", async () => {
+    givenShippableExchange();
+    h.state.updateResult = [{ id: "ret-1", outboundAwb: "MANUAL:Porter · ORD-9921" }];
+    await markExchangeShippedManually("ret-1", { carrier: "Porter", trackingReference: "ORD-9921" });
+    expect(sentWith("exchange_shipped")?.bodyValues).toEqual([
+      "Priya",
+      "AARNA-000123",
+      "Porter · ORD-9921",
+    ]);
+    // no Delhivery involved
+    expect(h.createShipment).not.toHaveBeenCalled();
+  });
+
+  it("tells the customer just the carrier when there is no reference (hand-delivered)", async () => {
+    givenShippableExchange();
+    h.state.updateResult = [{ id: "ret-1", outboundAwb: "MANUAL:hand-delivered" }];
+    await markExchangeShippedManually("ret-1", { carrier: "hand-delivered" });
+    expect(sentWith("exchange_shipped")?.bodyValues[2]).toBe("hand-delivered");
+  });
+
+  it("cleans up what the admin typed so WhatsApp accepts it", async () => {
+    givenShippableExchange();
+    h.state.updateResult = [{ id: "ret-1", outboundAwb: "MANUAL:x" }];
+    await markExchangeShippedManually("ret-1", {
+      carrier: "Porter\nExpress",
+      trackingReference: "AB\t12    34",
+    });
+    const via = sentWith("exchange_shipped")?.bodyValues[2] ?? "";
+    expect(via).toBe("Porter Express · AB 12 34");
+  });
+
+  it("sends nothing when the request lost the race (status changed meanwhile)", async () => {
+    givenShippableExchange();
+    h.state.updateResult = []; // the conditional write matched no row
+    await expect(markExchangeShippedManually("ret-1", { carrier: "Porter" })).rejects.toThrow(
+      /status changed/,
+    );
+    expect(h.notifyWhatsApp).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing when a shipment already exists", async () => {
+    givenShippableExchange(shipRow({ outboundAwb: "AWB-OLD" }));
+    await expect(markExchangeShippedManually("ret-1", { carrier: "Porter" })).rejects.toThrow(
+      /already exists/,
+    );
+    expect(h.notifyWhatsApp).not.toHaveBeenCalled();
   });
 });

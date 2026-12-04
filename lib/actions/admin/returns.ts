@@ -9,7 +9,12 @@ import { createRefund, razorpayApiErrorDetail } from "@/lib/razorpay";
 import { insertCodRefundCreditNote, sumRetainedReturnFees } from "@/lib/db/queries/orders";
 import { applyStockMovement } from "@/lib/db/queries/inventory";
 import { orderRefundStatus } from "@/lib/returns/shipping-fee";
-import { qcFailedOutcomeLine, receivedMessage } from "@/lib/returns/messages";
+import {
+  exchangeShippedMessage,
+  qcFailedOutcomeLine,
+  receivedMessage,
+  shippedViaText,
+} from "@/lib/returns/messages";
 import {
   notifyWhatsApp,
   firstNameFromAddress,
@@ -944,6 +949,8 @@ export async function createExchangeShipment(returnId: string) {
       desiredVariantId: returns.desiredVariantId,
       orderId: orders.id,
       orderNumber: orders.orderNumber,
+      phone: orders.phone,
+      whatsappOptIn: orders.whatsappOptIn,
       quantity: orderItems.quantity,
       shippingAddress: orders.shippingAddress,
       total: orders.total,
@@ -1098,6 +1105,22 @@ export async function createExchangeShipment(returnId: string) {
       );
     });
 
+    // The replacement is booked and recorded — tell the customer. Sent only
+    // from here, after the conditional write above succeeded, so a shipment
+    // that was booked but not recorded (the reconciliation-alert path) never
+    // announces itself. notifyWhatsApp never throws, so this can't turn a
+    // recorded shipment into a failed action.
+    await notifyWhatsApp({
+      orderId: row.orderId,
+      phone: row.phone,
+      whatsappOptIn: row.whatsappOptIn,
+      ...exchangeShippedMessage({
+        firstName: firstNameFromAddress(row.shippingAddress),
+        orderNumber: row.orderNumber,
+        via: shippedViaText({ kind: "delhivery", awb: waybill }),
+      }),
+    });
+
     revalidatePath("/studio/returns");
     revalidatePath("/account/returns");
 
@@ -1166,7 +1189,11 @@ export async function markExchangeShippedManually(
       type: returns.type,
       outboundAwb: returns.outboundAwb,
       desiredVariantId: returns.desiredVariantId,
+      orderId: orders.id,
       orderNumber: orders.orderNumber,
+      phone: orders.phone,
+      whatsappOptIn: orders.whatsappOptIn,
+      shippingAddress: orders.shippingAddress,
       quantity: orderItems.quantity,
     })
     .from(returns)
@@ -1245,6 +1272,24 @@ export async function markExchangeShippedManually(
       `[returns] stock decrement for manual exchange shipment failed (return ${returnId}, variant ${row.desiredVariantId}):`,
       err,
     );
+  });
+
+  // For a replacement sent by Porter or in person nobody else tells the customer
+  // it's on its way — Delhivery's updates only cover parcels Delhivery carries —
+  // so this message is the only notice they get.
+  await notifyWhatsApp({
+    orderId: row.orderId,
+    phone: row.phone,
+    whatsappOptIn: row.whatsappOptIn,
+    ...exchangeShippedMessage({
+      firstName: firstNameFromAddress(row.shippingAddress),
+      orderNumber: row.orderNumber,
+      via: shippedViaText({
+        kind: "manual",
+        carrier,
+        reference: input.trackingReference,
+      }),
+    }),
   });
 
   revalidatePath("/studio/returns");

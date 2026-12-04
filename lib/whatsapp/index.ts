@@ -8,7 +8,7 @@
 // Templates (all need Meta approval, 1–7 day cycle):
 //   order_placed, delivered, return_received, refund_processed,
 //   return_requested, return_approved, return_rejected, return_qc_failed,
-//   exchange_received
+//   exchange_received, exchange_shipped
 
 import crypto from "node:crypto";
 
@@ -21,7 +21,8 @@ export type WhatsappTemplateKey =
   | "return_approved"
   | "return_rejected"
   | "return_qc_failed"
-  | "exchange_received";
+  | "exchange_received"
+  | "exchange_shipped";
 
 const DEFAULT_BASE = "https://api.interakt.ai/v1/public";
 
