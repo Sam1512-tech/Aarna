@@ -25,9 +25,14 @@ customer-comms system owns those, and we don't duplicate them.
 `return_requested`, `return_approved`, `return_rejected`, `return_qc_failed`,
 `exchange_received` (added Dec 4, 2026).**
 
-Deliberately **not** submitting an `exchange_shipped` template yet — there's no
-outbound swap-shipment tracking built (see CLAUDE.md's known gaps), so there's
-no trigger point to fire it from. Revisit once that's built.
+Deliberately **not** submitting an `exchange_shipped` / `exchange_delivered`
+template. (Earlier this note said it was because outbound swap-shipment tracking
+wasn't built — that is no longer true: `createExchangeShipment` books the
+replacement and `applyExchangeShipmentStatus` tracks it to `exchange_delivered`.)
+The reason now is the same no-duplication rule as for orders: shipped / in
+transit / out for delivery / delivered are **Delhivery's** customer messages, not
+ours. Revisit only if exchange customers turn out not to get Delhivery's updates
+for the replacement parcel.
 
 ## Submission notes
 
@@ -268,21 +273,21 @@ refund, and makes no promise of a separate "shipped" message (Delhivery sends it
 own shipping updates).
 
 **Status:** created and submitted in Interakt on Dec 4, 2026 (Utility, English,
-no buttons, the body/footer/samples above) — see the status note at the bottom for
-whether Meta has approved it yet. Until a template is Approved, a send for it
-fails (a failed `message_log` row + a `[whatsapp] send failed` log line); the
-customer simply gets no message, exactly as they would for any unapproved template.
+no buttons, the body/footer/samples above) and **Approved by Meta the same day**.
+(Had it not been approved, a send for it would fail — a failed `message_log` row +
+a `[whatsapp] send failed` log line — and the customer would simply get no message,
+as with any unapproved template.)
 
 ---
 
-## Status — `exchange_received` submitted Dec 4, 2026
+## Status — all 9 Approved (Dec 4, 2026)
 
 `exchange_received` (§9) was created in Interakt and submitted to Meta on
-Dec 4, 2026 (Utility, English, sample values Priya / AARNA-000123). Its review
-status is whatever Interakt → Market → Templates → Active shows — it was
-**Pending** straight after submission. The code that sends it
-(`lib/returns/messages.ts`) is in place, so it starts working the moment it's
-Approved, with no further change.
+Dec 4, 2026 (Utility, English, sample values Priya / AARNA-000123), was Pending
+for a while, and was **Approved** later that day. At that point every one of the
+9 templates showed Approved in Interakt → Market → Templates → Active. The live
+wording of `return_requested`, `return_approved`, `return_rejected` and
+`return_qc_failed` was re-read in Interakt on the same day and matches this doc.
 
 ## Status — the first 8 (Jul 18)
 
