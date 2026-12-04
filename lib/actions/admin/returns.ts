@@ -9,6 +9,7 @@ import { createRefund, razorpayApiErrorDetail } from "@/lib/razorpay";
 import { insertCodRefundCreditNote, sumRetainedReturnFees } from "@/lib/db/queries/orders";
 import { applyStockMovement } from "@/lib/db/queries/inventory";
 import { orderRefundStatus } from "@/lib/returns/shipping-fee";
+import { qcFailedOutcomeLine, receivedMessage } from "@/lib/returns/messages";
 import {
   notifyWhatsApp,
   firstNameFromAddress,
@@ -311,18 +312,21 @@ export async function updateReturnStatus(
   }
 
   if (status === "received" && row.status !== "received") {
+    // A different template per kind of request: `return_received` promises a
+    // refund in its fixed Meta-approved text, which is wrong for an exchange —
+    // those get `exchange_received` instead. See lib/returns/messages.ts.
+    //
     // Refund amount may not be set yet — fall back to the returned item's total.
     const refundBasis = row.refundAmount ?? row.lineTotal;
     await notifyWhatsApp({
       orderId: row.orderId,
       phone: row.phone,
       whatsappOptIn: row.whatsappOptIn,
-      templateKey: "return_received",
-      bodyValues: [
-        firstNameFromAddress(row.shippingAddress),
-        row.orderNumber,
-        rupees(refundBasis),
-      ],
+      ...receivedMessage(row.type, {
+        firstName: firstNameFromAddress(row.shippingAddress),
+        orderNumber: row.orderNumber,
+        refundText: rupees(refundBasis),
+      }),
     });
   }
 
@@ -563,10 +567,9 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
   if (input.outcome === "fail") {
     // Covers both a partial refund and a full deduction — previously a full
     // deduction (finalRefund 0) sent no WhatsApp message at all.
-    const refundLine =
-      finalRefund > 0
-        ? `A refund of ₹${rupees(finalRefund)} has been processed to your original payment method.`
-        : "No refund could be issued for this item.";
+    // Wording depends on return vs. exchange — an exchange customer never
+    // asked for a refund, so it must not be framed around one.
+    const refundLine = qcFailedOutcomeLine(row.type, finalRefund, rupees(finalRefund));
     await notifyWhatsApp({
       orderId: row.orderId,
       phone: row.phone,
