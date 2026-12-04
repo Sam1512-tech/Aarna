@@ -1,6 +1,6 @@
 "use server";
 
-import { and, desc, eq, isNull, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, like, notInArray, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { db, schema } from "@/lib/db";
 import { requireAdmin } from "@/lib/actions/auth";
@@ -9,6 +9,11 @@ import { createRefund, razorpayApiErrorDetail } from "@/lib/razorpay";
 import { insertCodRefundCreditNote, sumRetainedReturnFees } from "@/lib/db/queries/orders";
 import { applyStockMovement } from "@/lib/db/queries/inventory";
 import { orderRefundStatus } from "@/lib/returns/shipping-fee";
+import {
+  isManualShipmentRef,
+  MANUAL_SHIPMENT_LIKE,
+  MANUAL_SHIPMENT_PREFIX,
+} from "@/lib/returns/manual-shipment";
 import {
   exchangeShippedMessage,
   qcFailedOutcomeLine,
@@ -32,7 +37,8 @@ const { returns, orderItems, orders, orderRefundEvents, productVariants, product
 
 // Statuses updateReturnStatus will actually accept — "refunded" (only via
 // markReturnQc) and "exchange_shipped"/"exchange_delivered" (only via
-// createExchangeShipment / the Delhivery status sync) are deliberately
+// createExchangeShipment / markExchangeShippedManually / the Delhivery status
+// sync / markExchangeDeliveredManually) are deliberately
 // excluded so an admin can't set them without the real side effect behind
 // each actually happening.
 const RETURN_STATUSES = [
@@ -1157,10 +1163,10 @@ export async function createExchangeShipment(returnId: string) {
 
 // A manually-recorded outbound reference is stored in the same outboundAwb
 // column a real Delhivery waybill uses (no schema change — same pragmatic
-// reuse this table already does for codRefundReference), tagged with this
-// prefix so the admin UI can tell the two apart and never render a
-// Delhivery tracking link for a shipment Delhivery never actually booked.
-const MANUAL_SHIPMENT_PREFIX = "MANUAL:";
+// reuse this table already does for codRefundReference), tagged with
+// MANUAL_SHIPMENT_PREFIX (lib/returns/manual-shipment.ts) so the admin UI can
+// tell the two apart and never render a Delhivery tracking link for a
+// shipment Delhivery never actually booked, and the tracking sweep skips it.
 
 /**
  * Records an exchange's replacement as shipped by some means outside
@@ -1298,6 +1304,85 @@ export async function markExchangeShippedManually(
   await logAdminAction(admin.id, "return.ship_exchange_manual", "return", returnId, {
     carrier,
     trackingReference: input.trackingReference,
+  });
+
+  return updated;
+}
+
+/**
+ * Marks a manually-shipped exchange's replacement as delivered.
+ *
+ * A replacement sent by Delhivery reaches "exchange_delivered" by itself — the
+ * Delhivery status webhook and the 5-minute tracking sweep both move it
+ * (applyExchangeShipmentStatus). One recorded by hand (markExchangeShippedManually
+ * — Porter, in person) has no waybill for either to watch, so without this it
+ * would sit at "exchange_shipped" forever and the customer's page would never
+ * say it arrived. The admin is the only one who knows it did, so they say so.
+ *
+ * Deliberately limited to manual shipments: a Delhivery-booked one is closed
+ * by Delhivery's own tracking, and letting an admin override that would let the
+ * request disagree with what the courier reports. Sends no message — the
+ * customer was told it was on its way (exchange_shipped), and an "arrived"
+ * message was deliberately not built.
+ */
+export async function markExchangeDeliveredManually(returnId: string) {
+  const admin = await requireAdmin();
+
+  const [row] = await db
+    .select({
+      status: returns.status,
+      type: returns.type,
+      outboundAwb: returns.outboundAwb,
+    })
+    .from(returns)
+    .where(eq(returns.id, returnId))
+    .limit(1);
+  if (!row) throw new ActionError("Return not found");
+
+  if (row.type !== "exchange") {
+    throw new ActionError("Only exchanges have a replacement to mark delivered");
+  }
+  if (row.status === "exchange_delivered") {
+    throw new ActionError("This replacement is already marked delivered");
+  }
+  if (row.status !== "exchange_shipped") {
+    throw new ActionError(
+      `Cannot mark a replacement delivered while the request is "${row.status}" — it has to be shipped first`,
+    );
+  }
+  if (!isManualShipmentRef(row.outboundAwb)) {
+    throw new ActionError(
+      "This replacement went out through Delhivery — its delivery is picked up from Delhivery's tracking automatically",
+    );
+  }
+
+  // Same conditional-write shape as applyExchangeShipmentStatus's delivered
+  // write: only a request still "exchange_shipped" and still carrying a manual
+  // reference moves, so two admins clicking at once — or a stale tab — can't
+  // both claim it, and a request that changed underneath is left alone.
+  const [updated] = await db
+    .update(returns)
+    .set({ status: "exchange_delivered", resolvedAt: new Date() })
+    .where(
+      and(
+        eq(returns.id, returnId),
+        eq(returns.status, "exchange_shipped"),
+        like(returns.outboundAwb, MANUAL_SHIPMENT_LIKE),
+      ),
+    )
+    .returning({ id: returns.id });
+
+  if (!updated) {
+    throw new ActionError(
+      "This request's status changed while your update was in progress — refresh and try again",
+    );
+  }
+
+  revalidatePath("/studio/returns");
+  revalidatePath("/account/returns");
+
+  await logAdminAction(admin.id, "return.mark_exchange_delivered", "return", returnId, {
+    outboundAwb: row.outboundAwb,
   });
 
   return updated;
