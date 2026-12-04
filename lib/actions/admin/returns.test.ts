@@ -152,11 +152,13 @@ beforeEach(() => {
 });
 
 describe("marking a request 'received'", () => {
-  it("sends NO refund message for an exchange", async () => {
+  it("tells an exchange customer about their exchange — never about a refund", async () => {
     givenStatusUpdate("exchange", "picked");
     await updateReturnStatus("ret-1", "received");
+    expect(sentTemplates()).toEqual(["exchange_received"]);
     expect(sentTemplates()).not.toContain("return_received");
-    expect(h.notifyWhatsApp).not.toHaveBeenCalled();
+    // just name + order number: no refund amount anywhere in the message
+    expect(sentWith("exchange_received")?.bodyValues).toEqual(["Priya", "AARNA-000123"]);
   });
 
   it("still sends the 'we've received your return' message for a return, unchanged", async () => {

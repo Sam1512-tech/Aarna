@@ -22,7 +22,8 @@ customer-comms system owns those, and we don't duplicate them.
 | Refund processed (QC passed) | **WhatsApp** + email |
 
 **Templates to submit: `order_placed`, `delivered`, `return_received`, `refund_processed`,
-`return_requested`, `return_approved`, `return_rejected`, `return_qc_failed`.**
+`return_requested`, `return_approved`, `return_rejected`, `return_qc_failed`,
+`exchange_received` (added Dec 4, 2026).**
 
 Deliberately **not** submitting an `exchange_shipped` template yet — there's no
 outbound swap-shipment tracking built (see CLAUDE.md's known gaps), so there's
@@ -114,38 +115,16 @@ Our team is inspecting it now, and your refund of ₹{{3}} will be initiated sho
 | {{2}} | Order number | AARNA-000123 |
 | {{3}} | Refund amount (₹) | 4,999 |
 
-**Trigger:** admin marks a **return** `received` (`updateReturnStatus`).
+**Trigger:** admin marks a **return** `received` (`updateReturnStatus`). **Returns
+only** — an exchange gets `exchange_received` (§9) instead.
 
-**Not sent for exchanges (fixed Dec 4, 2026).** This template's text is fixed by
-Meta and is about a *return* and a *refund* ("we've received your return… your
-refund of ₹X will be initiated shortly"), so sending it when an exchange reached
-`received` told a customer who asked for a swap that money was coming. The send
-is now gated by `shouldSendReturnReceivedMessage()` (`lib/returns/messages.ts`);
-an exchange gets **no** message at this step. (Requested / approved / rejected
-already pass `{{2}}` = `return` or `exchange`, so those were always fine.)
-
-### Not yet created: `exchange_received`
-
-The right message for this moment, if wanted, needs a **new template** (Meta
-won't let an approved one be reworded). Draft to submit in Interakt — UTILITY,
-`en`, footer `Aarna by Arpitha Abhishek`:
-
-```
-Hi {{1}}, we've received the item you sent back for your exchange on order *{{2}}*. 🤍
-
-Our team is inspecting it now. If everything looks good, we'll ship your replacement and let you know once it's on its way.
-```
-
-| Var | Meaning | Sample |
-|---|---|---|
-| {{1}} | Customer first name | Priya |
-| {{2}} | Order number | AARNA-000123 |
-
-Once it shows **Approved**, wiring it up is a few lines: add `"exchange_received"`
-to `WhatsappTemplateKey` (`lib/whatsapp/index.ts`) and send it from the
-`received` branch of `updateReturnStatus` for `type === "exchange"`. Deliberately
-**not** wired before it's approved — an unapproved template fails the send and
-leaves a failed `message_log` row each time.
+**Why exchanges don't get this one (fixed Dec 4, 2026).** This template's text is
+fixed by Meta and is about a *return* and a *refund* ("we've received your
+return… your refund of ₹X will be initiated shortly"), so sending it when an
+exchange reached `received` told a customer who asked for a swap that money was
+coming. The choice of template is made by `receivedMessage()`
+(`lib/returns/messages.ts`). (Requested / approved / rejected already pass `{{2}}`
+= `return` or `exchange`, so those were always fine.)
 
 ---
 
@@ -265,6 +244,33 @@ minimal surrounding text) was rejected by Meta's own pre-validation with
 variables get flagged since they could be used to send arbitrary content.
 Padded with more literal text around the same 4 variables and it submitted
 clean.
+
+---
+
+## 9. `exchange_received`  ·  UTILITY · en
+
+**Body**
+```
+Hi {{1}}, we've received the item you sent back for your exchange on order *{{2}}*. 🤍
+
+Our team is inspecting it now. Once it's cleared, we'll ship your replacement to you.
+```
+**Footer:** `Aarna by Arpitha Abhishek`
+
+| Var | Meaning | Sample |
+|---|---|---|
+| {{1}} | Customer first name | Priya |
+| {{2}} | Order number | AARNA-000123 |
+
+**Trigger:** admin marks an **exchange** `received` (`updateReturnStatus`). The
+exchange counterpart of `return_received` — deliberately says nothing about a
+refund, and makes no promise of a separate "shipped" message (Delhivery sends its
+own shipping updates).
+
+**Status:** created in Interakt Dec 4, 2026 — see the status note at the bottom
+for whether Meta has approved it yet. Until a template is Approved, a send for it
+fails (a failed `message_log` row + a `[whatsapp] send failed` log line); the
+customer simply gets no message, exactly as they would for any unapproved template.
 
 ---
 

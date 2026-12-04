@@ -1,13 +1,28 @@
 import { describe, expect, it } from "vitest";
-import { qcFailedOutcomeLine, shouldSendReturnReceivedMessage } from "./messages";
+import { qcFailedOutcomeLine, receivedMessage } from "./messages";
 
-describe("shouldSendReturnReceivedMessage", () => {
-  it("sends for a return", () => {
-    expect(shouldSendReturnReceivedMessage("return")).toBe(true);
+describe("receivedMessage", () => {
+  const vars = { firstName: "Priya", orderNumber: "AARNA-000123", refundText: "4,999" };
+
+  it("a return gets return_received with the refund amount, unchanged", () => {
+    expect(receivedMessage("return", vars)).toEqual({
+      templateKey: "return_received",
+      bodyValues: ["Priya", "AARNA-000123", "4,999"],
+    });
   });
 
-  it("does not send for an exchange — the template's fixed text promises a refund", () => {
-    expect(shouldSendReturnReceivedMessage("exchange")).toBe(false);
+  it("an exchange gets exchange_received with just a name and an order number", () => {
+    expect(receivedMessage("exchange", vars)).toEqual({
+      templateKey: "exchange_received",
+      bodyValues: ["Priya", "AARNA-000123"],
+    });
+  });
+
+  it("an exchange message never carries a refund amount or the refund template", () => {
+    const msg = receivedMessage("exchange", vars);
+    expect(msg.templateKey).not.toBe("return_received");
+    expect(msg.bodyValues).not.toContain("4,999");
+    expect(msg.bodyValues).toHaveLength(2);
   });
 });
 

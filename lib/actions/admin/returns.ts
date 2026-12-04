@@ -9,7 +9,7 @@ import { createRefund, razorpayApiErrorDetail } from "@/lib/razorpay";
 import { insertCodRefundCreditNote, sumRetainedReturnFees } from "@/lib/db/queries/orders";
 import { applyStockMovement } from "@/lib/db/queries/inventory";
 import { orderRefundStatus } from "@/lib/returns/shipping-fee";
-import { qcFailedOutcomeLine, shouldSendReturnReceivedMessage } from "@/lib/returns/messages";
+import { qcFailedOutcomeLine, receivedMessage } from "@/lib/returns/messages";
 import {
   notifyWhatsApp,
   firstNameFromAddress,
@@ -311,27 +311,22 @@ export async function updateReturnStatus(
     });
   }
 
-  // Returns only: the approved `return_received` template's fixed text says
-  // "we've received your return… your refund of ₹X will be initiated shortly",
-  // which is wrong for an exchange (the customer asked for a swap, not money).
-  // See lib/returns/messages.ts.
-  if (
-    status === "received" &&
-    row.status !== "received" &&
-    shouldSendReturnReceivedMessage(row.type)
-  ) {
+  if (status === "received" && row.status !== "received") {
+    // A different template per kind of request: `return_received` promises a
+    // refund in its fixed Meta-approved text, which is wrong for an exchange —
+    // those get `exchange_received` instead. See lib/returns/messages.ts.
+    //
     // Refund amount may not be set yet — fall back to the returned item's total.
     const refundBasis = row.refundAmount ?? row.lineTotal;
     await notifyWhatsApp({
       orderId: row.orderId,
       phone: row.phone,
       whatsappOptIn: row.whatsappOptIn,
-      templateKey: "return_received",
-      bodyValues: [
-        firstNameFromAddress(row.shippingAddress),
-        row.orderNumber,
-        rupees(refundBasis),
-      ],
+      ...receivedMessage(row.type, {
+        firstName: firstNameFromAddress(row.shippingAddress),
+        orderNumber: row.orderNumber,
+        refundText: rupees(refundBasis),
+      }),
     });
   }
 

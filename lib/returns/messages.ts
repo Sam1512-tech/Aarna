@@ -6,7 +6,7 @@
  * with a *return* in mind. `return_received` in particular is fixed text
  * approved by Meta — "we've received your return… your refund of ₹X will be
  * initiated shortly" — so sending it for an exchange told a customer who asked
- * for a swap that a refund was coming. These two decisions live here, as plain
+ * for a swap that a refund was coming. These decisions live here, as plain
  * functions, so the exchange/return split is in one tested place instead of
  * being re-derived (or forgotten) at each send site in
  * lib/actions/admin/returns.ts.
@@ -14,19 +14,35 @@
  * Plain module (no "use server"): the actions import it, and so do the tests.
  */
 
+import type { WhatsappTemplateKey } from "@/lib/whatsapp";
+
 export type ReturnKind = "return" | "exchange";
 
 /**
- * Whether the "we've received your item" WhatsApp should go out when a request
- * reaches "received".
+ * The "we've received your item" WhatsApp for a request that has just reached
+ * "received" — a different approved template for each kind of request.
  *
- * Returns only. The one approved template for this moment (`return_received`)
- * promises a refund in its fixed text, which is wrong for an exchange. An
- * exchange gets no message at this step until a template written for exchanges
- * exists — see docs/whatsapp-templates.md.
+ *  - A return gets `return_received`, which tells the customer their refund
+ *    (`refundText`, ₹ amount without the symbol) will be initiated shortly.
+ *  - An exchange gets `exchange_received`, which says nothing about money — the
+ *    customer asked for a swap. Sending `return_received` here is the bug this
+ *    module exists to prevent: its Meta-approved text is fixed and promises a
+ *    refund.
+ *
+ * Returns the template and its ordered body variables, ready for
+ * `notifyWhatsApp`.
  */
-export function shouldSendReturnReceivedMessage(type: ReturnKind): boolean {
-  return type !== "exchange";
+export function receivedMessage(
+  type: ReturnKind,
+  v: { firstName: string; orderNumber: string; refundText: string },
+): { templateKey: Extract<WhatsappTemplateKey, "return_received" | "exchange_received">; bodyValues: string[] } {
+  if (type === "exchange") {
+    return { templateKey: "exchange_received", bodyValues: [v.firstName, v.orderNumber] };
+  }
+  return {
+    templateKey: "return_received",
+    bodyValues: [v.firstName, v.orderNumber, v.refundText],
+  };
 }
 
 /**
