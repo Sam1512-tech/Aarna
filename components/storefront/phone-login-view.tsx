@@ -20,8 +20,9 @@ interface PhoneLoginViewProps {
 
 /**
  * Sign in with a mobile number: enter the number → type the 6-digit SMS code.
- * Only for customers whose number is already on file from an order — the
- * server decides (and says so plainly) when it can't sign a number in.
+ * Only for customers whose number is already on file — from a paid order, or
+ * one they added and verified under Your profile. The server decides (and says
+ * so plainly) when it can't sign a number in.
  */
 export function PhoneLoginView({ nextPath }: PhoneLoginViewProps) {
   const router = useRouter();
@@ -135,7 +136,7 @@ export function PhoneLoginView({ nextPath }: PhoneLoginViewProps) {
         </h1>
         <p className="mt-3 max-w-xs break-words text-center text-sm leading-6 text-charcoal/60">
           {step === "phone"
-            ? "Use the mobile number from your Aarna orders — we'll text you a one-time code."
+            ? "Use the mobile number linked to your Aarna account — we'll text you a one-time code."
             : `We sent a ${PHONE_OTP_LENGTH}-digit code to ${maskedPhone}.`}
         </p>
 

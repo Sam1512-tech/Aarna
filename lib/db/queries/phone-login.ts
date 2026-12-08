@@ -30,11 +30,28 @@ type Rows<T> = T[];
  * `normalizeIndianMobile`. A landline ("080 2345 6789"), a foreign number or a
  * mistyped extra digit never matches by accident of its last 10 digits.
  *
+ * The other way a number becomes someone's is `customer_verified_phones`: the
+ * customer proved they hold it by typing an SMS code while signed in (that is
+ * how a visitor who has never ordered gets mobile sign-in). That is strictly
+ * stronger evidence than a number typed on an order, so when a verified row
+ * exists it WINS outright and the order history is not consulted — the current
+ * holder of a number (it may have been recycled by the operator) is the account
+ * that gets the sign-in code, and a shared family number stops being ambiguous
+ * the moment one of them verifies it. The table's UNIQUE(phone) means at most
+ * one verified owner.
+ *
  * Returns DISTINCT customer ids. The caller treats 0 as "no account", exactly 1
  * as the match, and 2+ as ambiguous (a family sharing one number) — it must
  * never guess between them.
  */
 export async function findCustomerIdsByPhone(phone: string): Promise<string[]> {
+  const verified = (await db.execute(sql`
+    SELECT customer_id::text AS id
+    FROM customer_verified_phones
+    WHERE phone = ${phone}
+  `)) as unknown as Rows<{ id: string }>;
+  if (verified.length > 0) return verified.map((r) => r.id);
+
   const rows = (await db.execute(sql`
     SELECT DISTINCT o.customer_id::text AS id
     FROM orders o
@@ -155,4 +172,70 @@ export async function cleanupOldLoginCodes(olderThanHours = 24): Promise<number>
     RETURNING id
   `)) as unknown as Rows<{ id: string }>;
   return rows.length;
+}
+
+// ---------------------------------------------------------------------------
+// Verified numbers ("add my mobile number to my account")
+// ---------------------------------------------------------------------------
+
+function isUniqueViolation(err: unknown): boolean {
+  const e = err as { code?: string; cause?: { code?: string } } | null;
+  return e?.code === "23505" || e?.cause?.code === "23505";
+}
+
+/** The number this customer has verified, or null. */
+export async function getVerifiedPhone(customerId: string): Promise<string | null> {
+  const rows = (await db.execute(sql`
+    SELECT phone FROM customer_verified_phones WHERE customer_id = ${customerId}::uuid
+  `)) as unknown as Rows<{ phone: string }>;
+  return rows[0]?.phone ?? null;
+}
+
+/**
+ * True if a DIFFERENT customer has already verified this number. (Order-history
+ * ownership does not block it: proving you hold the number right now by SMS
+ * outranks "it was typed on someone's order once" — see findCustomerIdsByPhone.)
+ */
+export async function isPhoneVerifiedByAnotherCustomer(
+  phone: string,
+  customerId: string,
+): Promise<boolean> {
+  const rows = (await db.execute(sql`
+    SELECT 1 AS hit FROM customer_verified_phones
+    WHERE phone = ${phone} AND customer_id <> ${customerId}::uuid
+    LIMIT 1
+  `)) as unknown as Rows<{ hit: number }>;
+  return rows.length > 0;
+}
+
+/**
+ * Records that this customer holds this number (replacing any number they had
+ * verified before). "taken" if another customer verified it first — including
+ * the race where two people finish verifying the same number at once; the
+ * UNIQUE(phone) constraint, not a check-then-insert, decides that.
+ */
+export async function saveVerifiedPhone(
+  customerId: string,
+  phone: string,
+): Promise<"saved" | "taken"> {
+  try {
+    await db.execute(sql`
+      INSERT INTO customer_verified_phones (customer_id, phone)
+      VALUES (${customerId}::uuid, ${phone})
+      ON CONFLICT (customer_id) DO UPDATE SET phone = EXCLUDED.phone, verified_at = now()
+    `);
+    return "saved";
+  } catch (err) {
+    if (isUniqueViolation(err)) return "taken";
+    throw err;
+  }
+}
+
+/** Removes the customer's verified number. Returns whether there was one. */
+export async function removeVerifiedPhone(customerId: string): Promise<boolean> {
+  const rows = (await db.execute(sql`
+    DELETE FROM customer_verified_phones WHERE customer_id = ${customerId}::uuid
+    RETURNING customer_id
+  `)) as unknown as Rows<{ customer_id: string }>;
+  return rows.length > 0;
 }
