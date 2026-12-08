@@ -9,10 +9,11 @@
  * for WHICH account, and — most of all — the cases where NOTHING must happen.
  *
  * It guards the rules in the header of lib/actions/phone-link.ts: only a
- * signed-in, confirmed, non-admin customer; no SMS to a number another account
- * owns; a code that is bound to its purpose and its account (a sign-in code
- * can't be typed here, one account's code is useless to another); the extra
- * per-account and site-wide limits; and the shared per-number / per-IP ones.
+ * signed-in, confirmed, enabled, non-admin customer; a code that is bound to its
+ * purpose and its account (a sign-in code can't be typed here, one account's
+ * code is useless to another); the extra per-account and site-wide limits; the
+ * shared per-number / per-IP ones; and that proving a number moves it to the
+ * account that proved it.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { hashOtpCode, linkPurpose } from "@/lib/auth/phone";
@@ -39,12 +40,11 @@ const h = vi.hoisted(() => {
     admins: new Set<string>(),
     /** phone → the customer that has VERIFIED it. */
     verified: {} as Record<string, string>,
-    /** What saveVerifiedPhone reports (to simulate losing a race on UNIQUE(phone)). */
-    saveResult: "saved" as "saved" | "taken",
     codes: [] as CodeRow[],
     secondsSinceLast: null as number | null,
     rateDeny: [] as string[],
     smsShouldFail: false,
+    smsError: null as null | Error,
     consumeRace: false,
     dbError: null as null | Error,
     maxAttempts: 5,
@@ -83,7 +83,7 @@ vi.mock("@/lib/security/rate-limit", () => ({
 vi.mock("@/lib/msg91", () => ({
   sendOtpSms: async (input: { mobile: string; code: string }) => {
     h.calls.order.push("sms");
-    if (h.state.smsShouldFail) throw new Error("MSG91 did not accept the SMS");
+    if (h.state.smsShouldFail) throw h.state.smsError ?? new Error("MSG91 did not accept the SMS");
     h.calls.sms.push(input);
   },
 }));
@@ -100,19 +100,16 @@ vi.mock("@/lib/actions/auth", () => ({
 
 vi.mock("@/lib/db/queries/phone-login", () => ({
   isAdminAccount: async (id: string) => h.state.admins.has(id),
-  isPhoneVerifiedByAnotherCustomer: async (phone: string, customerId: string) => {
-    h.calls.order.push("in-use-check");
-    if (h.state.dbError) throw h.state.dbError;
-    const owner = h.state.verified[phone];
-    return owner !== undefined && owner !== customerId;
-  },
   saveVerifiedPhone: async (customerId: string, phone: string) => {
     h.calls.order.push("save");
-    if (h.state.saveResult === "saved") {
-      h.state.verified[phone] = customerId;
-      h.calls.saved.push({ customerId, phone });
+    if (h.state.dbError) throw h.state.dbError;
+    // Same contract as the real query: the number moves to the proving account,
+    // and an account holds one number.
+    for (const [p, owner] of Object.entries(h.state.verified)) {
+      if (owner === customerId) delete h.state.verified[p];
     }
-    return h.state.saveResult;
+    h.state.verified[phone] = customerId;
+    h.calls.saved.push({ customerId, phone });
   },
   removeVerifiedPhone: async (customerId: string) => {
     h.calls.removed.push(customerId);
@@ -120,6 +117,7 @@ vi.mock("@/lib/db/queries/phone-login", () => ({
   },
   issueLoginCode: async (i: { id: string; phone: string; codeHash: string; cooldownSeconds: number }) => {
     h.calls.order.push("issue");
+    if (h.state.dbError) throw h.state.dbError;
     if (h.state.secondsSinceLast !== null && h.state.secondsSinceLast < i.cooldownSeconds) return "cooldown" as const;
     for (const c of h.state.codes) if (c.phone === i.phone) c.consumed = true;
     h.state.codes.push({ id: i.id, phone: i.phone, hash: i.codeHash, attempts: 0, consumed: false });
@@ -167,11 +165,11 @@ beforeEach(() => {
   signInAs(ME);
   h.state.admins = new Set();
   h.state.verified = {};
-  h.state.saveResult = "saved";
   h.state.codes = [];
   h.state.secondsSinceLast = null;
   h.state.rateDeny = [];
   h.state.smsShouldFail = false;
+  h.state.smsError = null;
   h.state.consumeRace = false;
   h.state.dbError = null;
   h.calls.order = [];
@@ -227,6 +225,15 @@ describe("sendPhoneLinkOtp", () => {
     expect(h.calls.order).not.toContain("issue");
   });
 
+  it("a banned account can't add a number (a ban that has lapsed is fine)", async () => {
+    signInAs(ME, { banned_until: new Date(Date.now() + 3_600_000).toISOString() });
+    const r = await sendPhoneLinkOtp(PHONE);
+    expect(r.ok).toBe(false);
+    expect(h.calls.sms).toEqual([]);
+    signInAs(ME, { banned_until: new Date(Date.now() - 3_600_000).toISOString() });
+    expect((await sendPhoneLinkOtp(PHONE)).ok).toBe(true);
+  });
+
   it("a session whose customer row doesn't match the auth user is treated as signed out", async () => {
     h.state.customer = { id: OTHER };
     const r = await sendPhoneLinkOtp(PHONE);
@@ -270,19 +277,11 @@ describe("sendPhoneLinkOtp", () => {
     }
   });
 
-  it("refuses a number another account has verified — BEFORE spending the site budget or an SMS", async () => {
+  it("texts a number another account has verified too — proving it moves it, so nothing is refused up front", async () => {
     h.state.verified[PHONE] = OTHER;
     const r = await sendPhoneLinkOtp(PHONE);
-    expect(r).toMatchObject({ ok: false, code: "in_use" });
-    expect(h.calls.sms).toEqual([]);
-    expect(h.calls.order).not.toContain("issue");
-    expect(h.calls.rateKeys).not.toContain("phone-link-global:day");
-  });
-
-  it("a number the SAME account already verified is not 'in use' (they may re-verify it)", async () => {
-    h.state.verified[PHONE] = ME;
-    const r = await sendPhoneLinkOtp(PHONE);
     expect(r.ok).toBe(true);
+    expect(h.calls.sms).toHaveLength(1);
   });
 
   it("enforces the resend cooldown — no second SMS", async () => {
@@ -314,6 +313,17 @@ describe("sendPhoneLinkOtp", () => {
     const r = await sendPhoneLinkOtp(PHONE);
     expect(r).toMatchObject({ ok: false, code: "send_failed" });
     expect(h.state.codes[0].consumed).toBe(true);
+  });
+
+  it("logs MSG91's own refusal reason (so go-live problems are diagnosable) — never the code or the number", async () => {
+    h.state.smsShouldFail = true;
+    h.state.smsError = Object.assign(new Error(`MSG91 did not accept the SMS (HTTP 200): Template ID not found for 91${PHONE}`), {
+      name: "Msg91Error",
+    });
+    await sendPhoneLinkOtp(PHONE);
+    const logged = JSON.stringify(errorLog.mock.calls);
+    expect(logged).toContain("Template ID not found");
+    expect(logged).not.toContain(PHONE);
   });
 
   it("an unexpected crash is reported as a generic error, never thrown, and the log carries no number", async () => {
@@ -431,19 +441,13 @@ describe("verifyPhoneLinkOtp", () => {
     expect(h.calls.saved).toEqual([]);
   });
 
-  it("if another account verified the number while the SMS was in flight, nothing is saved", async () => {
+  it("proving a number that another account had verified MOVES it — the previous account loses it", async () => {
     const code = await sendAndGetCode();
     h.state.verified[PHONE] = OTHER;
     const r = await verifyPhoneLinkOtp({ phone: PHONE, code });
-    expect(r).toMatchObject({ ok: false, code: "in_use" });
-    expect(h.calls.saved).toEqual([]);
-  });
-
-  it("losing the race on the unique constraint is reported as 'in use', not as success", async () => {
-    const code = await sendAndGetCode();
-    h.state.saveResult = "taken";
-    const r = await verifyPhoneLinkOtp({ phone: PHONE, code });
-    expect(r).toMatchObject({ ok: false, code: "in_use" });
+    expect(r).toMatchObject({ ok: true });
+    expect(h.state.verified[PHONE]).toBe(ME);
+    expect(h.calls.saved).toEqual([{ customerId: ME, phone: PHONE }]);
   });
 
   it("a database failure is logged WITHOUT the number it was carrying", async () => {
@@ -456,6 +460,14 @@ describe("verifyPhoneLinkOtp", () => {
 });
 
 describe("removeLinkedPhone", () => {
+  it("does nothing when the feature is switched off", async () => {
+    vi.stubEnv("PHONE_LOGIN_ENABLED", "");
+    const r = await removeLinkedPhone();
+    expect(r).toMatchObject({ ok: false, code: "unavailable" });
+    expect(h.calls.removed).toEqual([]);
+    expect(h.calls.order).toEqual([]);
+  });
+
   it("removes the signed-in account's number — and only that account's", async () => {
     const r = await removeLinkedPhone();
     expect(r.ok).toBe(true);

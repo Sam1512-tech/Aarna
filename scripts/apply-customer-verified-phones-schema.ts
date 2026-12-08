@@ -52,13 +52,37 @@ async function main() {
   const sql = await connect();
 
   console.log("Creating customer_verified_phones table (if missing)...");
-  await sql`
-    CREATE TABLE IF NOT EXISTS customer_verified_phones (
-      customer_id uuid PRIMARY KEY REFERENCES customers(id) ON DELETE CASCADE,
-      phone varchar(10) NOT NULL UNIQUE,
-      verified_at timestamptz NOT NULL DEFAULT now()
-    )
-  `;
+  // The REFERENCES clause needs a brief SHARE ROW EXCLUSIVE lock on customers.
+  // If some long-running transaction already holds a conflicting lock, a plain
+  // CREATE would WAIT — and signups queue up behind the waiting statement. So
+  // give up after 3s (SET LOCAL lock_timeout, same connection via a
+  // transaction) and retry, instead of ever blocking live traffic.
+  // The UNIQUE constraint is named the way Drizzle names it, so a later
+  // `db:push` doesn't see drift.
+  const MAX_ATTEMPTS = 6;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+      await sql.begin(async (tx) => {
+        await tx.unsafe(`SET LOCAL lock_timeout = '3s'`);
+        await tx.unsafe(`
+          CREATE TABLE IF NOT EXISTS customer_verified_phones (
+            customer_id uuid PRIMARY KEY REFERENCES customers(id) ON DELETE CASCADE,
+            phone varchar(10) NOT NULL,
+            verified_at timestamptz NOT NULL DEFAULT now(),
+            CONSTRAINT customer_verified_phones_phone_unique UNIQUE (phone)
+          )
+        `);
+      });
+      break;
+    } catch (err) {
+      const lockBusy = (err as { code?: string }).code === "55P03";
+      if (!lockBusy || attempt === MAX_ATTEMPTS) throw err;
+      console.warn(
+        `⏳ customers was busy (attempt ${attempt}/${MAX_ATTEMPTS}) — nothing changed, retrying in 3s.`,
+      );
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
 
   console.log("Enabling RLS (default-deny)...");
   await sql`ALTER TABLE public.customer_verified_phones ENABLE ROW LEVEL SECURITY`;

@@ -60,6 +60,7 @@ import {
   getPhoneLoginConfig,
   hashOtpCode,
   otpMatches,
+  sendFailureTag,
   tail,
 } from "@/lib/auth/phone";
 import {
@@ -199,7 +200,7 @@ export async function sendPhoneLoginOtp(phoneInput: string): Promise<PhoneLoginR
     } catch (err) {
       // The customer never got this code — kill it so it can't linger.
       await voidLoginCode(codeId).catch(() => undefined);
-      console.error(`[phone-login] SMS send failed for ${tail(phone)}:`, errorTag(err));
+      console.error(`[phone-login] SMS send failed for ${tail(phone)}:`, sendFailureTag(err));
       return fail("send_failed");
     }
 

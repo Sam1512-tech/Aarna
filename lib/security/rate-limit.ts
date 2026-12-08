@@ -76,7 +76,7 @@ export const RATE_LIMITS = {
   // make us text a number they typed in, so it is bounded three more ways: per
   // account per day, and its own site-wide budget (kept apart from the sign-in
   // budget above so abuse of one can never lock customers out of the other).
-  phoneLinkSendByCustomerDaily: { maxAttempts: 5, windowSeconds: 24 * 60 * 60, alertLabel: "Repeated 'add mobile number' code requests from one account" },
+  phoneLinkSendByCustomerDaily: { maxAttempts: 5, windowSeconds: 24 * 60 * 60 },
   phoneLinkSendGlobalDaily: { maxAttempts: 100, windowSeconds: 24 * 60 * 60, alertLabel: "Daily 'add mobile number' SMS budget reached — sending paused" },
 } as const satisfies Record<string, RateLimitOptions>;
 
