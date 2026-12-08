@@ -38,6 +38,8 @@ export type PhoneLoginFailure =
   | "cooldown"
   | "no_account"
   | "ambiguous"
+  | "not_signed_in" // "add a number" needs a signed-in customer
+  | "in_use" // the number is already someone else's sign-in number
   | "send_failed"
   | "bad_code"
   | "expired"

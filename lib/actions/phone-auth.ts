@@ -3,15 +3,17 @@
 /**
  * Mobile-number (SMS OTP) login.
  *
- * Who this is for: an EXISTING customer whose mobile number is the phone on a
- * PAID order they placed (money taken, or a cash-on-delivery order the courier
- * delivered). They enter the number,
+ * Who this is for: an EXISTING customer whose mobile number is either the phone
+ * on a PAID order they placed (money taken, or a cash-on-delivery order the
+ * courier delivered) or a number they added and proved under Your profile
+ * (lib/actions/phone-link.ts — how a visitor who has never ordered gets this).
+ * They enter the number,
  * get a 6-digit SMS, and are signed in as THEIR EXISTING ACCOUNT — same
  * customer id, same orders, addresses, wishlist and cart as signing in with
  * email or Google. It never creates a new account: this store's whole order /
  * invoice / return pipeline is keyed on a customer having an email, so a
  * phone-only account would be half-broken. A new visitor signs up with email
- * or Google; once they've ordered, their number is on file and works here.
+ * or Google first (which verifies their email), then adds their number.
  *
  * Why not Supabase's built-in phone auth: it would create a separate
  * phone-only auth user (no email → `customers.email` is NOT NULL → the
@@ -25,10 +27,11 @@
  *   - SMS only ever goes to a number that matches EXACTLY ONE customer, whose
  *     account has a confirmed email, isn't banned, and isn't an admin. No
  *     match / ambiguous match → no SMS is sent and the customer is pointed to
- *     email/Google. "Matches" means a PAID order — never the profile or an
- *     address, which a signed-in user types in unverified — so nobody can use
- *     this to text an arbitrary number without paying for an order first, and
- *     a global daily SMS budget caps the damage even then.
+ *     email/Google. "Matches" means a PAID order, or a number the customer
+ *     VERIFIED by SMS (which wins if both exist) — never the profile or an
+ *     address, which a signed-in user types in unverified — so this endpoint
+ *     can never be used to text an arbitrary number, and a global daily SMS
+ *     budget caps the damage even then.
  *   - The code is 6 random digits, stored only as a keyed hash, valid 10
  *     minutes, 5 guesses, single use; a newer code retires older ones.
  *   - Rate limits per number, per number per day, and per IP — on sending AND
@@ -52,10 +55,12 @@ import {
 import {
   PHONE_OTP_RESEND_COOLDOWN_SECONDS,
   PHONE_OTP_TTL_MINUTES,
+  errorTag,
   generateOtpCode,
   getPhoneLoginConfig,
   hashOtpCode,
   otpMatches,
+  tail,
 } from "@/lib/auth/phone";
 import {
   claimLoginCodeAttempt,
@@ -76,7 +81,7 @@ const MESSAGES = {
   rate_limited: "Too many attempts — please wait a few minutes and try again.",
   cooldown: "A code was just sent. Please wait a few seconds before asking for another.",
   no_account:
-    "We couldn't find an account with this number. Please sign in with your email or Google — once you've placed an order, you can use your mobile number next time.",
+    "We couldn't find an account with this number. Please sign in with your email or Google (or create an account) — then add your mobile number under Your profile to use it next time.",
   ambiguous:
     "This number is linked to more than one account, so we can't sign you in with it. Please use your email or Google instead.",
   send_failed:
@@ -88,23 +93,6 @@ const MESSAGES = {
 
 function fail(code: keyof typeof MESSAGES): PhoneLoginResult {
   return { ok: false, code, message: MESSAGES[code] };
-}
-
-/** Last 4 digits only — enough to correlate a log line, never the whole number. */
-function tail(phone: string): string {
-  return `…${phone.slice(-4)}`;
-}
-
-/**
- * A log-safe description of an error. Never `err.message`: a failed Drizzle
- * query's message is "Failed query: <sql> params: <params>", which here would
- * print the customer's phone, email and code hash into the logs.
- */
-function errorTag(err: unknown): string {
-  if (!(err instanceof Error)) return "unknown error";
-  const e = err as Error & { status?: number; code?: string; cause?: { code?: string } };
-  const detail = [e.status, e.code, e.cause?.code].filter((v) => v !== undefined && v !== null).join("/");
-  return detail ? `${e.name} (${detail})` : e.name;
 }
 
 type LoginTarget =

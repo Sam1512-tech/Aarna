@@ -24,8 +24,17 @@ until every step below is done and `PHONE_LOGIN_ENABLED=true` is set.
   accident of its last 10 digits.
 - It **never creates a new account.** Every order, invoice, return and refund email
   in this shop needs a customer email, so a phone-only account would break them.
-  A brand-new visitor signs up with email or Google; after their first order their
-  number is on file and works here.
+- **A brand-new visitor** (no order yet) gets mobile sign-in in two steps: sign up
+  with email (or Google) as usual — which verifies their email — and then, signed in,
+  open **Your profile → Mobile sign-in → Add mobile number**, type the number and the
+  6-digit SMS code. That proves they hold the number, and from then on it signs them
+  in as that same account. (The card only appears when mobile sign-in is switched
+  on, and never for admin accounts.) The number is stored in its own table,
+  `customer_verified_phones` — one number per account, and a number can belong to
+  only one account.
+- **A number someone has verified wins** over order history: whoever holds the SIM
+  now (operators recycle numbers) gets the account, and a family that shared one
+  number stops being "ambiguous" the moment one of them verifies it.
 - **No SMS is sent** (so no credits are spent) when the number:
   - matches no customer — they're told to use email or Google;
   - matches **two or more** customers (a shared family number — about 6 numbers /
@@ -39,6 +48,16 @@ until every step below is done and `PHONE_LOGIN_ENABLED=true` is set.
   admins once — real use is a handful a day, so hitting it means something is
   wrong. Customers just use email / Google meanwhile. It resets at midnight UTC
   (5:30 AM IST).
+- **"Add mobile number" is the one place a signed-in customer can make us text a
+  number they typed**, so it has extra brakes: only a signed-in, email-confirmed,
+  non-admin account; **5 codes a day per account**; its **own site-wide budget of
+  100 SMS a day** (separate from the 300 above, so abuse of one can never lock
+  customers out of the other); the per-number (5 per 15 min, 10 per day) and per-IP
+  caps are *shared* with sign-in; and a number another account has already verified
+  is refused before any SMS. Worst case, one determined person with many free
+  accounts could cost about ₹20 a day before the 100 ceiling stops it, and could
+  text one stranger at most 10 codes a day. The code is bound to the account that
+  asked for it, and a sign-in code can't be typed into "add number" or vice versa.
 
 ## One-time setup (Sam does this on Arpitha's behalf)
 
@@ -126,11 +145,17 @@ fees change — if something here disagrees with the portal, trust the portal.
 Paste values one at a time (bulk paste corrupts them — see CLAUDE.md). A stray
 space/newline is trimmed, and an empty value counts as unset.
 
-### 4. Database table (already applied before deploy)
-`scripts/apply-phone-login-codes-schema.ts` creates the `phone_login_codes` table.
-It is additive and re-runnable. It must exist **before** the code deploys (the daily
-cleanup cron deletes from it — though that step is isolated and can't break the
-other cron jobs).
+### 4. Database tables (additive; run BEFORE turning the feature on)
+- `scripts/apply-phone-login-codes-schema.ts` creates `phone_login_codes` (already
+  applied). It must exist **before** the code deploys (the daily cleanup cron deletes
+  from it — though that step is isolated and can't break the other cron jobs).
+- `scripts/apply-customer-verified-phones-schema.ts` creates
+  `customer_verified_phones` (**not yet applied** — run `npx tsx
+  scripts/apply-customer-verified-phones-schema.ts` once, and check it prints RLS
+  enabled). Nothing reads it while `PHONE_LOGIN_ENABLED` is unset, so the code can
+  deploy first; but it **must exist before the flag is switched on**, or sign-in by
+  number errors out (and the profile card quietly hides itself).
+Both are one new table each, re-runnable, and touch nothing existing.
 
 ### 5. Test on production before telling anyone
 1. Deploy with `PHONE_LOGIN_ENABLED` still **unset**. Confirm `/login` looks exactly as
@@ -143,6 +168,12 @@ other cron jobs).
    order history. If no SMS arrives, see Troubleshooting.
 5. Try a number that isn't a customer's: you must see the "couldn't find an account"
    message and **no SMS must arrive**.
+6. Test the new-visitor path: with a brand-new email account (or a second test
+   account), open **Your profile**, see the "Mobile sign-in" card, **Add mobile
+   number**, type a number you hold, enter the SMS code, and see "Done". Sign out,
+   then sign in at `/login/phone` with that number — you must land in the same
+   account. Then **Remove** the number and confirm `/login/phone` no longer
+   recognises it (unless it is on a paid order).
 
 To switch it off at any time: unset `PHONE_LOGIN_ENABLED` and redeploy. The button and
 page disappear; nothing else is affected.
@@ -171,7 +202,14 @@ page disappear; nothing else is affected.
 - Anyone who knows a customer's number can use up that number's attempts, so the
   real owner sees "too many attempts" for up to 15 minutes. Email and Google
   sign-in are unaffected.
-- A number shared by two customers can't be used (it never guesses which).
+- A number shared by two customers can't be used (it never guesses which) — unless
+  one of them verifies it under Your profile, after which it is theirs.
+- **"Add mobile number" lets a signed-in customer make us text a number they
+  typed** — the same code a sign-in sends, to someone who didn't ask. It is bounded
+  (5 a day per account, 10 a day to any one number, 100 a day site-wide) but not
+  zero; the only real fix is a CAPTCHA, which waits on a Cloudflare / Turnstile
+  account (see CLAUDE.md, "Risks to Watch").
+- Each account holds **one** verified number; changing it replaces the old one.
 - Only Indian mobiles are accepted.
 
 ## Troubleshooting
@@ -181,6 +219,7 @@ page disappear; nothing else is affected.
 | Button/page not showing | `PHONE_LOGIN_ENABLED` isn't exactly `true`, or a variable above is missing/empty, or `PHONE_OTP_SECRET` is under 32 chars. |
 | "We couldn't send the code right now" | MSG91 refused it — check the Vercel logs for `[phone-login] SMS send failed` (the reason MSG91 gave is logged, never the code). Usual causes: wrong `MSG91_OTP_TEMPLATE_ID`, template not mapped to the DLT template, no credit, sender header not linked. |
 | Customer says the SMS never arrived | MSG91 accepted it but the carrier dropped it — almost always a DLT template/wording mismatch. MSG91 dashboard → *OTP logs* shows delivery status. |
+| "This number is already used to sign in to another Aarna account" | Another account has already verified that number under Your profile. Use a different number, or sign in to that account. |
 | "linked to more than one account" | The number is on two different customers (shared family number). By design it won't pick one — use email or Google. |
 | "This account can't sign in with a mobile number" | Admin account, unconfirmed email, or banned. |
 | Customers says "no account found" but they have ordered | The number they typed differs from the one on the order (or the order was never paid). They can sign in by email/Google; the order phone is what's matched. |
