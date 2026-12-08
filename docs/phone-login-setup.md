@@ -30,11 +30,15 @@ until every step below is done and `PHONE_LOGIN_ENABLED=true` is set.
   6-digit SMS code. That proves they hold the number, and from then on it signs them
   in as that same account. (The card only appears when mobile sign-in is switched
   on, and never for admin accounts.) The number is stored in its own table,
-  `customer_verified_phones` — one number per account, and a number can belong to
+  `customer_verified_phones` — one number per account, and a number belongs to
   only one account.
-- **A number someone has verified wins** over order history: whoever holds the SIM
-  now (operators recycle numbers) gets the account, and a family that shared one
-  number stops being "ambiguous" the moment one of them verifies it.
+- **A verified number wins** over order history, and **the latest proof wins over an
+  earlier claim**: if a second account types the SMS code for a number another
+  account had verified, the number moves to the second one (the first just loses
+  mobile sign-in and keeps email / Google). Reason: operators recycle numbers, and
+  "first claim wins for ever" would let a number's new holder sign in as its
+  previous owner. A family that shared one number stops being "ambiguous" the moment
+  one of them verifies it.
 - **No SMS is sent** (so no credits are spent) when the number:
   - matches no customer — they're told to use email or Google;
   - matches **two or more** customers (a shared family number — about 6 numbers /
@@ -53,8 +57,7 @@ until every step below is done and `PHONE_LOGIN_ENABLED=true` is set.
   non-admin account; **5 codes a day per account**; its **own site-wide budget of
   100 SMS a day** (separate from the 300 above, so abuse of one can never lock
   customers out of the other); the per-number (5 per 15 min, 10 per day) and per-IP
-  caps are *shared* with sign-in; and a number another account has already verified
-  is refused before any SMS. Worst case, one determined person with many free
+  caps are *shared* with sign-in. Worst case, one determined person with many free
   accounts could cost about ₹20 a day before the 100 ceiling stops it, and could
   text one stranger at most 10 codes a day. The code is bound to the account that
   asked for it, and a sign-in code can't be typed into "add number" or vice versa.
@@ -210,6 +213,15 @@ page disappear; nothing else is affected.
   zero; the only real fix is a CAPTCHA, which waits on a Cloudflare / Turnstile
   account (see CLAUDE.md, "Risks to Watch").
 - Each account holds **one** verified number; changing it replaces the old one.
+- **Adding or removing a number sends no email to the account's address**, and doesn't
+  ask the person to re-confirm with their password or an email code. Someone with a
+  stolen, still-signed-in session could add their own number as a sign-in method that
+  survives a password reset. The fix is the same one noted above — email the account
+  owner on "mobile sign-in added / removed / used" — and needs a new email template
+  (Vismaya's voice), so it isn't built.
+- The SMS wording is the same for both purposes ("…is your Aarna login code"), because
+  a DLT template is fixed text; a stranger who is texted a code can't tell which
+  request caused it.
 - Only Indian mobiles are accepted.
 
 ## Troubleshooting
@@ -219,7 +231,7 @@ page disappear; nothing else is affected.
 | Button/page not showing | `PHONE_LOGIN_ENABLED` isn't exactly `true`, or a variable above is missing/empty, or `PHONE_OTP_SECRET` is under 32 chars. |
 | "We couldn't send the code right now" | MSG91 refused it — check the Vercel logs for `[phone-login] SMS send failed` (the reason MSG91 gave is logged, never the code). Usual causes: wrong `MSG91_OTP_TEMPLATE_ID`, template not mapped to the DLT template, no credit, sender header not linked. |
 | Customer says the SMS never arrived | MSG91 accepted it but the carrier dropped it — almost always a DLT template/wording mismatch. MSG91 dashboard → *OTP logs* shows delivery status. |
-| "This number is already used to sign in to another Aarna account" | Another account has already verified that number under Your profile. Use a different number, or sign in to that account. |
+| Customer says phone sign-in "stopped working" for a number that used to | Someone else verified that number under their own profile since (it moves to the latest proof). They can sign in with email / Google, or verify the number again under Your profile. |
 | "linked to more than one account" | The number is on two different customers (shared family number). By design it won't pick one — use email or Google. |
 | "This account can't sign in with a mobile number" | Admin account, unconfirmed email, or banned. |
 | Customers says "no account found" but they have ordered | The number they typed differs from the one on the order (or the order was never paid). They can sign in by email/Google; the order phone is what's matched. |

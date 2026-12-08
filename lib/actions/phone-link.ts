@@ -19,8 +19,11 @@
  *     (100/day) that is separate from the sign-in budget, so abuse of one can
  *     never lock customers out of the other;
  *   - the per-number and per-IP send caps are SHARED with sign-in, so the
- *     total texts to any one number stay capped however they were requested;
- *   - a number another account has already verified is refused before any SMS.
+ *     total texts to any one number stay capped however they were requested.
+ * A number belongs to whoever proves they hold it NOW: verifying a number that
+ * another account had verified moves it (the previous account just loses
+ * mobile sign-in and keeps email / Google). The alternative — first claim wins
+ * for ever — would let a recycled number sign its new holder in as the old one.
  * The code is purpose-bound (lib/auth/phone.ts → linkPurpose): a sign-in code
  * can't be typed in here, and a code sent for one account is useless to another.
  *
@@ -45,13 +48,13 @@ import {
   hashOtpCode,
   linkPurpose,
   otpMatches,
+  sendFailureTag,
   tail,
 } from "@/lib/auth/phone";
 import {
   claimLoginCodeAttempt,
   consumeLoginCode,
   isAdminAccount,
-  isPhoneVerifiedByAnotherCustomer,
   issueLoginCode,
   removeVerifiedPhone,
   saveVerifiedPhone,
@@ -68,7 +71,6 @@ const MESSAGES = {
   invalid_phone: "Enter a valid 10-digit mobile number.",
   rate_limited: "Too many attempts — please wait a while and try again.",
   cooldown: "A code was just sent. Please wait a few seconds before asking for another.",
-  in_use: "This number is already used to sign in to another Aarna account. Please use a different number.",
   send_failed: "We couldn't send the code right now. Please try again in a moment.",
   bad_code: "That code isn't right. Please check it and try again.",
   expired: "That code has expired or is no longer valid. Please request a new one.",
@@ -98,6 +100,10 @@ async function resolveCaller(): Promise<Who> {
   const user = data.user;
   if (!user || !user.email) return { kind: "signed_out" };
   if (!user.email_confirmed_at) return { kind: "not_allowed" };
+  // A disabled account may still hold an unexpired token — same rule as sign-in.
+  if (user.banned_until && new Date(user.banned_until).getTime() > Date.now()) {
+    return { kind: "not_allowed" };
+  }
 
   // Also makes sure the customers row exists (it self-heals) — the verified
   // number hangs off it.
@@ -134,9 +140,6 @@ export async function sendPhoneLinkOtp(phoneInput: string): Promise<PhoneLoginRe
       return fail("rate_limited");
     }
 
-    // Refuse BEFORE spending an SMS on a number someone else already owns.
-    if (await isPhoneVerifiedByAnotherCustomer(phone, who.customerId)) return fail("in_use");
-
     const budget = await checkRateLimit("phone-link-global:day", RATE_LIMITS.phoneLinkSendGlobalDaily);
     if (!budget.allowed) return fail("rate_limited");
 
@@ -163,7 +166,7 @@ export async function sendPhoneLinkOtp(phoneInput: string): Promise<PhoneLoginRe
       });
     } catch (err) {
       await voidLoginCode(codeId).catch(() => undefined);
-      console.error(`[phone-link] SMS send failed for ${tail(phone)}:`, errorTag(err));
+      console.error(`[phone-link] SMS send failed for ${tail(phone)}:`, sendFailureTag(err));
       return fail("send_failed");
     }
 
@@ -218,10 +221,9 @@ export async function verifyPhoneLinkOtp(input: VerifyPhoneLinkInput): Promise<P
     // Single use: if a concurrent request already redeemed this code, stop.
     if (!(await consumeLoginCode(claimed.id))) return fail("expired");
 
-    // Someone else may have verified this number while the SMS was in flight.
-    if (await isPhoneVerifiedByAnotherCustomer(phone, who.customerId)) return fail("in_use");
-    // The unique constraint — not the check above — is what finally decides a race.
-    if ((await saveVerifiedPhone(who.customerId, phone)) === "taken") return fail("in_use");
+    // Typing the right code proves the person holds this number right now, so
+    // it becomes this account's — taking it from any account that had it.
+    await saveVerifiedPhone(who.customerId, phone);
 
     return { ok: true, maskedPhone: maskIndianMobile(phone) };
   } catch (err) {
@@ -233,6 +235,9 @@ export async function verifyPhoneLinkOtp(input: VerifyPhoneLinkInput): Promise<P
 /** Stops this account signing in with its mobile number. */
 export async function removeLinkedPhone(): Promise<PhoneLoginResult> {
   try {
+    // Same switch as the rest: with mobile sign-in off, this does nothing and
+    // touches nothing (the table needn't even exist yet).
+    if (!getPhoneLoginConfig()) return fail("unavailable");
     const who = await resolveCaller();
     if (who.kind === "signed_out") return fail("not_signed_in");
     if (who.kind === "not_allowed") return fail("admin");

@@ -128,3 +128,18 @@ export function errorTag(err: unknown): string {
   const detail = [e.status, e.code, e.cause?.code].filter((v) => v !== undefined && v !== null).join("/");
   return detail ? `${e.name} (${detail})` : e.name;
 }
+
+/**
+ * Like `errorTag`, but for a failed SMS send: MSG91's own refusal reason ("Template
+ * ID not found", "insufficient balance"…) is what an admin needs to fix a go-live
+ * problem, and `Msg91Error` messages are built to never carry the code or the
+ * full number (lib/msg91) — so they are logged, with any long digit run masked
+ * in case MSG91 echoes the number back. (Matched by name, not `instanceof`, so
+ * this file doesn't import the SMS module.)
+ */
+export function sendFailureTag(err: unknown): string {
+  if (err instanceof Error && err.name === "Msg91Error") {
+    return `Msg91Error: ${err.message.replace(/\d{6,}/g, "…")}`;
+  }
+  return errorTag(err);
+}
