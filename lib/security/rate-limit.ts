@@ -55,6 +55,23 @@ export const RATE_LIMITS = {
   confirmResendByEmail: { maxAttempts: 5, windowSeconds: 15 * 60 },
   confirmResendByIp: { maxAttempts: 10, windowSeconds: 15 * 60 },
   couponApplyByIp: { maxAttempts: 20, windowSeconds: 10 * 60 },
+  // Mobile-number (SMS OTP) login. Every send costs real money and every
+  // verify is a guess at someone's account, so these are tighter than the
+  // email equivalents: per number (stops one victim being SMS-bombed or
+  // guessed at), a per-number DAILY cap (a slow drip stays bounded), and per
+  // IP (one attacker probing many numbers). Sends only ever go to numbers
+  // that are on a customer's PAID order, so the cost exposure is bounded by
+  // the customer base times these caps — and the global daily budget below is
+  // the hard ceiling on top of that.
+  phoneOtpSendByPhone: { maxAttempts: 5, windowSeconds: 15 * 60, alertLabel: "Repeated mobile-login code requests for one number" },
+  phoneOtpSendByPhoneDaily: { maxAttempts: 10, windowSeconds: 24 * 60 * 60 },
+  phoneOtpSendByIp: { maxAttempts: 15, windowSeconds: 15 * 60, alertLabel: "Repeated mobile-login code requests from one connection" },
+  phoneOtpVerifyByPhone: { maxAttempts: 10, windowSeconds: 15 * 60, alertLabel: "Repeated mobile-login code failures for one number" },
+  phoneOtpVerifyByIp: { maxAttempts: 30, windowSeconds: 15 * 60, alertLabel: "Repeated mobile-login code attempts from one connection" },
+  // Every mobile-login SMS the whole site sends in a day. Real use is a
+  // handful a day; hitting this means something is wrong (or being abused),
+  // so it stops sending and emails the admins once.
+  phoneOtpSendGlobalDaily: { maxAttempts: 300, windowSeconds: 24 * 60 * 60, alertLabel: "Daily mobile-login SMS budget reached — sending paused" },
 } as const satisfies Record<string, RateLimitOptions>;
 
 /**
@@ -148,8 +165,9 @@ export async function getClientIp(): Promise<string> {
 /**
  * Deletes rate-limit rows old enough that no in-flight window could still
  * reference them. Called from the daily cron (app/api/cron/cleanup-orders)
- * — every window here is at most an hour wide (see RATE_LIMITS), so a day
- * of slack is generous, not tight.
+ * — every window here is at most a day wide (see RATE_LIMITS), and a window's
+ * row starts no earlier than its own width ago, so a 24h cutoff never deletes
+ * a row whose window is still open.
  */
 export async function cleanupOldRateLimitAttempts(olderThanHours = 24): Promise<number> {
   const cutoff = new Date(Date.now() - olderThanHours * 60 * 60 * 1000);

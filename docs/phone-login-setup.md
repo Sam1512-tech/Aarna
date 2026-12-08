@@ -1,0 +1,186 @@
+# Mobile-number (SMS OTP) login — setup & go-live checklist
+
+The code for this is built and **switched off**. Nothing on the live site changes
+until every step below is done and `PHONE_LOGIN_ENABLED=true` is set.
+
+## What it does (and deliberately doesn't)
+
+- A customer taps **"Or sign in with your mobile number"** on `/login`, enters their
+  10-digit number, gets a 6-digit SMS, types it in, and is signed in as **their
+  existing account** — same orders, addresses, wishlist and cart as signing in with
+  email or Google.
+- It works for a number that is the phone on a **paid order** the customer placed
+  (paid, partly refunded or refunded; a cash-on-delivery order counts once it has
+  been delivered and paid). Deliberately **not** the profile phone or saved
+  addresses: a signed-in customer types those in with nothing checking them, so
+  anyone with a free account could attach a stranger's number and make us text
+  it. A paid order costs real money, which is what keeps SMS spend and misuse
+  bounded. On the live data this covers 214 of the 215 paying customers (the
+  other has a UAE number — only Indian mobiles are accepted). Customers who
+  registered but never completed an order use email or Google, as before.
+- Stored numbers are only trusted when they look like a real Indian mobile (10
+  digits starting 6–9, optionally with a leading `0` / `91` / `+91`), so a
+  foreign number, junk text or a typo with an extra digit can never match by
+  accident of its last 10 digits.
+- It **never creates a new account.** Every order, invoice, return and refund email
+  in this shop needs a customer email, so a phone-only account would break them.
+  A brand-new visitor signs up with email or Google; after their first order their
+  number is on file and works here.
+- **No SMS is sent** (so no credits are spent) when the number:
+  - matches no customer — they're told to use email or Google;
+  - matches **two or more** customers (a shared family number — about 6 numbers /
+    12 customers today) — never guesses, tells them to use email or Google;
+  - belongs to an **admin** account (admins keep email / Google — a SIM swap must
+    not become admin access);
+  - belongs to an account whose email was never confirmed, or that is banned.
+    (These last two get exactly the same "couldn't find an account" reply as an
+    unknown number, so the form can't be used to find out who is an admin.)
+- A **site-wide ceiling of 300 login SMS a day** stops sending and emails the
+  admins once — real use is a handful a day, so hitting it means something is
+  wrong. Customers just use email / Google meanwhile. It resets at midnight UTC
+  (5:30 AM IST).
+
+## One-time setup (Sam does this on Arpitha's behalf)
+
+### 1. DLT registration (India, mandatory before any OTP SMS can be delivered)
+TRAI's DLT is a one-time registration with **any one** operator's portal — it is
+shared by all operators, so it doesn't matter whose portal is used. MSG91's own
+docs recommend **SmartPing** for quick approvals (Airtel and Jio TrueConnect also
+work). Costs and timing: the operator fee is about **₹5,000 + GST (≈ ₹5,900)**
+once and a small yearly renewal (the earlier estimate was ₹590/year — confirm on
+the portal); MSG91 says each approval takes about 3–7 days, so **plan 1–3 weeks
+end to end**. MSG91's optional "Premium DLT Support" (₹1,500 + GST on top) assigns
+someone to do the portal work for you.
+
+Aarna Label's GSTIN shows a firm-type PAN (4th character `F`), so the
+authorised signatory is a partner. If Sam fills the forms in, Arpitha (a partner)
+signs a short **authorisation letter on the firm's letterhead** naming him.
+
+Do these four in this order (MSG91's own order — the chain comes before the header):
+
+1. **Principal Entity (PE) registration** — register Aarna Label on the portal.
+   Typically asked for: business PAN, GST certificate, proof of address, the
+   signatory's ID, and the authorisation letter. The OTP and verification link go
+   to the mobile / email typed into the form. On SmartPing write
+   `Referred by MSG91 (Walkover)` in the remarks. Result: a **19-digit Entity /
+   PE ID** and portal login by email.
+2. **PE–TM chain binding** — on the portal go to *PE-TM Chain → New Chain / New
+   Request* and add **Walkover Web Solutions Pvt. Ltd**, Telemarketer ID
+   `1302157225275643280`, as your telemarketer (MSG91 is the only one to add).
+   Then fill MSG91's PE-TM request form (linked from MSG91's "PE-TM Chain Binding
+   on DLT" help page); about an hour later the request shows *Pending at PE* and
+   **you must click Approve** on the portal. Without this chain, messages are
+   rejected.
+3. **Header (sender ID)** — a 6-letter name matching the brand, e.g. `AARNAL`
+   (have two alternatives ready; it must be free). Header type *Others* (not
+   Promotional). From 6 May 2025 the operators add a suffix by category, so an
+   OTP arrives from something like `AD-AARNAL-S` — nothing to do on our side.
+4. **Content template** — *Content Template* (not *Consent Template*), category
+   **Service Implicit** (OTPs, order updates — no DND blocking, no consent upload).
+   `{#var#}` is the DLT placeholder for the code:
+
+   ```
+   {#var#} is your Aarna login code. It is valid for 10 minutes. Do not share it with anyone.
+   ```
+
+   The operator may ask for edits before approving; that's fine. The app only
+   depends on the code arriving in the one variable. Copy the approved
+   **Template ID** (19 digits).
+
+### 2. MSG91 account
+1. Sign up at msg91.com (Aarna Label's details), add credit (₹500 lasts a long time at
+   about ₹0.15–0.20 per delivered OTP).
+2. **Map the DLT entity to the header:** *SMS → Sender ID → Create Sender ID* —
+   Destination India, the approved header, and paste the **Entity / PE ID** into the
+   field labelled "DLT Template ID" (a misleading label — it wants the Entity ID,
+   not the Header ID and not the template ID).
+3. **Create the OTP template** in MSG91's OTP section. Paste the approved wording,
+   replacing the DLT placeholder with MSG91's `##OTP##` variable (the SendOTP API
+   requires that variable in the template):
+
+   ```
+   ##OTP## is your Aarna login code. It is valid for 10 minutes. Do not share it with anyone.
+   ```
+
+   Enter the DLT **Template ID** and the approved header, save, and if it shows
+   Pending refresh until approved, then mark it as the default / active version.
+   Copy the resulting **template ID**.
+4. Copy the account's **Authkey** from the MSG91 dashboard.
+
+Sources: MSG91 help — *DLT Process*, *Entity Registration on DLT Platform*,
+*PE-TM Chain Binding on DLT*, *Suffix in SMS Sender Id*, *Get Approval for your SMS
+Content on DLT Platform*, *Map your DLT Entity (PE) Id with DLT approved Header*,
+*DLT Premium Support* (msg91.com/help/dlt-registration-in-india). Portal screens and
+fees change — if something here disagrees with the portal, trust the portal.
+
+### 3. Environment variables (Vercel → Project → Settings → Environment Variables → *Production*)
+
+| Variable | Value |
+|---|---|
+| `MSG91_AUTH_KEY` | the Authkey from step 2.4 |
+| `MSG91_OTP_TEMPLATE_ID` | the template ID from step 2.3 |
+| `PHONE_OTP_SECRET` | any new random string, ≥ 32 chars — `openssl rand -hex 32`. Don't reuse another secret. |
+| `SUPABASE_SERVICE_ROLE_KEY` | Supabase → Project Settings → API → `service_role` (**secret** — also in `.env.local`). **Check it exists in Vercel Production** — nothing else in the app used it before this feature. |
+| `PHONE_LOGIN_ENABLED` | leave **unset** until the test in step 5 passes, then set to `true` |
+
+Paste values one at a time (bulk paste corrupts them — see CLAUDE.md). A stray
+space/newline is trimmed, and an empty value counts as unset.
+
+### 4. Database table (already applied before deploy)
+`scripts/apply-phone-login-codes-schema.ts` creates the `phone_login_codes` table.
+It is additive and re-runnable. It must exist **before** the code deploys (the daily
+cleanup cron deletes from it — though that step is isolated and can't break the
+other cron jobs).
+
+### 5. Test on production before telling anyone
+1. Deploy with `PHONE_LOGIN_ENABLED` still **unset**. Confirm `/login` looks exactly as
+   before and `/login/phone` shows the site's "page not found" page (no sign-in form).
+2. Set `PHONE_LOGIN_ENABLED=true`, redeploy.
+3. On `/login` you should now see "Or sign in with your mobile number". Use **your own
+   number**, which must be on one of your own past orders (an account that is *not*
+   an admin account — admins are refused by design).
+4. You should get the SMS within seconds and land signed in on `/account`, with your
+   order history. If no SMS arrives, see Troubleshooting.
+5. Try a number that isn't a customer's: you must see the "couldn't find an account"
+   message and **no SMS must arrive**.
+
+To switch it off at any time: unset `PHONE_LOGIN_ENABLED` and redeploy. The button and
+page disappear; nothing else is affected.
+
+## How the code is kept safe
+
+- 6 random digits, stored only as a keyed hash (`HMAC-SHA256` with `PHONE_OTP_SECRET`),
+  valid 10 minutes, **5 wrong guesses kills the code**, single use, and a newer code
+  retires older ones.
+- Rate limits on sending (per number, per number per day, per IP) and on guessing
+  (per number, per IP); an admin alert email fires the first time a limit is breached.
+- MSG91 is only the courier. We never use its "verify" endpoint. MSG91 reports errors
+  as HTTP 200 with `type: "error"`, so only an explicit `type: "success"` counts as sent.
+- Who a number belongs to is re-checked when the code is redeemed, and the session
+  that results is checked to be for that exact customer, or it is signed straight back out.
+
+## Known limits (decisions, not bugs)
+
+- **A number is a key to the account, and the number isn't verified at checkout.**
+  If a customer once gave a friend's or relative's number as the delivery phone, or
+  the carrier later re-issues an old number to someone new (typically after ~90 days
+  of inactivity), whoever holds that number can sign in as that customer — and see
+  their orders and addresses. That is the nature of "link by number". The obvious
+  mitigation, not built yet: email the account's address on every mobile sign-in
+  ("you just signed in with your mobile number — wasn't you?").
+- Anyone who knows a customer's number can use up that number's attempts, so the
+  real owner sees "too many attempts" for up to 15 minutes. Email and Google
+  sign-in are unaffected.
+- A number shared by two customers can't be used (it never guesses which).
+- Only Indian mobiles are accepted.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| Button/page not showing | `PHONE_LOGIN_ENABLED` isn't exactly `true`, or a variable above is missing/empty, or `PHONE_OTP_SECRET` is under 32 chars. |
+| "We couldn't send the code right now" | MSG91 refused it — check the Vercel logs for `[phone-login] SMS send failed` (the reason MSG91 gave is logged, never the code). Usual causes: wrong `MSG91_OTP_TEMPLATE_ID`, template not mapped to the DLT template, no credit, sender header not linked. |
+| Customer says the SMS never arrived | MSG91 accepted it but the carrier dropped it — almost always a DLT template/wording mismatch. MSG91 dashboard → *OTP logs* shows delivery status. |
+| "linked to more than one account" | The number is on two different customers (shared family number). By design it won't pick one — use email or Google. |
+| "This account can't sign in with a mobile number" | Admin account, unconfirmed email, or banned. |
+| Customers says "no account found" but they have ordered | The number they typed differs from the one on the order (or the order was never paid). They can sign in by email/Google; the order phone is what's matched. |

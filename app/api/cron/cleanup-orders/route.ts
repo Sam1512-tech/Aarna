@@ -4,6 +4,7 @@ import {
   deleteStaleUnpaidOrders,
   releaseExpiredCheckoutHolds,
 } from "@/lib/db/queries/orders";
+import { cleanupOldLoginCodes } from "@/lib/db/queries/phone-login";
 import { cleanupOldRateLimitAttempts } from "@/lib/security/rate-limit";
 
 export const runtime = "nodejs";
@@ -60,11 +61,21 @@ export async function GET(req: Request) {
   const releasedHolds = await releaseExpiredCheckoutHolds();
   const result = await deleteStaleUnpaidOrders(STALE_DAYS);
   const rateLimitRowsDeleted = await cleanupOldRateLimitAttempts();
+  // Mobile-login codes are throwaway (10-minute life). Isolated in its own
+  // try/catch on purpose: this is housekeeping for a side feature, and it must
+  // never stop the order/stock/shipment maintenance around it from running.
+  let loginCodesDeleted = 0;
+  try {
+    loginCodesDeleted = await cleanupOldLoginCodes();
+  } catch (err) {
+    console.error("[cron] cleanupOldLoginCodes failed:", err);
+  }
   const staleShipments = await alertStaleShipments();
   return NextResponse.json({
     ok: true,
     releasedHolds,
     rateLimitRowsDeleted,
+    loginCodesDeleted,
     staleShipments,
     ...result,
   });

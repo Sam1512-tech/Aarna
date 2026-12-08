@@ -366,7 +366,7 @@ function GoogleGlyph() {
   );
 }
 
-function SubmitButton({
+export function SubmitButton({
   disabled,
   label,
   id,
@@ -398,7 +398,7 @@ interface OtpInputProps {
   onChange: (next: string[]) => void;
   onComplete?: () => void;
 }
-function OtpInput({ value, onChange, onComplete }: OtpInputProps) {
+export function OtpInput({ value, onChange, onComplete }: OtpInputProps) {
   const refs = useRef<Array<HTMLInputElement | null>>([]);
 
   function setDigit(i: number, digit: string) {
