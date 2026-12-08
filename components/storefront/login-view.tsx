@@ -28,6 +28,10 @@ interface LoginViewProps {
   /** Error code forwarded via ?error= from /auth/callback (expired/invalid
    *  recovery or OAuth link, or a missing code) — shown as a friendly notice. */
   initialError?: string;
+  /** Show the "sign in with your mobile number" entry point. Server-decided
+   *  (see isPhoneLoginEnabled) so it only appears when SMS login is fully
+   *  configured and switched on — never a button that leads nowhere. */
+  phoneLoginEnabled?: boolean;
 }
 
 type Mode = "password" | "otp";
@@ -38,7 +42,7 @@ const AUTH_CALLBACK_ERRORS: Record<string, string> = {
     "That link has expired or was already used — please request a new one.",
 };
 
-export function LoginView({ nextPath, initialError }: LoginViewProps) {
+export function LoginView({ nextPath, initialError, phoneLoginEnabled = false }: LoginViewProps) {
   const router = useRouter();
   const [mode, setMode] = useState<Mode>("password");
   const [email, setEmail] = useState("");
@@ -306,6 +310,17 @@ export function LoginView({ nextPath, initialError }: LoginViewProps) {
                 : "Prefer a password? Sign in the classic way"}
             </button>
           </div>
+
+          {phoneLoginEnabled ? (
+            <div className="text-center">
+              <Link
+                href={`/login/phone?next=${encodeURIComponent(nextPath)}`}
+                className="soft-link text-xs text-charcoal/55 hover:text-cocoa"
+              >
+                Or sign in with your mobile number
+              </Link>
+            </div>
+          ) : null}
         </div>
 
         <div className="mt-10 flex items-center gap-2 text-xs text-charcoal/45">
