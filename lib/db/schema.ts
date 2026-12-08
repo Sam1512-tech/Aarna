@@ -846,6 +846,27 @@ export const rateLimitAttempts = pgTable(
 );
 
 /**
+ * A mobile number a customer has PROVED they hold (by typing the SMS code while
+ * signed in). Lets someone who has never placed an order sign in with their
+ * number. Deliberately its own table, not a column on `customers`: no existing
+ * query reads it, so adding it can't disturb any live page, and `customers.phone`
+ * stays what it always was — a number the customer typed in, unchecked.
+ *
+ * `phone` is UNIQUE (a number can verify for only one account) and
+ * `customer_id` is the primary key (one number per account — simple to explain,
+ * and a change is just "verify a new one"). Rows vanish with the customer.
+ */
+export const customerVerifiedPhones = pgTable("customer_verified_phones", {
+  customerId: uuid("customer_id")
+    .primaryKey()
+    .references(() => customers.id, { onDelete: "cascade" }),
+  phone: varchar("phone", { length: 10 }).notNull().unique(),
+  verifiedAt: timestamp("verified_at", { withTimezone: true })
+    .defaultNow()
+    .notNull(),
+});
+
+/**
  * One-time codes for mobile-number (SMS OTP) login — see lib/actions/phone-auth.ts.
  *
  * Only a keyed HMAC of the code is stored (never the code itself), tied to the

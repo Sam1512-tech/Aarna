@@ -72,6 +72,12 @@ export const RATE_LIMITS = {
   // handful a day; hitting this means something is wrong (or being abused),
   // so it stops sending and emails the admins once.
   phoneOtpSendGlobalDaily: { maxAttempts: 300, windowSeconds: 24 * 60 * 60, alertLabel: "Daily mobile-login SMS budget reached — sending paused" },
+  // "Add my number to my account" is the one place a signed-in customer can
+  // make us text a number they typed in, so it is bounded three more ways: per
+  // account per day, and its own site-wide budget (kept apart from the sign-in
+  // budget above so abuse of one can never lock customers out of the other).
+  phoneLinkSendByCustomerDaily: { maxAttempts: 5, windowSeconds: 24 * 60 * 60 },
+  phoneLinkSendGlobalDaily: { maxAttempts: 100, windowSeconds: 24 * 60 * 60, alertLabel: "Daily 'add mobile number' SMS budget reached — sending paused" },
 } as const satisfies Record<string, RateLimitOptions>;
 
 /**

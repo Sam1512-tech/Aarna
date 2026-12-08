@@ -4,7 +4,9 @@ import {
   getPhoneLoginConfig,
   hashOtpCode,
   isPhoneLoginEnabled,
+  linkPurpose,
   otpMatches,
+  sendFailureTag,
 } from "./phone";
 
 const SECRET = "s".repeat(40);
@@ -138,5 +140,39 @@ describe("hashOtpCode / otpMatches", () => {
     expect(otpMatches(SECRET, id, phone, "123456", "")).toBe(false);
     expect(otpMatches(SECRET, id, phone, "123456", "abc")).toBe(false);
     expect(otpMatches(SECRET, id, phone, "123456", "z".repeat(64))).toBe(false);
+  });
+});
+
+describe("purpose-bound codes", () => {
+  const id = "11111111-1111-4111-8111-111111111111";
+  const phone = "9876543210";
+
+  it("the default (sign-in) hash is unchanged by the purpose parameter's existence", () => {
+    expect(hashOtpCode(SECRET, id, phone, "123456")).toBe(hashOtpCode(SECRET, id, phone, "123456", undefined));
+  });
+
+  it("a link code never matches as a sign-in code, nor the reverse, nor for another account", () => {
+    const meHash = hashOtpCode(SECRET, id, phone, "123456", linkPurpose("acct-me"));
+    expect(otpMatches(SECRET, id, phone, "123456", meHash, linkPurpose("acct-me"))).toBe(true);
+    expect(otpMatches(SECRET, id, phone, "123456", meHash)).toBe(false);
+    expect(otpMatches(SECRET, id, phone, "123456", meHash, linkPurpose("acct-other"))).toBe(false);
+    const signInHash = hashOtpCode(SECRET, id, phone, "123456");
+    expect(otpMatches(SECRET, id, phone, "123456", signInHash, linkPurpose("acct-me"))).toBe(false);
+  });
+});
+
+describe("sendFailureTag", () => {
+  it("keeps MSG91's refusal reason but masks any long digit run (a number it may echo)", () => {
+    const err = Object.assign(new Error("MSG91 did not accept the SMS (HTTP 200): bad mobile 919876543210"), {
+      name: "Msg91Error",
+    });
+    const tag = sendFailureTag(err);
+    expect(tag).toContain("did not accept the SMS");
+    expect(tag).not.toContain("9876543210");
+  });
+
+  it("any other error is reduced to its name / codes only", () => {
+    const err = Object.assign(new Error("Failed query: ... 9876543210"), { code: "XX000" });
+    expect(sendFailureTag(err)).not.toContain("9876543210");
   });
 });

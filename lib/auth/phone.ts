@@ -73,14 +73,26 @@ export function generateOtpCode(): string {
 /**
  * Keyed hash of a code. Bound to the code row's id and the number as well as
  * the secret, so a hash copied from one row can't be replayed against another.
+ *
+ * `purpose` binds it to what the code is FOR: a sign-in code (the default —
+ * unchanged, so nothing issued before this existed is affected) can't be typed
+ * into "add this number to my account", and a code sent to add a number to one
+ * account (`link:<customer id>`) can't be used by a different account.
  */
 export function hashOtpCode(
   secret: string,
   codeId: string,
   phone: string,
   code: string,
+  purpose?: string,
 ): string {
-  return createHmac("sha256", secret).update(`${codeId}:${phone}:${code}`).digest("hex");
+  const parts = purpose ? [codeId, phone, code, purpose] : [codeId, phone, code];
+  return createHmac("sha256", secret).update(parts.join(":")).digest("hex");
+}
+
+/** Purpose string for a code that proves a number for one specific signed-in account. */
+export function linkPurpose(customerId: string): string {
+  return `link:${customerId}`;
 }
 
 /** Constant-time comparison of a stored hash against the hash of what was typed. */
@@ -90,11 +102,44 @@ export function otpMatches(
   phone: string,
   code: string,
   storedHash: string,
+  purpose?: string,
 ): boolean {
-  const expected = Buffer.from(hashOtpCode(secret, codeId, phone, code), "hex");
+  const expected = Buffer.from(hashOtpCode(secret, codeId, phone, code, purpose), "hex");
   const actual = Buffer.from(storedHash, "hex");
   // timingSafeEqual throws on a length mismatch (a corrupt/empty stored value)
   // — treat that as "no match" instead of letting it surface as a 500.
   if (expected.length !== actual.length || actual.length === 0) return false;
   return timingSafeEqual(expected, actual);
+}
+
+/** Last 4 digits only — enough to correlate a log line, never the whole number. */
+export function tail(phone: string): string {
+  return `…${phone.slice(-4)}`;
+}
+
+/**
+ * A log-safe description of an error. Never `err.message`: a failed Drizzle
+ * query's message is "Failed query: <sql> params: <params>", which here would
+ * print the customer's phone, email and code hash into the logs.
+ */
+export function errorTag(err: unknown): string {
+  if (!(err instanceof Error)) return "unknown error";
+  const e = err as Error & { status?: number; code?: string; cause?: { code?: string } };
+  const detail = [e.status, e.code, e.cause?.code].filter((v) => v !== undefined && v !== null).join("/");
+  return detail ? `${e.name} (${detail})` : e.name;
+}
+
+/**
+ * Like `errorTag`, but for a failed SMS send: MSG91's own refusal reason ("Template
+ * ID not found", "insufficient balance"…) is what an admin needs to fix a go-live
+ * problem, and `Msg91Error` messages are built to never carry the code or the
+ * full number (lib/msg91) — so they are logged, with any long digit run masked
+ * in case MSG91 echoes the number back. (Matched by name, not `instanceof`, so
+ * this file doesn't import the SMS module.)
+ */
+export function sendFailureTag(err: unknown): string {
+  if (err instanceof Error && err.name === "Msg91Error") {
+    return `Msg91Error: ${err.message.replace(/\d{6,}/g, "…")}`;
+  }
+  return errorTag(err);
 }

@@ -30,11 +30,39 @@ type Rows<T> = T[];
  * `normalizeIndianMobile`. A landline ("080 2345 6789"), a foreign number or a
  * mistyped extra digit never matches by accident of its last 10 digits.
  *
+ * The other way a number becomes someone's is `customer_verified_phones`: the
+ * customer proved they hold it by typing an SMS code while signed in (that is
+ * how a visitor who has never ordered gets mobile sign-in). That is strictly
+ * stronger evidence than a number typed on an order, so when a verified row
+ * exists it WINS outright and the order history is not consulted — the current
+ * holder of a number (it may have been recycled by the operator) is the account
+ * that gets the sign-in code, and a shared family number stops being ambiguous
+ * the moment one of them verifies it. The table's UNIQUE(phone) means at most
+ * one verified owner (and moves to whoever proves the number most recently —
+ * see saveVerifiedPhone).
+ *
  * Returns DISTINCT customer ids. The caller treats 0 as "no account", exactly 1
  * as the match, and 2+ as ambiguous (a family sharing one number) — it must
  * never guess between them.
  */
 export async function findCustomerIdsByPhone(phone: string): Promise<string[]> {
+  let verified: Rows<{ id: string }> = [];
+  try {
+    verified = (await db.execute(sql`
+      SELECT customer_id::text AS id
+      FROM customer_verified_phones
+      WHERE phone = ${phone}
+    `)) as unknown as Rows<{ id: string }>;
+  } catch (err) {
+    // The table is created by a one-off script. If the feature is switched on
+    // before that has run, sign-in by an ORDER number must keep working — so
+    // "table doesn't exist yet" (Postgres 42P01) means "nobody has verified a
+    // number", exactly as an empty table would. Any other error is a real
+    // outage and still surfaces.
+    if (!isUndefinedTable(err)) throw err;
+  }
+  if (verified.length > 0) return verified.map((r) => r.id);
+
   const rows = (await db.execute(sql`
     SELECT DISTINCT o.customer_id::text AS id
     FROM orders o
@@ -155,4 +183,61 @@ export async function cleanupOldLoginCodes(olderThanHours = 24): Promise<number>
     RETURNING id
   `)) as unknown as Rows<{ id: string }>;
   return rows.length;
+}
+
+// ---------------------------------------------------------------------------
+// Verified numbers ("add my mobile number to my account")
+// ---------------------------------------------------------------------------
+
+function isUndefinedTable(err: unknown): boolean {
+  const e = err as { code?: string; cause?: { code?: string } } | null;
+  return e?.code === "42P01" || e?.cause?.code === "42P01";
+}
+
+/** The number this customer has verified, or null. */
+export async function getVerifiedPhone(customerId: string): Promise<string | null> {
+  const rows = (await db.execute(sql`
+    SELECT phone FROM customer_verified_phones WHERE customer_id = ${customerId}::uuid
+  `)) as unknown as Rows<{ phone: string }>;
+  return rows[0]?.phone ?? null;
+}
+
+/**
+ * Records that this customer holds this number (replacing any number they had
+ * verified before) — taking it from any other account that had it.
+ *
+ * Proving you hold a number RIGHT NOW (typing the SMS code) is the strongest
+ * evidence there is, so it outranks an earlier claim: if first-come-first-served
+ * were final, a number the operator recycled to a new person could never be
+ * claimed by them, and they could instead sign in as its previous owner. The
+ * previous account just loses mobile sign-in (it still has email / Google).
+ *
+ * Done in one transaction under a per-number advisory lock, so two accounts
+ * finishing verification of the same number at the same instant are processed
+ * one after the other — the later proof wins — instead of one of them hitting
+ * the UNIQUE(phone) constraint. (The constraint remains the backstop: if it
+ * ever fires anyway the error surfaces, and the caller reports a generic error.)
+ */
+export async function saveVerifiedPhone(customerId: string, phone: string): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`phone-verified:${phone}`}))`);
+    await tx.execute(sql`
+      DELETE FROM customer_verified_phones
+      WHERE phone = ${phone} AND customer_id <> ${customerId}::uuid
+    `);
+    await tx.execute(sql`
+      INSERT INTO customer_verified_phones (customer_id, phone)
+      VALUES (${customerId}::uuid, ${phone})
+      ON CONFLICT (customer_id) DO UPDATE SET phone = EXCLUDED.phone, verified_at = now()
+    `);
+  });
+}
+
+/** Removes the customer's verified number. Returns whether there was one. */
+export async function removeVerifiedPhone(customerId: string): Promise<boolean> {
+  const rows = (await db.execute(sql`
+    DELETE FROM customer_verified_phones WHERE customer_id = ${customerId}::uuid
+    RETURNING customer_id
+  `)) as unknown as Rows<{ customer_id: string }>;
+  return rows.length > 0;
 }
