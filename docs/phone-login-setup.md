@@ -43,28 +43,57 @@ until every step below is done and `PHONE_LOGIN_ENABLED=true` is set.
 ## One-time setup (Sam does this on Arpitha's behalf)
 
 ### 1. DLT registration (India, mandatory before any OTP SMS can be delivered)
-Done on a telecom operator's DLT portal (Jio / Airtel / Vi / BSNL — pick one). Needs Aarna Label's PAN / GST and
-authorised-signatory details. Costs and timing are the Sep 2026 estimates from the
-briefing (about **₹5,900 once + ₹590/year**, 7–21 business days) — confirm on the portal.
+TRAI's DLT is a one-time registration with **any one** operator's portal — it is
+shared by all operators, so it doesn't matter whose portal is used. MSG91's own
+docs recommend **SmartPing** for quick approvals (Airtel and Jio TrueConnect also
+work). Costs and timing: the operator fee is about **₹5,000 + GST (≈ ₹5,900)**
+once and a small yearly renewal (the earlier estimate was ₹590/year — confirm on
+the portal); MSG91 says each approval takes about 3–7 days, so **plan 1–3 weeks
+end to end**. MSG91's optional "Premium DLT Support" (₹1,500 + GST on top) assigns
+someone to do the portal work for you.
 
-Register, in this order:
-1. **Principal Entity (PE)** — Aarna Label.
-2. **Sender ID / header** — a 6-letter header, e.g. `AARNAL` (whatever is available).
-3. **Content template** (the OTP / transactional category on the operator's portal).
-   Suggested wording — `{#var#}` is the DLT placeholder for the code:
+Aarna Label's GSTIN shows a firm-type PAN (4th character `F`), so the
+authorised signatory is a partner. If Sam fills the forms in, Arpitha (a partner)
+signs a short **authorisation letter on the firm's letterhead** naming him.
+
+Do these four in this order (MSG91's own order — the chain comes before the header):
+
+1. **Principal Entity (PE) registration** — register Aarna Label on the portal.
+   Typically asked for: business PAN, GST certificate, proof of address, the
+   signatory's ID, and the authorisation letter. The OTP and verification link go
+   to the mobile / email typed into the form. On SmartPing write
+   `Referred by MSG91 (Walkover)` in the remarks. Result: a **19-digit Entity /
+   PE ID** and portal login by email.
+2. **PE–TM chain binding** — on the portal go to *PE-TM Chain → New Chain / New
+   Request* and add **Walkover Web Solutions Pvt. Ltd**, Telemarketer ID
+   `1302157225275643280`, as your telemarketer (MSG91 is the only one to add).
+   Then fill MSG91's PE-TM request form (linked from MSG91's "PE-TM Chain Binding
+   on DLT" help page); about an hour later the request shows *Pending at PE* and
+   **you must click Approve** on the portal. Without this chain, messages are
+   rejected.
+3. **Header (sender ID)** — a 6-letter name matching the brand, e.g. `AARNAL`
+   (have two alternatives ready; it must be free). Header type *Others* (not
+   Promotional). From 6 May 2025 the operators add a suffix by category, so an
+   OTP arrives from something like `AD-AARNAL-S` — nothing to do on our side.
+4. **Content template** — *Content Template* (not *Consent Template*), category
+   **Service Implicit** (OTPs, order updates — no DND blocking, no consent upload).
+   `{#var#}` is the DLT placeholder for the code:
 
    ```
    {#var#} is your Aarna login code. It is valid for 10 minutes. Do not share it with anyone.
    ```
 
-   The operator may ask for changes before approving; that's fine. The app only
-   depends on the code arriving in the one variable.
+   The operator may ask for edits before approving; that's fine. The app only
+   depends on the code arriving in the one variable. Copy the approved
+   **Template ID** (19 digits).
 
 ### 2. MSG91 account
 1. Sign up at msg91.com (Aarna Label's details), add credit (₹500 lasts a long time at
    about ₹0.15–0.20 per delivered OTP).
-2. **Link the DLT entity** in MSG91 (add the PE ID and the approved sender header) —
-   MSG91's own DLT guide / support walks through this; menu names there change.
+2. **Map the DLT entity to the header:** *SMS → Sender ID → Create Sender ID* —
+   Destination India, the approved header, and paste the **Entity / PE ID** into the
+   field labelled "DLT Template ID" (a misleading label — it wants the Entity ID,
+   not the Header ID and not the template ID).
 3. **Create the OTP template** in MSG91's OTP section. Paste the approved wording,
    replacing the DLT placeholder with MSG91's `##OTP##` variable (the SendOTP API
    requires that variable in the template):
@@ -73,8 +102,16 @@ Register, in this order:
    ##OTP## is your Aarna login code. It is valid for 10 minutes. Do not share it with anyone.
    ```
 
-   Map it to the DLT template ID. Copy the resulting **template ID**.
+   Enter the DLT **Template ID** and the approved header, save, and if it shows
+   Pending refresh until approved, then mark it as the default / active version.
+   Copy the resulting **template ID**.
 4. Copy the account's **Authkey** from the MSG91 dashboard.
+
+Sources: MSG91 help — *DLT Process*, *Entity Registration on DLT Platform*,
+*PE-TM Chain Binding on DLT*, *Suffix in SMS Sender Id*, *Get Approval for your SMS
+Content on DLT Platform*, *Map your DLT Entity (PE) Id with DLT approved Header*,
+*DLT Premium Support* (msg91.com/help/dlt-registration-in-india). Portal screens and
+fees change — if something here disagrees with the portal, trust the portal.
 
 ### 3. Environment variables (Vercel → Project → Settings → Environment Variables → *Production*)
 
