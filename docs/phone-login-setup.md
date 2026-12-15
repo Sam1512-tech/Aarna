@@ -3,6 +3,21 @@
 The code for this is built and **switched off**. Nothing on the live site changes
 until every step below is done and `PHONE_LOGIN_ENABLED=true` is set.
 
+## Where the setup stands (updated 15 Dec 2026)
+
+| Step | State |
+|---|---|
+| DLT entity (SmartPing, Satzilio Telecom) | **Done** — KYC approved, fee paid, 19-digit Entity ID issued |
+| PE–TM chain (Walkover, TM ID `1302157225275643280`) | **Done** — approved |
+| Header | **`AARNLB` — Active** (`AARNAA` and `AARNAL` weren't available, see step 1.3) |
+| Content template `Aarna Login OTP` | **Submitted 15 Dec 2026, "Work In Progress"** — waiting for the operators; the Template ID appears once it is Active |
+| MSG91: map entity + header, OTP template, Authkey | not started (needs the approved Template ID) |
+| Vercel env vars, `customer_verified_phones` table, test on production, flag on | not started |
+
+The wording of the DLT template **cannot be edited once approved** — a different
+sentence means a new template and a fresh approval. Treat the wording in step 1.4 as
+final; the MSG91 copy of it (step 2.3) has to match it exactly.
+
 ## What it does (and deliberately doesn't)
 
 - A customer taps **"Or sign in with your mobile number"** on `/login`, enters their
@@ -93,21 +108,47 @@ Do these four in this order (MSG91's own order — the chain comes before the he
    on DLT" help page); about an hour later the request shows *Pending at PE* and
    **you must click Approve** on the portal. Without this chain, messages are
    rejected.
-3. **Header (sender ID)** — a 6-letter name matching the brand, e.g. `AARNAL`
-   (have two alternatives ready; it must be free). Header type *Others* (not
-   Promotional). From 6 May 2025 the operators add a suffix by category, so an
-   OTP arrives from something like `AD-AARNAL-S` — nothing to do on our side.
-4. **Content template** — *Content Template* (not *Consent Template*), category
-   **Service Implicit** (OTPs, order updates — no DND blocking, no consent upload).
-   `{#var#}` is the DLT placeholder for the code:
+3. **Header (sender ID)** — a 6-letter name close to the brand (have several
+   alternatives ready; it must be free). On SmartPing: *Sender ID → Header (SMS) →
+   New Header*; type **Others** (not Promotional), **Permanent**, category
+   *Consumer goods and automobiles*. The form tells you straight away whether a
+   name is free. For Aarna: **`AARNAA` was refused** ("a request for this header
+   already exists with Operator" — taken by someone else) and **`AARNAL` was
+   refused** ("already registered with a different Entity"), so the header is
+   **`AARNLB`**, which went from *Work In Progress* to *Active* within hours.
+   (A name already registered to another entity can only be *claimed*, with
+   proof, never just taken. `AARNAA` can be retried later as a second header and
+   linked to the same template.) From 6 May 2025 the operators add a suffix by
+   category, so an OTP arrives from something like `AD-AARNLB-S` — nothing to do on
+   our side.
+4. **Content template** — SmartPing: *Template → Template (SMS) → New Template*. Do
+   this **only once the header is Active** — the form's required "Header
+   Associated" field can't be left empty, and while the header was still *Work In
+   Progress* it said "No header registered" and offered nothing to pick. Settings
+   that were used (and are right for an OTP):
+
+   | Field | Value |
+   |---|---|
+   | Template Name | `Aarna Login OTP` |
+   | Communication Type | SMS |
+   | Template Type | **Service Implicit** — not Transactional (that is for banks; "wrong content type" is a rejection reason). *Service Explicit* no longer exists. |
+   | Template Category | Consumer goods and automobiles |
+   | Content Type | Text |
+   | Header Associated | `AARNLB` (one header at creation; more can be linked later) |
+   | Message | choose *Create New Message (Type)*, type the text, and use **Add Variable** for the code (it inserts `{#var#}`) |
+   | Variable tag | on SmartPing the variable is **pre-tagged** in the *Select Variable Tag* box under the message, not typed into the text: **NUMBER (OTP, Amount, Serial Number, Reference IDs)**, with a **sample value** (`482913`). Also fill *Sample Content* with the whole sentence using that sample code. |
+
+   The wording chosen (113 characters — one SMS; the brand name must appear, the
+   variable can't be the last word, one variable only, no emoji or curly quotes):
 
    ```
-   {#var#} is your Aarna login code. It is valid for 10 minutes. Do not share it with anyone.
+   Hello from Aarna! Use {#var#} to sign in. This code is valid for 10 minutes and is only for you. Please do not share it.
    ```
 
-   The operator may ask for edits before approving; that's fine. The app only
-   depends on the code arriving in the one variable. Copy the approved
-   **Template ID** (19 digits).
+   Submitted 15 Dec 2026. Approval typically takes a few days. If it comes back
+   **Rejected**, the *Rejected* tab shows the reason; fix and submit a new
+   template. The app only depends on the code arriving in the one variable.
+   Copy the approved **Template ID** (19 digits).
 
 ### 2. MSG91 account
 1. Sign up at msg91.com (Aarna Label's details), add credit (₹500 lasts a long time at
@@ -121,13 +162,16 @@ Do these four in this order (MSG91's own order — the chain comes before the he
    requires that variable in the template):
 
    ```
-   ##OTP## is your Aarna login code. It is valid for 10 minutes. Do not share it with anyone.
+   Hello from Aarna! Use ##OTP## to sign in. This code is valid for 10 minutes and is only for you. Please do not share it.
    ```
 
-   Enter the DLT **Template ID** and the approved header, save, and if it shows
-   Pending refresh until approved, then mark it as the default / active version.
-   Copy the resulting **template ID**.
-4. Copy the account's **Authkey** from the MSG91 dashboard.
+   Everything except `##OTP##` must match the DLT text character for character — a
+   difference is what makes carriers drop the SMS. Enter the DLT **Template ID** and
+   the approved header, save, and if it shows Pending refresh until approved, then
+   mark it as the default / active version. Copy the resulting **template ID**.
+4. Create (or copy) the account's **Authkey** in the MSG91 dashboard. New Authkeys
+   have **IP whitelisting on** by default; Vercel's servers have no fixed IP, so
+   turn it **off** for this key or every send will be refused.
 
 Sources: MSG91 help — *DLT Process*, *Entity Registration on DLT Platform*,
 *PE-TM Chain Binding on DLT*, *Suffix in SMS Sender Id*, *Get Approval for your SMS
