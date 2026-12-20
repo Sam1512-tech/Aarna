@@ -3,11 +3,21 @@ import { safeDbRead } from "@/lib/db/safe-query";
 import { emailAdmins } from "@/lib/security/alert-admin";
 import { formatINR } from "@/lib/utils";
 
+const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** The configured recipient, or null when unset / not an email address. */
+function alertRecipient(): string | null {
+  const v = process.env.FOURTH_ORDER_ALERT_EMAIL?.trim();
+  return v && EMAIL_SHAPE.test(v) ? v : null;
+}
+
 /**
- * Tells the admins when an order that just started to count is its
- * customer's 4th — so Arpitha can decide on a thank-you coupon. It issues
- * nothing and touches no order/payment data: email only (client decision
- * Dec 20, 2026: "ask or just intimate the client", never auto-issue).
+ * Tells the shop owner (not the customer, and not every admin) when an order
+ * that just started to count is its customer's 4th — so Arpitha can decide
+ * on a thank-you coupon. It issues
+ * nothing, touches no order/payment data and sends the customer NOTHING:
+ * a single internal email (client decisions Dec 20, 2026: "ask or just
+ * intimate the client", never auto-issue; customers are told nothing).
  *
  * Call it from exactly the places an order BECOMES counted, after that change
  * is committed:
@@ -22,6 +32,19 @@ import { formatINR } from "@/lib/utils";
  */
 export async function notifyIfFourthOrder(orderId: string): Promise<void> {
   try {
+    // Goes to ONE person — the shop owner — not every admin account (client
+    // decision Dec 20, 2026). The address is a setting, not hard-coded, so it
+    // can change without a code change. If it's missing or malformed we send
+    // nothing rather than guess a recipient: the badge and the Customers page
+    // still show every 4th order.
+    const to = alertRecipient();
+    if (!to) {
+      console.warn(
+        "[fourth-order] FOURTH_ORDER_ALERT_EMAIL is not set to a valid email — 4th-order alert not sent",
+      );
+      return;
+    }
+
     // Bounded: this runs at the tail of the payment webhook, and the pooler
     // can hang a query with no reply (see lib/db/safe-query.ts). A hung lookup
     // must cost at most this timeout, never stall the response — the worst
@@ -48,6 +71,7 @@ export async function notifyIfFourthOrder(orderId: string): Promise<void> {
         "An order only counts while it isn't cancelled, refunded or returned, so check the Customers page before you send anything.",
       ],
       link: { href: `${base}/studio/customers?filter=reached`, label: "Open the Customers page" },
+      to: [to],
     });
   } catch (err) {
     console.error("[fourth-order] notification failed (order unaffected):", orderId, err);

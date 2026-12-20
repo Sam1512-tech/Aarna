@@ -3,7 +3,7 @@
  * the milestone lookup and the admin email replaced by recorders, so what's
  * asserted is exactly what would be sent.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
   getFourthOrderMilestone: vi.fn(),
@@ -28,11 +28,18 @@ const milestone = {
   paymentMethod: "prepaid" as const,
 };
 
+const OWNER = "owner@example.com";
+
 beforeEach(() => {
+  vi.stubEnv("FOURTH_ORDER_ALERT_EMAIL", OWNER);
   h.getFourthOrderMilestone.mockReset();
   h.emailAdmins.mockReset();
   h.emailAdmins.mockImplementation(async () => {});
   vi.spyOn(console, "error").mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 describe("notifyIfFourthOrder", () => {
@@ -61,6 +68,36 @@ describe("notifyIfFourthOrder", () => {
     expect(body).toContain("paid online");
     expect(body).toMatch(/Nothing has been issued/);
     expect(msg.link.href).toMatch(/\/studio\/customers\?filter=reached$/);
+  });
+
+  it("sends to the one configured owner address only — never to every admin, never to the customer", async () => {
+    h.getFourthOrderMilestone.mockResolvedValue(milestone);
+    await notifyIfFourthOrder("o-4");
+    const msg = h.emailAdmins.mock.calls[0][0] as { to?: string[] };
+    expect(msg.to).toEqual([OWNER]);
+    expect(msg.to).not.toContain(milestone.email); // the customer's address is never a recipient
+  });
+
+  it("sends nothing (and does no lookup) when the owner address is not configured", async () => {
+    vi.stubEnv("FOURTH_ORDER_ALERT_EMAIL", "");
+    h.getFourthOrderMilestone.mockResolvedValue(milestone);
+    await expect(notifyIfFourthOrder("o-4")).resolves.toBeUndefined();
+    expect(h.emailAdmins).not.toHaveBeenCalled();
+    expect(h.getFourthOrderMilestone).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing when the configured value isn't an email address", async () => {
+    vi.stubEnv("FOURTH_ORDER_ALERT_EMAIL", "not an email");
+    h.getFourthOrderMilestone.mockResolvedValue(milestone);
+    await notifyIfFourthOrder("o-4");
+    expect(h.emailAdmins).not.toHaveBeenCalled();
+  });
+
+  it("trims stray spaces around the configured address", async () => {
+    vi.stubEnv("FOURTH_ORDER_ALERT_EMAIL", `  ${OWNER}  `);
+    h.getFourthOrderMilestone.mockResolvedValue(milestone);
+    await notifyIfFourthOrder("o-4");
+    expect((h.emailAdmins.mock.calls[0][0] as { to?: string[] }).to).toEqual([OWNER]);
   });
 
   it("describes a COD milestone as delivered, and falls back to the email when there is no name", async () => {

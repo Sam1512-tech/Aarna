@@ -65,13 +65,16 @@ export async function alertAdminSuspiciousActivity(context: {
  * missing RESEND_API_KEY just skips the email.
  *
  * `lines` are escaped plain text, one paragraph each; `link` is an optional
- * absolute URL shown as a button-style link under them.
+ * absolute URL shown as a button-style link under them. `to`, when given,
+ * sends to exactly those addresses INSTEAD of every admin (e.g. a message
+ * meant for the shop owner only) — the admin list is not read at all then.
  */
 export async function emailAdmins(message: {
   subject: string;
   headline: string;
   lines: string[];
   link?: { href: string; label: string };
+  to?: string[];
 }): Promise<void> {
   try {
     const resend = getResendClient();
@@ -80,8 +83,11 @@ export async function emailAdmins(message: {
       return;
     }
 
-    const recipients = await db.select({ email: admins.email }).from(admins);
-    if (recipients.length === 0) return;
+    const recipientEmails =
+      message.to && message.to.length > 0
+        ? message.to
+        : (await db.select({ email: admins.email }).from(admins)).map((r) => r.email);
+    if (recipientEmails.length === 0) return;
 
     const paragraphs = message.lines.map((l) => `<p>${escapeHtml(l)}</p>`).join("");
     const link = message.link
@@ -90,7 +96,7 @@ export async function emailAdmins(message: {
 
     await resend.emails.send({
       from: process.env.RESEND_FROM_ADDRESS ?? "Aarna <hello@shopaarna.in>",
-      to: recipients.map((r) => r.email),
+      to: recipientEmails,
       subject: message.subject,
       html: `
         <p><strong>${escapeHtml(message.headline)}</strong></p>
