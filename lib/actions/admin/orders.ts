@@ -16,6 +16,8 @@ import { applyStockMovement } from "@/lib/db/queries/inventory";
 import { ActionError } from "@/lib/action-error";
 import { logAdminAction } from "@/lib/audit/log-admin-action";
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
+import { notifyIfFourthOrder } from "@/lib/loyalty/notify";
+import { getFourthOrderIds } from "@/lib/db/queries/loyalty";
 import {
   canTransitionFulfillment,
   type FulfillmentStatus,
@@ -66,6 +68,8 @@ export interface AdminOrderListItem {
   placedAt: Date | null;
   createdAt: Date;
   itemCount: number;
+  /** This order is its customer's 4th counted order (see lib/loyalty). */
+  fourthOrder: boolean;
 }
 
 export interface AdminOrderListResult {
@@ -126,14 +130,23 @@ export async function getAdminOrders(
 
   // Batch the item-count subquery
   const orderIds = orderRows.map((o) => o.id);
-  const itemCounts = await db
-    .select({
-      orderId: orderItems.orderId,
-      count: sql<number>`sum(${orderItems.quantity})::int`,
-    })
-    .from(orderItems)
-    .where(inArray(orderItems.orderId, orderIds))
-    .groupBy(orderItems.orderId);
+  const [itemCounts, fourthOrderIds] = await Promise.all([
+    db
+      .select({
+        orderId: orderItems.orderId,
+        count: sql<number>`sum(${orderItems.quantity})::int`,
+      })
+      .from(orderItems)
+      .where(inArray(orderItems.orderId, orderIds))
+      .groupBy(orderItems.orderId),
+    // A badge is a nice-to-have on a list that must always load — if this
+    // lookup fails, log it and show the list without badges (the Customers
+    // page and the alert email are the reliable paths).
+    getFourthOrderIds(orderIds).catch((err) => {
+      console.error("[admin orders] 4th-order badge lookup failed:", err);
+      return new Set<string>();
+    }),
+  ]);
   const countByOrder = new Map(itemCounts.map((r) => [r.orderId, r.count]));
 
   const items: AdminOrderListItem[] = orderRows.map((o) => ({
@@ -153,6 +166,7 @@ export async function getAdminOrders(
     placedAt: o.placedAt,
     createdAt: o.createdAt,
     itemCount: countByOrder.get(o.id) ?? 0,
+    fourthOrder: fourthOrderIds.has(o.id),
   }));
 
   return { items, total: totalRows[0]?.count ?? 0, page, pageSize };
@@ -242,7 +256,14 @@ export async function getAdminOrderDetail(idOrOrderNumber: string) {
     needsReview: c.needsReview,
   }));
 
-  return { ...order, items: hydratedItems, creditNotes };
+  const isFourthOrder = await getFourthOrderIds([order.id])
+    .then((ids) => ids.has(order.id))
+    .catch((err) => {
+      console.error("[admin order] 4th-order lookup failed:", err);
+      return false;
+    });
+
+  return { ...order, items: hydratedItems, creditNotes, isFourthOrder };
 }
 
 // ── Status updates ───────────────────────────────────────────────────────────
@@ -816,6 +837,11 @@ export async function markCodCollected(orderId: string): Promise<{ ok: true }> {
         : "Order must be marked delivered before cash collection can be confirmed",
     );
   }
+
+  // The order starts to count towards the customer's 4th order right here —
+  // same one-time moment applyDelhiveryStatus fires it at (the conditional
+  // UPDATE above is won by exactly one caller). Email only, never throws.
+  await notifyIfFourthOrder(orderId);
 
   // Same "spend a coupon's usage only once revenue is real" point the
   // automatic path fires from — see applyDelhiveryStatus's own comment.

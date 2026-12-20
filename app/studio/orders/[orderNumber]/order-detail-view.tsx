@@ -1,6 +1,7 @@
 "use client";
 
 import Image from "next/image";
+import Link from "next/link";
 import { useState, useTransition } from "react";
 import { Truck, Package, FileDown, Mail, RefreshCw, Banknote } from "lucide-react";
 import { StatusPill } from "@/components/admin/admin-primitives";
@@ -75,6 +76,8 @@ interface Order {
   invoiceNumber: string | null;
   items: OrderItem[];
   creditNotes: CreditNote[];
+  /** This is the customer's 4th counted order (lib/loyalty/fourth-order.ts). */
+  isFourthOrder?: boolean;
 }
 
 interface CreditNote {
@@ -278,6 +281,24 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
     <div className="mt-6 grid gap-6 lg:grid-cols-[1.55fr_0.9fr]">
       {/* Items + address column */}
       <div className="space-y-6">
+        {order.isFourthOrder ? (
+          <Card>
+            <div className="flex flex-wrap items-center gap-3">
+              <StatusPill label="customer's 4th order" tone="ok" />
+              <p className="text-sm text-charcoal/80">
+                Nothing has been sent to them. Whether they get a coupon, and
+                what kind, is your call —{" "}
+                <Link
+                  href={`/studio/customers?filter=reached&search=${encodeURIComponent(order.email)}`}
+                  className="soft-link text-cocoa"
+                >
+                  see their order history
+                </Link>
+                .
+              </p>
+            </div>
+          </Card>
+        ) : null}
         <Card>
           <SectionTitle>Items</SectionTitle>
           <ul className="mt-4 divide-y divide-cocoa/10">

@@ -16,6 +16,7 @@ import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
 import { mapDelhiveryStatus, trackShipment } from "@/lib/delhivery";
 import { canTransitionFulfillment } from "@/lib/orders/fulfillment-transitions";
 import { notifyWhatsApp, firstNameFromAddress } from "@/lib/whatsapp/notify";
+import { notifyIfFourthOrder } from "@/lib/loyalty/notify";
 
 const {
   orders,
@@ -1507,6 +1508,15 @@ export async function applyDelhiveryStatus(
         bodyValues: [firstNameFromAddress(order.shippingAddress), order.orderNumber],
       }),
     );
+  }
+
+  // A COD order only starts to COUNT towards a customer's 4th order now (its
+  // cash was just collected on delivery) — tell the admins if it is the 4th.
+  // codJustCollected is true for exactly one caller (the conditional UPDATE
+  // above), so this fires at most once per order; deferred and never-throwing
+  // for the same reason as every other side effect here.
+  if (codJustCollected) {
+    after(() => notifyIfFourthOrder(order.id));
   }
 
   // Coupon usage is spent here for COD — the exact same "only once revenue

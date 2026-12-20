@@ -57,6 +57,53 @@ export async function alertAdminSuspiciousActivity(context: {
   }
 }
 
+/**
+ * Emails every registered admin an ordinary business notification (not a
+ * security alert — see alertAdminSuspiciousActivity above for those), e.g.
+ * "a customer just reached their 4th order". Same plain internal-ops style
+ * and same best-effort contract: errors are logged, never thrown, and a
+ * missing RESEND_API_KEY just skips the email.
+ *
+ * `lines` are escaped plain text, one paragraph each; `link` is an optional
+ * absolute URL shown as a button-style link under them.
+ */
+export async function emailAdmins(message: {
+  subject: string;
+  headline: string;
+  lines: string[];
+  link?: { href: string; label: string };
+}): Promise<void> {
+  try {
+    const resend = getResendClient();
+    if (!resend) {
+      console.warn("[alert-admin] RESEND_API_KEY not set — admin email not sent:", message.subject);
+      return;
+    }
+
+    const recipients = await db.select({ email: admins.email }).from(admins);
+    if (recipients.length === 0) return;
+
+    const paragraphs = message.lines.map((l) => `<p>${escapeHtml(l)}</p>`).join("");
+    const link = message.link
+      ? `<p><a href="${escapeHtml(message.link.href)}">${escapeHtml(message.link.label)}</a></p>`
+      : "";
+
+    await resend.emails.send({
+      from: process.env.RESEND_FROM_ADDRESS ?? "Aarna <hello@shopaarna.in>",
+      to: recipients.map((r) => r.email),
+      subject: message.subject,
+      html: `
+        <p><strong>${escapeHtml(message.headline)}</strong></p>
+        ${paragraphs}
+        ${link}
+        <p style="color:#888;font-size:12px;">Automated message from shopaarna.in.</p>
+      `,
+    });
+  } catch (err) {
+    console.error("[alert-admin] failed to send admin email:", err);
+  }
+}
+
 function escapeHtml(s: string): string {
   return s
     .replaceAll("&", "&amp;")
