@@ -16,6 +16,7 @@ import { applyStockMovement } from "@/lib/db/queries/inventory";
 import { sendEmail } from "@/lib/resend";
 import { notifyWhatsApp, firstNameFromAddress, rupees } from "@/lib/whatsapp/notify";
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
+import { notifyIfFourthOrder } from "@/lib/loyalty/notify";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -193,6 +194,13 @@ export async function POST(req: Request) {
           rupees(order.total),
         ],
       });
+
+      // Tell the admins if this was the customer's 4th order (email only —
+      // no coupon is issued). Last on purpose, so it can never delay the
+      // customer's own confirmation above; it never throws. Reached only by
+      // the single webhook delivery that won markOrderPaid (a replay breaks
+      // out earlier), so it fires at most once per order.
+      await notifyIfFourthOrder(order.id);
 
       break;
     }

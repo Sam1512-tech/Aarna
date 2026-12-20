@@ -18,6 +18,7 @@ import {
   ShoppingBag,
   Star,
   Tag,
+  Users,
 } from "lucide-react";
 import { useTransition } from "react";
 import { logout } from "@/lib/actions/auth";
@@ -35,6 +36,7 @@ const NAV: NavItem[] = [
   { href: "/studio/products", label: "Products", Icon: Package },
   { href: "/studio/inventory", label: "Inventory", Icon: Boxes },
   { href: "/studio/orders", label: "Orders", Icon: ShoppingBag },
+  { href: "/studio/customers", label: "Customers", Icon: Users },
   { href: "/studio/returns", label: "Returns", Icon: RotateCcw },
   { href: "/studio/coupons", label: "Coupons", Icon: Tag },
   { href: "/studio/banners", label: "Banners", Icon: ImageIcon },

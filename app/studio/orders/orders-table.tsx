@@ -132,6 +132,11 @@ export function OrdersTable({ items }: { items: AdminOrderListItem[] }) {
                 </td>
                 <td className={t.td}>
                   <p className="font-medium text-charcoal">{o.orderNumber}</p>
+                  {o.fourthOrder ? (
+                    <p className="mt-1">
+                      <StatusPill label="customer's 4th order" tone="ok" />
+                    </p>
+                  ) : null}
                 </td>
                 <td className={t.td}>{fmtDate(o.createdAt)}</td>
                 <td className={t.td}>
