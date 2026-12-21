@@ -112,21 +112,63 @@ export interface ServiceabilityResult {
   // so this must be checked separately before ever offering COD there.
   codServiceable: boolean;
   pickup: boolean;
+  /** Delhivery has this pincode under an embargo — see isEmbargoed. When true,
+   *  `serviceable`, `prepaid` and `codServiceable` are all false regardless of
+   *  what Delhivery's own Y/N flags say. */
+  embargo: boolean;
   district?: string;
   stateCode?: string;
 }
 
+/** The part of Delhivery's pincode answer we read. */
+export interface DelhiveryPostalCode {
+  pin: number;
+  pre_paid: string; // "Y" | "N"
+  cod: string;
+  pickup: string;
+  /** Free text. Empty for a normal pincode; "Embargo" while Delhivery has
+   *  temporarily stopped serving it. */
+  remarks?: string | null;
+  district?: string;
+  state_code?: string;
+}
+
 interface PinResponse {
-  delivery_codes: Array<{
-    postal_code: {
-      pin: number;
-      pre_paid: string; // "Y" | "N"
-      cod: string;
-      pickup: string;
-      district?: string;
-      state_code?: string;
-    };
-  }>;
+  delivery_codes: Array<{ postal_code: DelhiveryPostalCode }>;
+}
+
+/**
+ * True when Delhivery has put a pincode under an embargo — a temporary stop on
+ * serving it. The pincode lookup does NOT reflect this in its Y/N flags: on
+ * Dec 21, 2026, 571104 came back `pre_paid: "Y"`, `cod: "Y"`, `pickup: "Y"`
+ * with `remarks: "Embargo"`, so checkout happily took a COD order for it, and
+ * then every shipment attempt was rejected with "571104 is non serviceable
+ * pincode" (order AARNA-001470). The remark is the only place the embargo shows.
+ *
+ * Only the "embargo" remark counts: across all 125 distinct pincodes in our
+ * order history that day, 123 had an empty remark and exactly one (571104) had
+ * "Embargo", so this rule blocks nothing that had ever shipped fine. Any other
+ * non-empty remark is deliberately NOT treated as a block — we don't know what
+ * it means, and blocking customers on a guess is worse than letting the shipment
+ * attempt report it.
+ */
+export function isEmbargoed(remarks: string | null | undefined): boolean {
+  return typeof remarks === "string" && /embargo/i.test(remarks);
+}
+
+/** Turns Delhivery's record for one pincode into our answer. Pure, so the
+ *  embargo rule is tested against real response shapes. */
+export function readServiceability(pc: DelhiveryPostalCode): ServiceabilityResult {
+  const embargo = isEmbargoed(pc.remarks);
+  return {
+    serviceable: pc.pre_paid === "Y" && !embargo,
+    prepaid: pc.pre_paid === "Y" && !embargo,
+    codServiceable: pc.cod === "Y" && !embargo,
+    pickup: pc.pickup === "Y",
+    embargo,
+    district: pc.district,
+    stateCode: pc.state_code,
+  };
 }
 
 export async function checkServiceability(
@@ -137,16 +179,15 @@ export async function checkServiceability(
   );
   const pc = data.delivery_codes?.[0]?.postal_code;
   if (!pc) {
-    return { serviceable: false, prepaid: false, codServiceable: false, pickup: false };
+    return {
+      serviceable: false,
+      prepaid: false,
+      codServiceable: false,
+      pickup: false,
+      embargo: false,
+    };
   }
-  return {
-    serviceable: pc.pre_paid === "Y",
-    prepaid: pc.pre_paid === "Y",
-    codServiceable: pc.cod === "Y",
-    pickup: pc.pickup === "Y",
-    district: pc.district,
-    stateCode: pc.state_code,
-  };
+  return readServiceability(pc);
 }
 
 // ── Waybill (AWB) allocation ───────────────────────────────────────────────
@@ -184,6 +225,25 @@ export interface CreateShipmentInput {
   /** Rupees — required when paymentMode is "COD", the amount the courier
    *  collects at the door. Ignored for "Prepaid". */
   codAmount?: number;
+}
+
+/**
+ * What the admin is told when Delhivery rejects a shipment. Delhivery's own
+ * wording for a pincode it won't serve is "Crashing while saving package due
+ * to exception '571104 is non serviceable pincode'. Package might have been
+ * partially saved." — accurate, but it reads like a crash, hides that it's a
+ * pincode problem rather than a fault on our side, and says nothing about what
+ * to do next. That one case gets a plain explanation; every other reason is
+ * passed through exactly as Delhivery wrote it.
+ *
+ * Wording points at "Shipped a different way?", the button on both the order
+ * page and the exchanges page for sending it by another courier.
+ */
+export function explainShipmentRejection(reason: string, pincode: string): string {
+  if (/non[\s-]?serviceable/i.test(reason)) {
+    return `Delhivery can't ship to pincode ${pincode} right now — it has that pincode marked non-serviceable (usually a temporary embargo). Try again later, or use "Shipped a different way?" to send it by another courier.`;
+  }
+  return `Delhivery rejected this shipment: ${reason}`;
 }
 
 export async function createShipment(
@@ -256,12 +316,13 @@ export async function createShipment(
   if (failed) {
     const reason =
       pkg?.remarks?.join(", ") || result.rmk || "no waybill returned";
+    // The raw reason always goes to the logs, whatever the admin is shown.
     console.error(
       `[delhivery] shipment for ${input.orderNumber} rejected: ${reason}`,
     );
     // Delhivery's own validation text (e.g. a bad pincode or address) — an
     // ActionError so the admin sees it instead of a masked generic failure.
-    throw new ActionError(`Delhivery rejected this shipment: ${reason}`);
+    throw new ActionError(explainShipmentRejection(reason, input.pincode));
   }
 
   // `failed` (including the `!pkg?.waybill` check) already threw above, so
