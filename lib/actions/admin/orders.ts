@@ -17,7 +17,7 @@ import { ActionError } from "@/lib/action-error";
 import { logAdminAction } from "@/lib/audit/log-admin-action";
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
 import { notifyIfFourthOrder } from "@/lib/loyalty/notify";
-import { getFourthOrderIds } from "@/lib/db/queries/loyalty";
+import { getCustomerPieceCounts, getFourthOrderIds } from "@/lib/db/queries/loyalty";
 import {
   canTransitionFulfillment,
   type FulfillmentStatus,
@@ -70,6 +70,12 @@ export interface AdminOrderListItem {
   itemCount: number;
   /** This order is its customer's 4th counted order (see lib/loyalty). */
   fourthOrder: boolean;
+  /**
+   * Pieces this order's customer has ordered in total, over their counted
+   * orders (see lib/loyalty/pieces.ts) — null when the order has no customer
+   * or the lookup failed (the list then just shows no number).
+   */
+  customerPieces: number | null;
 }
 
 export interface AdminOrderListResult {
@@ -130,7 +136,8 @@ export async function getAdminOrders(
 
   // Batch the item-count subquery
   const orderIds = orderRows.map((o) => o.id);
-  const [itemCounts, fourthOrderIds] = await Promise.all([
+  const customerIds = orderRows.flatMap((o) => (o.customerId ? [o.customerId] : []));
+  const [itemCounts, fourthOrderIds, pieceCounts] = await Promise.all([
     db
       .select({
         orderId: orderItems.orderId,
@@ -145,6 +152,13 @@ export async function getAdminOrders(
     getFourthOrderIds(orderIds).catch((err) => {
       console.error("[admin orders] 4th-order badge lookup failed:", err);
       return new Set<string>();
+    }),
+    // Same reasoning: the list must always load, so a failed lookup shows
+    // no pieces number (null) rather than failing the page or showing a
+    // wrong 0.
+    getCustomerPieceCounts(customerIds).catch((err) => {
+      console.error("[admin orders] customer pieces lookup failed:", err);
+      return null;
     }),
   ]);
   const countByOrder = new Map(itemCounts.map((r) => [r.orderId, r.count]));
@@ -167,6 +181,8 @@ export async function getAdminOrders(
     createdAt: o.createdAt,
     itemCount: countByOrder.get(o.id) ?? 0,
     fourthOrder: fourthOrderIds.has(o.id),
+    customerPieces:
+      o.customerId && pieceCounts ? (pieceCounts.get(o.customerId) ?? 0) : null,
   }));
 
   return { items, total: totalRows[0]?.count ?? 0, page, pageSize };

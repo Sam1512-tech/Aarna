@@ -83,6 +83,29 @@ export async function getFourthOrderIds(
   return new Set(rows.filter((r) => isFourthOrderMilestone(r.rn, r.qualified_at)).map((r) => r.id));
 }
 
+/**
+ * For each of the given customers, how many PIECES they have ordered in total
+ * — the sum of quantities over their counted orders (same definition as the
+ * 4th-order feature; see lib/loyalty/pieces.ts). A customer with no counted
+ * order is simply absent from the map (read it as 0). One query for a whole
+ * page of the orders list.
+ */
+export async function getCustomerPieceCounts(
+  customerIds: readonly string[],
+  exec: LoyaltyDb = db,
+): Promise<Map<string, number>> {
+  const ids = [...new Set(customerIds)];
+  if (ids.length === 0) return new Map();
+  const rows = (await exec.execute(sql`
+    with counted as (${rankedCountedOrders(sql`o.customer_id in (${idList(ids)})`)})
+    select c.customer_id, coalesce(sum(oi.quantity), 0)::int as pieces
+    from counted c
+    join order_items oi on oi.order_id = c.id
+    group by c.customer_id
+  `)) as unknown as { customer_id: string; pieces: number }[];
+  return new Map(rows.map((r) => [r.customer_id, Number(r.pieces)]));
+}
+
 export interface FourthOrderMilestone {
   orderId: string;
   orderNumber: string;
