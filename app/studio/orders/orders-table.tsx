@@ -5,6 +5,7 @@ import { useMemo, useState } from "react";
 import { Printer } from "lucide-react";
 import { StatusPill, tableClasses } from "@/components/admin/admin-primitives";
 import type { AdminOrderListItem } from "@/lib/actions/admin/orders";
+import { formatPieces } from "@/lib/loyalty/pieces";
 import { formatINR } from "@/lib/utils";
 
 // Admin dates render in IST regardless of the server clock — see the note in
@@ -106,6 +107,12 @@ export function OrdersTable({ items }: { items: AdminOrderListItem[] }) {
               <th className={t.th}>order</th>
               <th className={t.th}>placed</th>
               <th className={t.th}>customer</th>
+              <th
+                className={t.th}
+                title="Pieces this customer has ordered in total: prepaid orders once paid, cash on delivery only once delivered. Cancelled, returned and refunded orders aren't counted."
+              >
+                pieces ordered
+              </th>
               <th className={t.th}>total</th>
               <th className={t.th}>payment</th>
               <th className={t.th}>fulfillment</th>
@@ -144,6 +151,15 @@ export function OrdersTable({ items }: { items: AdminOrderListItem[] }) {
                   {o.phone ? (
                     <p className="text-xs text-charcoal/72">{o.phone}</p>
                   ) : null}
+                </td>
+                <td className={t.td}>
+                  {o.customerPieces === null ? (
+                    <span className="text-charcoal/40">—</span>
+                  ) : (
+                    <span className="whitespace-nowrap text-charcoal">
+                      {formatPieces(o.customerPieces)}
+                    </span>
+                  )}
                 </td>
                 <td className={t.td}>{formatINR(o.total)}</td>
                 <td className={t.td}>
