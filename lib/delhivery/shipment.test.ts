@@ -4,6 +4,7 @@ import {
   cleanConsigneeCity,
   cleanConsigneeText,
   createShipment,
+  explainShipmentRejection,
   fetchWaybill,
 } from "./index";
 
@@ -111,6 +112,54 @@ describe("createShipment / fetchWaybill error reporting", () => {
     const err = await createShipment(input).catch((e) => e);
     expect(actionErrorMessage(err, "fallback")).toBe(
       "Delhivery rejected this shipment: Invalid address, Pin not mapped",
+    );
+  });
+
+  it("explains a non-serviceable pincode plainly and says what to do (AARNA-001470)", async () => {
+    // Delhivery's exact reply for the embargoed pincode 571104, as seen in the
+    // production logs on Dec 21, 2026.
+    mockFetch(200, {
+      success: false,
+      packages: [
+        {
+          waybill: "55173410002726",
+          status: "Fail",
+          remarks: [
+            "Crashing while saving package due to exception '571104 is non serviceable pincode'. Package might have been partially saved.",
+          ],
+        },
+      ],
+    });
+
+    const err = await createShipment({ ...input, pincode: "571104" }).catch((e) => e);
+    const message = actionErrorMessage(err, "fallback");
+    expect(message).toContain("can't ship to pincode 571104");
+    expect(message).toContain("temporary embargo");
+    expect(message).toContain("Shipped a different way?");
+    // The crash-sounding Delhivery text is for the logs, not the admin.
+    expect(message).not.toContain("Crashing");
+    // The raw reason still reaches the logs.
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringContaining("571104 is non serviceable pincode"),
+    );
+  });
+
+  it("recognises the non-serviceable wording however Delhivery spells it", () => {
+    for (const reason of [
+      "571104 is non serviceable pincode",
+      "Non-Serviceable pincode",
+      "pincode NONSERVICEABLE",
+    ]) {
+      expect(explainShipmentRejection(reason, "571104")).toContain("can't ship to pincode 571104");
+    }
+  });
+
+  it("passes every other rejection through exactly as before", () => {
+    expect(explainShipmentRejection("Invalid address", "560058")).toBe(
+      "Delhivery rejected this shipment: Invalid address",
+    );
+    expect(explainShipmentRejection("no waybill returned", "560058")).toBe(
+      "Delhivery rejected this shipment: no waybill returned",
     );
   });
 
