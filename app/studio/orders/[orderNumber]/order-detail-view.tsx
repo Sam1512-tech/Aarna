@@ -120,8 +120,18 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
   // AWB is exactly the bug that corrupted AARNA-001034's awb_number into
   // two waybills concatenated together.
   const [replacingAwb, setReplacingAwb] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  // One message at a time, shown where the action that produced it lives. The
+  // Shipment card's own actions (create shipment, attach / replace AWB) report
+  // inside that card, right under the button — not at the very bottom of the
+  // sidebar, below the Invoice and Credit Notes cards, where an admin who has
+  // just clicked "create shipment" would never look (the sidebar is sticky, so
+  // that spot can sit below the fold). Every other action still reports at the
+  // bottom of the sidebar, as before.
+  const [message, setMessage] = useState<{
+    text: string;
+    isError: boolean;
+    area: "shipment" | "page";
+  } | null>(null);
   const [pending, startTransition] = useTransition();
 
   const hasRealAwb = !!order.awbNumber && order.awbNumber !== "PENDING";
@@ -160,14 +170,12 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
       ? "Shipment creation is already in progress for this order"
       : `Already has AWB ${order.awbNumber}`;
 
-  function announce(msg: string, isError = false) {
-    if (isError) {
-      setError(msg);
-      setNotice(null);
-    } else {
-      setNotice(msg);
-      setError(null);
-    }
+  function announce(
+    msg: string,
+    isError = false,
+    area: "shipment" | "page" = "page",
+  ) {
+    setMessage({ text: msg, isError, area });
   }
 
   function handleStatusChange(next: FulfillmentStatus) {
@@ -205,9 +213,13 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
             updated.fulfillmentStatus as FulfillmentStatus,
         }));
         setReplacingAwb(false);
-        announce(`AWB ${replace ? "replaced" : "attached"}${updated.fulfillmentStatus === "shipped" ? " · status → shipped" : ""}.`);
+        announce(
+          `AWB ${replace ? "replaced" : "attached"}${updated.fulfillmentStatus === "shipped" ? " · status → shipped" : ""}.`,
+          false,
+          "shipment",
+        );
       } catch (err) {
-        announce(actionErrorMessage(err, "Couldn't attach AWB"), true);
+        announce(actionErrorMessage(err, "Couldn't attach AWB"), true, "shipment");
       }
     });
   }
@@ -225,11 +237,16 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
             o.fulfillmentStatus,
         }));
         if (updated.awbNumber) setAwbInput(updated.awbNumber);
-        announce("Shipment created — AWB saved and order moved to shipped.");
+        announce(
+          "Shipment created — AWB saved and order moved to shipped.",
+          false,
+          "shipment",
+        );
       } catch (err) {
         announce(
           actionErrorMessage(err, "Couldn't create shipment"),
           true,
+          "shipment",
         );
       }
     });
@@ -460,6 +477,13 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
             <Truck className="h-3.5 w-3.5" aria-hidden="true" />
             {pending ? "working…" : "create shipment"}
           </button>
+          {message?.area === "shipment" ? (
+            <ActionMessage
+              className="mt-2"
+              text={message.text}
+              isError={message.isError}
+            />
+          ) : null}
           {shipmentReason ? (
             <p className="mt-2 text-xs text-charcoal/55">{shipmentReason}</p>
           ) : (
@@ -647,17 +671,35 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
           </Card>
         ) : null}
 
-        {notice ? (
-          <p className="inline-flex items-center gap-2 text-xs text-cocoa">
-            <RefreshCw className="h-3 w-3" aria-hidden="true" />
-            {notice}
-          </p>
-        ) : null}
-        {error ? (
-          <p className="text-xs text-burnt-red">{error}</p>
+        {message?.area === "page" ? (
+          <ActionMessage text={message.text} isError={message.isError} />
         ) : null}
       </aside>
     </div>
+  );
+}
+
+// The result of an admin action: a quiet confirmation, or a red error. Same two
+// looks this page has always used, now drawn in one place so the Shipment card
+// and the bottom of the sidebar can't drift apart.
+function ActionMessage({
+  text,
+  isError,
+  className = "",
+}: {
+  text: string;
+  isError: boolean;
+  /** Spacing from the caller — put straight on the text, as the rest of the
+   *  Shipment card does (no wrapper div). */
+  className?: string;
+}) {
+  return isError ? (
+    <p className={`${className} text-xs text-burnt-red`.trim()}>{text}</p>
+  ) : (
+    <p className={`${className} inline-flex items-center gap-2 text-xs text-cocoa`.trim()}>
+      <RefreshCw className="h-3 w-3" aria-hidden="true" />
+      {text}
+    </p>
   );
 }
 
