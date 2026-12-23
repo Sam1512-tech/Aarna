@@ -22,12 +22,13 @@ import { notifyWhatsApp, firstNameFromAddress, rupees } from "@/lib/whatsapp/not
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
 import type { AddressInput, CheckoutSummary } from "@/lib/types";
 import { ActionError } from "@/lib/action-error";
+import { findCustomerForAuthUser } from "@/lib/db/queries/customer-lookup";
 import { isValidGstin, normalizeGstin } from "@/lib/gst";
 import { shippingAddressSchema } from "@/lib/checkout/address-schema";
 import { COD_CONVENIENCE_FEE_PAISE } from "@/lib/checkout/cod";
 import { fetchIndiaPostal } from "@/lib/checkout/india-postal";
 
-const { customers, orders, orderItems, productVariants, inventoryMovements, carts, cartItems } = schema;
+const { orders, orderItems, productVariants, inventoryMovements, carts, cartItems } = schema;
 
 export interface CheckoutInitInput {
   email: string;
@@ -74,12 +75,10 @@ async function requireCheckoutCustomer(): Promise<{
   const supabase = await createSupabaseServerClient();
   const { data } = await supabase.auth.getUser();
   if (data.user) {
-    const c = await db
-      .select({ id: customers.id, email: customers.email })
-      .from(customers)
-      .where(eq(customers.id, data.user.id))
-      .limit(1);
-    if (c[0]) return c[0];
+    // Same lookup as getCurrentCustomer — by id, or by the same confirmed
+    // email for a row whose id was never this auth user's.
+    const c = await findCustomerForAuthUser(data.user);
+    if (c) return { id: c.id, email: c.email };
   }
   throw new ActionError("Please sign in to place your order");
 }

@@ -109,7 +109,18 @@ async function resolveCaller(): Promise<Who> {
   // Also makes sure the customers row exists (it self-heals) — the verified
   // number hangs off it.
   const customer = await getCurrentCustomer();
-  if (!customer || customer.id !== user.id) return { kind: "signed_out" };
+  if (!customer) return { kind: "signed_out" };
+  if (customer.id !== user.id) {
+    // getCurrentCustomer may hand back the row for the same confirmed email even
+    // when its id was never this auth user's (lib/db/queries/customer-lookup.ts).
+    // That person is signed in and the row is theirs, but mobile sign-in is keyed
+    // on the sign-in id (the number's row must point at customers.id AND look the
+    // account up by that same id), so it can't work for them: say so, truthfully,
+    // rather than "please sign in" or a "Done" that doesn't work. A row with a
+    // different id AND a different email is someone else's: signed out, as before.
+    const sameEmail = customer.email?.trim().toLowerCase() === user.email.trim().toLowerCase();
+    return { kind: sameEmail ? "not_allowed" : "signed_out" };
+  }
 
   if (await isAdminAccount(user.id, user.email)) return { kind: "not_allowed" };
   return { kind: "ok", customerId: user.id };

@@ -6,6 +6,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { mergeGuestCartOnLogin } from "@/lib/actions/cart";
 import { ActionError } from "@/lib/action-error";
 import { checkRateLimit, getClientIp, RATE_LIMITS } from "@/lib/security/rate-limit";
+import { findCustomerForAuthUser } from "@/lib/db/queries/customer-lookup";
 
 const TOO_MANY_ATTEMPTS = "Too many attempts — please wait a few minutes and try again.";
 
@@ -89,16 +90,25 @@ export async function signup(input: SignupInput): Promise<AuthResult> {
 
   // Mirror the Supabase auth user into our customers table.
   // Using onConflictDoNothing in case the user re-signs-up (e.g., didn't verify first time).
-  await db
-    .insert(customers)
-    .values({
-      id: data.user.id,
-      email,
-      fullName,
-      phone: input.phone ?? null,
-      whatsappOptIn: input.whatsappOptIn ?? false,
-    })
-    .onConflictDoNothing();
+  //
+  // NOT when the email is already registered: Supabase then answers with a
+  // throw-away user (a random id, `identities: []`) so the reply doesn't reveal
+  // that the email exists. Mirroring that fake id used to leave a customers row
+  // that no auth account owns — and when the real account had no row yet, the
+  // person was then signed in but treated as signed out for good (see
+  // lib/db/queries/customer-lookup.ts). The reply below stays the same either way.
+  if (data.user.identities?.length !== 0) {
+    await db
+      .insert(customers)
+      .values({
+        id: data.user.id,
+        email,
+        fullName,
+        phone: input.phone ?? null,
+        whatsappOptIn: input.whatsappOptIn ?? false,
+      })
+      .onConflictDoNothing();
+  }
 
   return {
     ok: true,
@@ -141,15 +151,22 @@ export async function login(input: LoginInput): Promise<AuthResult> {
   if (!data.user) return { ok: false, message: "Login failed" };
 
   // Defensive: if customer row was never created (edge case from older accounts), create it now.
-  await db
-    .insert(customers)
-    .values({
-      id: data.user.id,
-      email,
-      fullName: (data.user.user_metadata?.full_name as string) ?? "",
-      whatsappOptIn: false,
-    })
-    .onConflictDoNothing();
+  // The session already exists, so a failed write here must not report the
+  // sign-in as failed — getCurrentCustomer() creates a missing row on the next
+  // page load anyway.
+  try {
+    await db
+      .insert(customers)
+      .values({
+        id: data.user.id,
+        email,
+        fullName: (data.user.user_metadata?.full_name as string) ?? "",
+        whatsappOptIn: false,
+      })
+      .onConflictDoNothing();
+  } catch (err) {
+    console.error("[auth] login: customers mirror failed (self-heals on next load):", err);
+  }
 
   // Merge guest cart from cookie into the user's cart
   await mergeGuestCartOnLogin().catch(() => {
@@ -282,13 +299,10 @@ export async function getCurrentCustomer() {
   const { data } = await supabase.auth.getUser();
   if (!data.user) return null;
 
-  const customer = await db
-    .select()
-    .from(customers)
-    .where(eq(customers.id, data.user.id))
-    .limit(1);
-
-  if (customer[0]) return customer[0];
+  // By id, or — for a row whose id was never this auth user's — by the same
+  // confirmed email (see lib/db/queries/customer-lookup.ts).
+  const found = await findCustomerForAuthUser(data.user);
+  if (found) return found;
 
   // Self-heal: a valid Supabase session with no customers row means some
   // sign-in path failed to mirror the auth user (the exact bug that silently
@@ -314,13 +328,7 @@ export async function getCurrentCustomer() {
     return null;
   }
 
-  const healed = await db
-    .select()
-    .from(customers)
-    .where(eq(customers.id, data.user.id))
-    .limit(1);
-
-  return healed[0] ?? null;
+  return findCustomerForAuthUser(data.user);
 }
 
 /**
@@ -468,16 +476,22 @@ export async function verifyEmailOtp(input: VerifyEmailOtpInput): Promise<AuthRe
   }
 
   // Mirror the auth user into customers on first verify. onConflictDoNothing
-  // makes re-logins a no-op.
-  await db
-    .insert(customers)
-    .values({
-      id: data.user.id,
-      email,
-      fullName: input.fullName?.trim() || (data.user.user_metadata?.full_name as string) || "",
-      whatsappOptIn: false,
-    })
-    .onConflictDoNothing();
+  // makes re-logins a no-op. The code is already spent and the session exists,
+  // so a failed write must not report this as a failed sign-in — the row is
+  // created on the next page load (getCurrentCustomer).
+  try {
+    await db
+      .insert(customers)
+      .values({
+        id: data.user.id,
+        email,
+        fullName: input.fullName?.trim() || (data.user.user_metadata?.full_name as string) || "",
+        whatsappOptIn: false,
+      })
+      .onConflictDoNothing();
+  } catch (err) {
+    console.error("[auth] verifyEmailOtp: customers mirror failed (self-heals on next load):", err);
+  }
 
   // Best-effort cart merge — don't block login on failure
   await mergeGuestCartOnLogin().catch(() => undefined);

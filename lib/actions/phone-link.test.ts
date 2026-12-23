@@ -36,7 +36,7 @@ const h = vi.hoisted(() => {
     /** The signed-in Supabase user (null = signed out). */
     user: null as null | Record<string, unknown>,
     /** What getCurrentCustomer returns. */
-    customer: null as null | { id: string },
+    customer: null as null | { id: string; email?: string },
     admins: new Set<string>(),
     /** phone → the customer that has VERIFIED it. */
     verified: {} as Record<string, string>,
@@ -237,6 +237,30 @@ describe("sendPhoneLinkOtp", () => {
 
   it("a session whose customer row doesn't match the auth user is treated as signed out", async () => {
     h.state.customer = { id: OTHER };
+    const r = await sendPhoneLinkOtp(PHONE);
+    expect(r).toMatchObject({ ok: false, code: "not_signed_in" });
+    expect(h.calls.sms).toEqual([]);
+  });
+
+  it("a row with a DIFFERENT id but the SAME confirmed email (an account whose record id was never its sign-in id) is signed in, but can't use mobile sign-in: told so plainly, no SMS sent, nothing saved", async () => {
+    h.state.customer = { id: OTHER, email: EMAIL };
+    const r = await sendPhoneLinkOtp(PHONE);
+    expect(r).toMatchObject({ ok: false, code: "unavailable", message: "Mobile sign-in isn't available for this account." });
+    expect(h.calls.sms).toEqual([]);
+    expect(h.calls.saved).toEqual([]);
+    expect(h.calls.order).not.toContain("issue");
+  });
+
+  it("…the same refusal applies to confirming a code and to removing a number", async () => {
+    h.state.customer = { id: OTHER, email: EMAIL };
+    expect(await verifyPhoneLinkOtp({ phone: PHONE, code: "123456" })).toMatchObject({ ok: false, code: "unavailable" });
+    expect(await removeLinkedPhone()).toMatchObject({ ok: false, code: "unavailable" });
+    expect(h.calls.saved).toEqual([]);
+    expect(h.calls.removed).toEqual([]);
+  });
+
+  it("…but a row with a different id AND a different email is someone else's: signed out", async () => {
+    h.state.customer = { id: OTHER, email: "someone.else@example.com" };
     const r = await sendPhoneLinkOtp(PHONE);
     expect(r).toMatchObject({ ok: false, code: "not_signed_in" });
     expect(h.calls.sms).toEqual([]);
