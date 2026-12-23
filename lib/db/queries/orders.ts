@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, lt, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, lt, ne, sql, type SQL } from "drizzle-orm";
 import { after } from "next/server";
 import { db, schema } from "@/lib/db";
 import type { GstLineResult, GstRateBreakdown, InvoiceData } from "@/lib/invoice/generate";
@@ -33,6 +33,8 @@ const {
 /** How long a checkout attempt holds its reserved stock before it's treated
  * as abandoned and released back — see releaseExpiredCheckoutHolds. */
 export const CHECKOUT_HOLD_MINUTES = 20;
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 export type OrderRow = typeof orders.$inferSelect;
 export type OrderItemRow = typeof orderItems.$inferSelect;
@@ -413,74 +415,75 @@ export async function clearPurchasedCartItems(order: OrderWithItems) {
 }
 
 /**
- * Marks a still-pending order as failed and releases the stock initCheckout
- * reserved for it. No-op if the order was already paid (a late
- * payment.failed event must never override a successful capture) or already
- * failed (e.g. released earlier by releaseExpiredCheckoutHolds — the WHERE
- * clause only ever matches a row still "pending", so this can never
- * double-restore stock for the same order). Returns true if a row was
- * actually updated.
+ * Marks a still-pending order as failed and puts back the stock initCheckout
+ * reserved for it. Does nothing (and returns false) unless the order is still
+ * "pending", so it can't undo a payment that landed first and can't restock the
+ * same order twice.
  *
  * Only restores stock when stock_reserved is true — an order created before
- * this column existed never actually had its stock decremented at checkout
- * (the old logic only checked stock, never reserved it), so "restoring" it
- * would incorrectly inflate that variant's real stock count.
+ * that column existed never had its stock taken, so "restoring" it would invent
+ * pieces.
+ *
+ * The status and the stock move in one transaction: this only ever runs once
+ * per order, so if the status were saved and the restock then failed, those
+ * pieces would be missing from stock for good.
  */
-export async function markOrderPaymentFailed(
-  razorpayOrderId: string,
-): Promise<boolean> {
-  const updated = await db
-    .update(orders)
-    .set({ paymentStatus: "failed", updatedAt: new Date() })
-    .where(
-      and(
-        eq(orders.razorpayOrderId, razorpayOrderId),
-        eq(orders.paymentStatus, "pending"),
-      ),
-    )
-    .returning({
-      id: orders.id,
-      orderNumber: orders.orderNumber,
-      stockReserved: orders.stockReserved,
-    });
+async function failPendingOrder(match: SQL | undefined, tx?: Tx): Promise<boolean> {
+  const run = async (tx: Tx) => {
+    const [failed] = await tx
+      .update(orders)
+      .set({ paymentStatus: "failed", updatedAt: new Date() })
+      .where(and(match, eq(orders.paymentStatus, "pending")))
+      .returning({
+        id: orders.id,
+        orderNumber: orders.orderNumber,
+        stockReserved: orders.stockReserved,
+      });
+    if (!failed) return false;
 
-  if (updated.length === 0) return false;
-
-  const { id, orderNumber, stockReserved } = updated[0];
-  if (stockReserved) {
-    const items = await db
-      .select({ variantId: orderItems.variantId, quantity: orderItems.quantity })
-      .from(orderItems)
-      .where(eq(orderItems.orderId, id));
-    await applyStockMovement(items, 1, "return", orderNumber);
-  }
-
-  return true;
+    if (failed.stockReserved) {
+      const items = await tx
+        .select({ variantId: orderItems.variantId, quantity: orderItems.quantity })
+        .from(orderItems)
+        .where(eq(orderItems.orderId, failed.id));
+      await applyStockMovement(items, 1, "return", failed.orderNumber, tx);
+    }
+    return true;
+  };
+  return tx ? run(tx) : db.transaction(run);
 }
 
 /**
- * Releases stock held by checkout attempts that started but never completed
- * payment within CHECKOUT_HOLD_MINUTES — closes the gap between "stock is
- * reserved the instant checkout begins" (see initCheckout) and "the customer
- * actually pays." A genuine decline is released immediately by
- * markOrderPaymentFailed via the payment.failed webhook; this is the
- * backstop for checkouts that got no webhook at all (closed tab before ever
- * submitting payment). Called opportunistically at the start of every
- * checkout attempt, plus as a daily backstop in the cleanup-orders cron —
- * deliberately NOT a dedicated frequent cron, since Vercel's Hobby plan cron
- * jobs run at most once a day.
+ * Gives up one unpaid order and puts its pieces back on sale. False if it wasn't
+ * waiting for payment any more (paid, or already given up) — nothing changed.
+ */
+export async function releaseOrderHold(orderId: string, tx?: Tx): Promise<boolean> {
+  return failPendingOrder(eq(orders.id, orderId), tx);
+}
+
+/** This customer's checkouts that reserved stock and haven't been paid (yet). */
+export async function getUnpaidOnlineOrders(customerId: string) {
+  return db
+    .select({
+      id: orders.id,
+      orderNumber: orders.orderNumber,
+      razorpayOrderId: orders.razorpayOrderId,
+      createdAt: orders.createdAt,
+    })
+    .from(orders)
+    .where(and(eq(orders.customerId, customerId), eq(orders.paymentStatus, "pending")));
+}
+
+/**
+ * Puts back on sale the pieces of every checkout that started but wasn't paid
+ * within CHECKOUT_HOLD_MINUTES (stock is reserved the instant checkout begins —
+ * see initCheckout). This is the backstop; most abandoned checkouts end sooner,
+ * when the customer closes the payment window or tries again
+ * (lib/checkout/abandoned-checkouts.ts). Runs every few minutes
+ * (sync-delivery-status cron), and at the start of every checkout.
  *
- * The UPDATE ... WHERE payment_status = 'pending' ... RETURNING atomically
- * claims each row (Postgres row-level locking), so two concurrent callers
- * (a real checkout's opportunistic call racing the daily cron) can never
- * both "win" the same order and double-restore its stock.
- *
- * Only restores stock for rows with stock_reserved = true. An order created
- * before that column existed never actually had its stock decremented at
- * checkout (the old logic only checked stock, never reserved it) — this was
- * caught live: an early version of this function restored stock for
- * pre-existing pending test orders and inflated real variant stock counts
- * in the dev DB, since those orders had nothing to give back.
+ * Two runs at once can't restock the same order twice: only the one whose
+ * UPDATE still finds it "pending" goes on (see failPendingOrder).
  */
 export async function releaseExpiredCheckoutHolds(
   holdMinutes = CHECKOUT_HOLD_MINUTES,
@@ -488,39 +491,21 @@ export async function releaseExpiredCheckoutHolds(
   const cutoff = new Date(Date.now() - holdMinutes * 60 * 1000);
 
   const expired = await db
-    .update(orders)
-    .set({ paymentStatus: "failed", updatedAt: new Date() })
-    .where(and(eq(orders.paymentStatus, "pending"), lt(orders.createdAt, cutoff)))
-    .returning({
-      id: orders.id,
-      orderNumber: orders.orderNumber,
-      stockReserved: orders.stockReserved,
-    });
+    .select({ id: orders.id, orderNumber: orders.orderNumber })
+    .from(orders)
+    .where(and(eq(orders.paymentStatus, "pending"), lt(orders.createdAt, cutoff)));
 
-  if (expired.length === 0) return 0;
-
-  const reservedOrders = expired.filter((o) => o.stockReserved);
-  if (reservedOrders.length > 0) {
-    const items = await db
-      .select({
-        orderId: orderItems.orderId,
-        variantId: orderItems.variantId,
-        quantity: orderItems.quantity,
-      })
-      .from(orderItems)
-      .where(inArray(orderItems.orderId, reservedOrders.map((o) => o.id)));
-
-    for (const order of reservedOrders) {
-      const lines = items
-        .filter((i) => i.orderId === order.id)
-        .map((i) => ({ variantId: i.variantId, quantity: i.quantity }));
-      if (lines.length > 0) {
-        await applyStockMovement(lines, 1, "return", order.orderNumber);
-      }
+  // One at a time, each its own transaction: a hiccup on one order leaves it
+  // for the next run instead of stopping the rest (or the caller's checkout).
+  let released = 0;
+  for (const order of expired) {
+    try {
+      if (await releaseOrderHold(order.id)) released += 1;
+    } catch (err) {
+      console.error(`[orders] couldn't release the hold on ${order.orderNumber}:`, err);
     }
   }
-
-  return expired.length;
+  return released;
 }
 
 /**

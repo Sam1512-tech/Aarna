@@ -2,7 +2,7 @@
 
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
-import { createRazorpayOrder } from "@/lib/razorpay";
+import { createRazorpayOrder, razorpayApiErrorDetail } from "@/lib/razorpay";
 import { checkServiceability } from "@/lib/delhivery";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getCart, applyCoupon } from "@/lib/actions/cart";
@@ -11,12 +11,14 @@ import {
   ensureInvoiceSequence,
   getOrderById,
   releaseExpiredCheckoutHolds,
+  releaseOrderHold,
 } from "@/lib/db/queries/orders";
 import {
   currentFinancialYear,
   generateInvoicePdf,
   invoiceSequenceName,
 } from "@/lib/invoice/generate";
+import { inLockOrder } from "@/lib/db/queries/inventory";
 import { saveWhatsAppChoice } from "@/lib/db/queries/whatsapp-preference";
 import { sendEmail } from "@/lib/resend";
 import { notifyWhatsApp, firstNameFromAddress, rupees } from "@/lib/whatsapp/notify";
@@ -28,6 +30,7 @@ import { isValidGstin, normalizeGstin } from "@/lib/gst";
 import { shippingAddressSchema, withNormalizedPhone } from "@/lib/checkout/address-schema";
 import { COD_CONVENIENCE_FEE_PAISE } from "@/lib/checkout/cod";
 import { fetchIndiaPostal } from "@/lib/checkout/india-postal";
+import { releaseAbandonedCheckouts } from "@/lib/checkout/abandoned-checkouts";
 
 const { orders, orderItems, productVariants, inventoryMovements, carts, cartItems } = schema;
 
@@ -90,10 +93,11 @@ export async function initCheckout(
   input: CheckoutInitInput,
 ): Promise<CheckoutInitResult> {
   // 0. Release any expired checkout holds first, so their stock is available
-  // again before this checkout's own stock check/reservation below (see
-  // releaseExpiredCheckoutHolds — this is what stands in for a frequent
-  // cron, which Vercel's Hobby plan doesn't allow).
-  await releaseExpiredCheckoutHolds();
+  // again before this checkout's own stock check/reservation below. Someone
+  // else's abandoned order must never stop this person from ordering.
+  await releaseExpiredCheckoutHolds().catch((err) => {
+    console.error("[checkout] releasing expired holds failed:", err);
+  });
 
   // 1. Get and validate cart
   const cart = await getCart();
@@ -191,6 +195,11 @@ export async function initCheckout(
   const customerId = customer.id;
   const orderEmail = customer.email || input.email;
 
+  // 4b. Trying again after closing the payment window (or the whole tab): the
+  // pieces the first try set aside are theirs to buy — without this, the last
+  // piece in stock would read "sold out" to the very person holding it.
+  await releaseAbandonedCheckouts(customerId);
+
   // 5. Generate order number. Postgres sequences are never transactional —
   // a nextval() is never rolled back even if the reservation below fails —
   // so this can safely happen outside the transaction (same as before;
@@ -218,8 +227,8 @@ export async function initCheckout(
   // checkouts for the last unit of a variant could both pass a plain
   // read-only check (the old behavior) and both go on to pay for the same
   // physical item. If this order never completes payment, the reservation
-  // is released by markOrderPaymentFailed (declined payment) or
-  // releaseExpiredCheckoutHolds (abandoned checkout, no webhook at all).
+  // is released by releaseMyCheckoutHold (payment window closed),
+  // releaseAbandonedCheckouts (trying again) or releaseExpiredCheckoutHolds.
   const orderId = await db.transaction(async (tx) => {
     // COD-only: close the double-submit race a prepaid checkout doesn't
     // have. A duplicate prepaid submit only ever produces a second harmless
@@ -261,7 +270,7 @@ export async function initCheckout(
 
     const skuByVariantId = new Map<string, string>();
 
-    for (const line of cart.lines) {
+    for (const line of inLockOrder(cart.lines)) {
       const [variant] = await tx
         .select({
           sku: productVariants.sku,
@@ -469,6 +478,15 @@ export async function initCheckout(
       order_number: orderNumber,
       email: orderEmail,
     },
+  }).catch(async (err) => {
+    // No payment window can open, so don't leave the pieces set aside.
+    console.error("[checkout] couldn't create the Razorpay order:", razorpayApiErrorDetail(err) ?? err);
+    await releaseOrderHold(orderId).catch((releaseErr) => {
+      console.error("[checkout] couldn't release the hold:", releaseErr);
+    });
+    throw new ActionError(
+      "We couldn't open the payment page just now. You haven't been charged — please try again in a minute.",
+    );
   });
 
   // 8. Save razorpay_order_id on internal order
@@ -486,6 +504,21 @@ export async function initCheckout(
   };
 
   return { paymentMethod: "prepaid", razorpay, orderNumber, summary };
+}
+
+/**
+ * The customer closed the payment window: put that order's pieces back on sale
+ * now instead of in CHECKOUT_HOLD_MINUTES. Only ever touches the signed-in
+ * customer's own unpaid order, and leaves it alone if a payment is still under
+ * way. Best-effort — it never throws, since the page has nothing to do about it.
+ */
+export async function releaseMyCheckoutHold(orderNumber: string): Promise<void> {
+  try {
+    const customer = await requireCheckoutCustomer();
+    await releaseAbandonedCheckouts(customer.id, String(orderNumber));
+  } catch (err) {
+    console.error("[checkout] releasing the hold failed:", err);
+  }
 }
 
 // Bengaluru (560xxx) ships noticeably faster than the rest of India — the

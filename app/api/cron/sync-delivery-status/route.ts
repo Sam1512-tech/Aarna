@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { syncInFlightShipmentStatuses } from "@/lib/db/queries/orders";
+import { releaseExpiredCheckoutHolds, syncInFlightShipmentStatuses } from "@/lib/db/queries/orders";
 import { syncInFlightExchangeShipmentStatuses } from "@/lib/db/queries/returns";
 
 export const runtime = "nodejs";
@@ -16,6 +16,10 @@ export const dynamic = "force-dynamic";
  * covers — regular orders and exchanges' outbound replacement shipments
  * (lib/db/queries/returns.ts) — since both are equally exposed to the same
  * "webhook silently stopped arriving" failure mode.
+ *
+ * Also puts back on sale the pieces of checkouts nobody finished paying for.
+ * Starting another checkout does that too, but a last piece on hold shows as
+ * sold out, so there may be no other checkout to trigger it.
  *
  * Deliberately its own route/schedule, separate from the once-daily
  * cleanup-orders cron: that cron's other jobs (stale-shipment alerting in
@@ -44,9 +48,10 @@ export async function GET(req: Request) {
   // one sweep throwing take the whole request (and the other sweep's
   // still-in-flight work) down with it; this way each reports its own
   // outcome and a bad run of one never silently skips the other.
-  const [ordersResult, exchangesResult] = await Promise.allSettled([
+  const [ordersResult, exchangesResult, holdsResult] = await Promise.allSettled([
     syncInFlightShipmentStatuses(),
     syncInFlightExchangeShipmentStatuses(),
+    releaseExpiredCheckoutHolds(),
   ]);
 
   if (ordersResult.status === "rejected") {
@@ -56,8 +61,12 @@ export async function GET(req: Request) {
     console.error("[sync-delivery-status] exchanges sweep failed:", exchangesResult.reason);
   }
 
+  if (holdsResult.status === "rejected") {
+    console.error("[sync-delivery-status] releasing expired holds failed:", holdsResult.reason);
+  }
+
   return NextResponse.json({
-    ok: ordersResult.status === "fulfilled" && exchangesResult.status === "fulfilled",
+    ok: ordersResult.status === "fulfilled" && exchangesResult.status === "fulfilled" && holdsResult.status === "fulfilled",
     orders:
       ordersResult.status === "fulfilled"
         ? ordersResult.value
@@ -66,5 +75,9 @@ export async function GET(req: Request) {
       exchangesResult.status === "fulfilled"
         ? exchangesResult.value
         : { error: String(exchangesResult.reason) },
+    releasedHolds:
+      holdsResult.status === "fulfilled"
+        ? holdsResult.value
+        : { error: String(holdsResult.reason) },
   });
 }

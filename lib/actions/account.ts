@@ -1,6 +1,6 @@
 "use server";
 
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
 import { getCurrentCustomer } from "@/lib/actions/auth";
 import type { AddressInput } from "@/lib/types";
@@ -42,7 +42,9 @@ export async function getMyOrders() {
   const rows = await db
     .select()
     .from(orders)
-    .where(eq(orders.customerId, customer.id))
+    // "failed" is a checkout that was never paid for, not an order: listing it
+    // showed people a "Preparing" order for something they hadn't bought.
+    .where(and(eq(orders.customerId, customer.id), ne(orders.paymentStatus, "failed")))
     .orderBy(desc(orders.createdAt));
 
   if (rows.length === 0) return [];

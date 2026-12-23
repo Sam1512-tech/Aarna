@@ -34,7 +34,7 @@ export const orderPaymentStatus = pgEnum("order_payment_status", [
   // produced by markOrderPaid (unreachable for COD: that function is only
   // ever invoked via getOrderByRazorpayId, and a COD order never gets a
   // razorpayOrderId), never touched by releaseExpiredCheckoutHolds /
-  // markOrderPaymentFailed / deleteStaleUnpaidOrders (all keyed on
+  // releaseOrderHold / deleteStaleUnpaidOrders (all keyed on
   // "pending"/"failed"), and invisible to getOrderStats's revenue calc
   // until applyDelhiveryStatus flips it to "paid" on confirmed delivery.
   "cod_pending",
@@ -443,7 +443,7 @@ export const orders = pgTable(
     // (initCheckout's atomic reservation). Defaults false so every order that
     // predates this column — created back when checkout only checked stock
     // without reserving it — is correctly never touched by the stock-restore
-    // path in releaseExpiredCheckoutHolds / markOrderPaymentFailed. Without
+    // path in releaseExpiredCheckoutHolds / releaseOrderHold. Without
     // this, restoring stock for a pre-existing pending order would "give back"
     // a unit that was never actually taken, silently inflating that variant's
     // real stock count.

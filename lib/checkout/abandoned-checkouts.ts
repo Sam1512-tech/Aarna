@@ -1,0 +1,69 @@
+import { getUnpaidOnlineOrders, releaseOrderHold } from "@/lib/db/queries/orders";
+import { hasLivePayment } from "@/lib/razorpay";
+
+/** How long to wait for Razorpay before leaving a hold as it is. */
+const RAZORPAY_WAIT_MS = 4000;
+/** An order this new with no Razorpay id is still being set up by another request. */
+const SETUP_GRACE_MS = 60 * 1000;
+
+/**
+ * Gives back the stock held by a customer's own checkouts that they walked away
+ * from (closed the payment window, closed the tab, pressed Back).
+ *
+ * Starting a checkout sets the pieces aside for CHECKOUT_HOLD_MINUTES. That's
+ * right while someone is paying, but it also kept the last piece "sold out" for
+ * everyone — the person who had just closed the window included.
+ *
+ * Razorpay is asked first, and anything but a clear "no payment under way" keeps
+ * the hold: a UPI request can be approved after the window is closed. If a
+ * payment does start in the moment between asking and releasing, markOrderPaid
+ * still accepts it and takes the stock again.
+ *
+ * Never throws: not being able to release early only means the normal expiry
+ * does it later, which must not stop someone from checking out.
+ */
+export async function releaseAbandonedCheckouts(
+  customerId: string,
+  onlyOrderNumber?: string,
+): Promise<number> {
+  let released = 0;
+  try {
+    const unpaid = (await getUnpaidOnlineOrders(customerId)).filter(
+      (order) => onlyOrderNumber === undefined || order.orderNumber === onlyOrderNumber,
+    );
+    await Promise.all(
+      unpaid.map(async (order) => {
+        if (!(await isAbandoned(order))) return;
+        if (await releaseOrderHold(order.id)) released += 1;
+      }),
+    );
+  } catch (err) {
+    console.error("[checkout] couldn't release abandoned checkouts:", err);
+  }
+  return released;
+}
+
+async function isAbandoned(order: {
+  orderNumber: string;
+  razorpayOrderId: string | null;
+  createdAt: Date;
+}): Promise<boolean> {
+  if (!order.razorpayOrderId) {
+    return Date.now() - order.createdAt.getTime() > SETUP_GRACE_MS;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const live = await Promise.race([
+      hasLivePayment(order.razorpayOrderId),
+      new Promise<true>((resolve) => {
+        timer = setTimeout(() => resolve(true), RAZORPAY_WAIT_MS);
+      }),
+    ]);
+    return !live;
+  } catch (err) {
+    console.error(`[checkout] couldn't check payments for ${order.orderNumber}:`, err);
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}

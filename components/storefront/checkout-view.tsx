@@ -8,6 +8,7 @@ import { useForm } from "react-hook-form";
 import {
   checkPincodeServiceability,
   initCheckout,
+  releaseMyCheckoutHold,
 } from "@/lib/actions/checkout";
 import { createAddress } from "@/lib/actions/account";
 import { applyCoupon } from "@/lib/actions/cart";
@@ -448,6 +449,8 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
         },
         modal: {
           ondismiss: () => {
+            // Put the pieces back on sale now, not in 20 minutes.
+            void releaseMyCheckoutHold(razorpay.orderNumber).catch(() => undefined);
             setSubmitError(
               "Payment was cancelled. Your details are saved — try again whenever you're ready.",
             );

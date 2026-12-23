@@ -123,6 +123,17 @@ export function razorpayApiErrorDetail(
 }
 
 /**
+ * Whether money could still arrive (or already has) for this Razorpay order: any
+ * payment attempt that hasn't failed. "created" counts — that's a UPI request
+ * waiting for approval in the customer's app, or a card on its bank's page.
+ */
+export async function hasLivePayment(razorpayOrderId: string): Promise<boolean> {
+  const rp = getRazorpayClient();
+  const { items } = await rp.orders.fetchPayments(razorpayOrderId);
+  return items.some((payment) => payment.status !== "failed");
+}
+
+/**
  * Real order status straight from Razorpay — used by the stale-order cleanup
  * cron to double-check a "pending"/"failed" order in our own DB wasn't
  * actually paid before permanently deleting it (e.g. a payment.captured
