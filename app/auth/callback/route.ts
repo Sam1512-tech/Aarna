@@ -61,7 +61,6 @@ export async function GET(request: NextRequest) {
           id: data.user.id,
           email: data.user.email ?? "",
           fullName: (data.user.user_metadata?.full_name as string) ?? "",
-          whatsappOptIn: false,
         })
         .onConflictDoNothing();
     } catch (err) {

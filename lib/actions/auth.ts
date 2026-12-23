@@ -16,7 +16,6 @@ export interface SignupInput {
   password: string;
   fullName: string;
   phone?: string;
-  whatsappOptIn?: boolean;
 }
 
 export interface LoginInput {
@@ -96,7 +95,6 @@ export async function signup(input: SignupInput): Promise<AuthResult> {
       email,
       fullName,
       phone: input.phone ?? null,
-      whatsappOptIn: input.whatsappOptIn ?? false,
     })
     .onConflictDoNothing();
 
@@ -147,7 +145,6 @@ export async function login(input: LoginInput): Promise<AuthResult> {
       id: data.user.id,
       email,
       fullName: (data.user.user_metadata?.full_name as string) ?? "",
-      whatsappOptIn: false,
     })
     .onConflictDoNothing();
 
@@ -306,7 +303,6 @@ export async function getCurrentCustomer() {
         id: data.user.id,
         email: data.user.email ?? "",
         fullName: (data.user.user_metadata?.full_name as string) ?? "",
-        whatsappOptIn: false,
       })
       .onConflictDoNothing();
   } catch (err) {
@@ -475,7 +471,6 @@ export async function verifyEmailOtp(input: VerifyEmailOtpInput): Promise<AuthRe
       id: data.user.id,
       email,
       fullName: input.fullName?.trim() || (data.user.user_metadata?.full_name as string) || "",
-      whatsappOptIn: false,
     })
     .onConflictDoNothing();
 

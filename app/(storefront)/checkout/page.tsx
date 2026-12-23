@@ -50,6 +50,7 @@ export default async function CheckoutPage() {
           email: prefillEmail,
           phone: prefillPhone,
           fullName: prefillName,
+          whatsappOptIn: customer.whatsappOptIn,
         }}
         addresses={savedAddresses.map((a) => ({
           id: a.id,

@@ -300,7 +300,9 @@ export const customers = pgTable("customers", {
   phone: varchar("phone", { length: 20 }),
   fullName: varchar("full_name", { length: 160 }),
   emailVerifiedAt: timestamp("email_verified_at", { withTimezone: true }),
-  whatsappOptIn: boolean("whatsapp_opt_in").default(false).notNull(),
+  // "Send order updates over WhatsApp" — decides every message; on unless the
+  // customer turns it off (profile or checkout). See lib/db/queries/whatsapp-preference.ts.
+  whatsappOptIn: boolean("whatsapp_opt_in").default(true).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true })
     .defaultNow()
     .notNull(),

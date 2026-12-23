@@ -1,4 +1,5 @@
 import { db, schema } from "@/lib/db";
+import { wantsWhatsApp } from "@/lib/db/queries/whatsapp-preference";
 import { sendTemplate, type WhatsappTemplateKey } from "@/lib/whatsapp";
 
 const { messageLog } = schema;
@@ -6,6 +7,8 @@ const { messageLog } = schema;
 export interface WhatsAppNotifyInput {
   orderId: string;
   phone: string;
+  /** What was ticked when this order was placed. The customer's current setting
+   *  wins over it — see lib/db/queries/whatsapp-preference.ts. */
   whatsappOptIn: boolean;
   templateKey: WhatsappTemplateKey;
   bodyValues: string[];
@@ -13,12 +16,12 @@ export interface WhatsAppNotifyInput {
 
 /**
  * Sends a transactional WhatsApp for an order event and logs it to message_log.
- * Respects the customer's WhatsApp opt-in. Never throws — a notification failure
+ * Respects the customer's current WhatsApp setting. Never throws — a notification failure
  * must never break the webhook/action that triggered it.
  */
 export async function notifyWhatsApp(input: WhatsAppNotifyInput): Promise<void> {
   try {
-    if (!input.whatsappOptIn) return; // customer didn't opt in to WhatsApp
+    if (!(await wantsWhatsApp(input.orderId, input.whatsappOptIn))) return;
 
     const result = await sendTemplate({
       phone: input.phone,
