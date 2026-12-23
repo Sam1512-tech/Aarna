@@ -310,7 +310,9 @@ function Slide({
       id={id}
       aria-hidden={!isActive}
       className={`absolute inset-0 transition-opacity duration-1000 ease-[cubic-bezier(0.19,1,0.22,1)] ${
-        isActive ? "opacity-100" : "opacity-0"
+        // Slides are stacked, so a hidden one lies over the visible one and
+        // would take its taps.
+        isActive ? "opacity-100" : "pointer-events-none opacity-0"
       }`}
     >
       {/* Mobile media (separate source when provided) */}
@@ -366,7 +368,9 @@ function Slide({
               href={banner.ctaHref}
               tabIndex={isActive ? 0 : -1}
               aria-hidden={!isActive}
-              className="pointer-events-auto mt-1 inline-flex min-h-[52px] items-center gap-2 rounded-2xl border border-cream/60 bg-cream/95 px-7 text-[11px] font-bold uppercase tracking-[0.24em] text-cocoa shadow-[0_14px_34px_rgba(43,38,35,0.22)] transition duration-700 hover:bg-cream hover:-translate-y-0.5 active:translate-y-0"
+              className={`mt-1 inline-flex min-h-[52px] items-center gap-2 rounded-2xl border border-cream/60 bg-cream/95 px-7 text-[11px] font-bold uppercase tracking-[0.24em] text-cocoa shadow-[0_14px_34px_rgba(43,38,35,0.22)] transition duration-700 hover:bg-cream hover:-translate-y-0.5 active:translate-y-0 ${
+                isActive ? "pointer-events-auto" : ""
+              }`}
             >
               {banner.ctaLabel ?? "The first chapter"}
               <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
