@@ -80,6 +80,7 @@ export function SignupView({
     e.preventDefault();
     if (!canSubmit) return;
     setError(null);
+    setGoogleError(null);
     startTransition(async () => {
       try {
         const result = await signup({
@@ -330,7 +331,7 @@ export function SignupView({
         <p className="mt-6 text-center text-xs text-charcoal/50">
           Already have an account?{" "}
           <Link
-            href={`/login?method=email&next=${encodeURIComponent(nextPath)}`}
+            href={`/login?method=${phoneLoginEnabled ? method : "email"}&next=${encodeURIComponent(nextPath)}`}
             className="soft-link text-cocoa"
           >
             Sign in

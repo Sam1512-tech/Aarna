@@ -11,8 +11,9 @@
  *   - Not linked (first time, or never used a number before): the number is now
  *     PROVEN, but not tied to anyone, so we ask for an email and mail it a code
  *     (lib/actions/phone-email-link.ts). The right email code signs them in as
- *     that email's account — an existing customer finds their past orders, a new
- *     visitor gets an account with a verified email — and links the number to it.
+ *     that email's account — an existing customer finds their past orders — and
+ *     links the number to it. (A brand-new email only becomes an account from the
+ *     Create account page; Sign in refuses it.)
  *     From then on it's just the number and the SMS.
  *
  * It never creates an account on the strength of a number alone: this store's

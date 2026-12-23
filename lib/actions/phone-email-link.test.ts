@@ -45,7 +45,7 @@ const h = vi.hoisted(() => ({
     sendEmailOtp: [] as string[],
     /** The `options` argument of each sendEmailOtp call, in order. */
     sendEmailOtpOptions: [] as Array<{ createAccount?: boolean } | undefined>,
-    verifyEmailOtp: [] as Array<{ email: string; code: string }>,
+    verifyEmailOtp: [] as Array<{ email: string; code: string; fullName?: string }>,
     saved: [] as Array<{ customerId: string; phone: string }>,
   },
 }));
@@ -65,7 +65,7 @@ vi.mock("@/lib/actions/auth", () => ({
     h.calls.sendEmailOtpOptions.push(options);
     return h.state.sendResult;
   },
-  verifyEmailOtp: async (input: { email: string; code: string }) => {
+  verifyEmailOtp: async (input: { email: string; code: string; fullName?: string }) => {
     h.order.push("verifyEmailOtp");
     if (h.state.verifyThrows) throw new Error(`boom for ${input.email}`);
     h.calls.verifyEmailOtp.push(input);
@@ -230,6 +230,21 @@ describe("verifyEmailAndLinkPhone", () => {
     expect(h.calls.verifyEmailOtp).toEqual([{ email: EMAIL, code: "123456" }]);
     expect(h.calls.saved).toEqual([{ customerId: CUSTOMER, phone: PHONE }]);
     expect(h.order.indexOf("verifyEmailOtp")).toBeLessThan(h.order.indexOf("save"));
+  });
+
+  it("passes a typed-in name on for a NEW account — trimmed, tidied and capped; anything unusable becomes no name", async () => {
+    // The "number verified" proof is spent by each attempt, so hold a fresh one each time.
+    for (const fullName of ["  Asha   Rao  ", "x".repeat(500), " a ", undefined, 42 as unknown as string]) {
+      holdProof();
+      await verifyEmailAndLinkPhone({ email: EMAIL, code: "123456", fullName });
+    }
+    expect(h.calls.verifyEmailOtp.map((c) => c.fullName)).toEqual([
+      "Asha Rao",
+      "x".repeat(100),
+      undefined,
+      undefined,
+      undefined,
+    ]);
   });
 
   it("links the account the email code was verified for — NOT whoever the session cookies say is signed in", async () => {

@@ -403,7 +403,7 @@ export function LoginView({
         <p className="mt-6 text-center text-xs text-charcoal/50">
           New to Aarna?{" "}
           <Link
-            href={`/signup?next=${encodeURIComponent(nextPath)}`}
+            href={`/signup?${phoneLoginEnabled ? `method=${method}&` : ""}next=${encodeURIComponent(nextPath)}`}
             className="soft-link text-cocoa"
           >
             Create an account

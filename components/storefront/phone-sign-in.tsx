@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Mail, Phone } from "lucide-react";
+import { Mail, Phone, User } from "lucide-react";
 import { useEffect, useState } from "react";
 import { OtpInput, SubmitButton } from "@/components/storefront/login-otp-view";
 import { sendPhoneLoginOtp, verifyPhoneLoginOtp } from "@/lib/actions/phone-auth";
@@ -53,6 +53,9 @@ export function PhoneSignIn({ nextPath, mode = "signin" }: PhoneSignInProps) {
   const [maskedPhone, setMaskedPhone] = useState("");
   const [otp, setOtp] = useState<string[]>(EMPTY_CODE);
   const [email, setEmail] = useState("");
+  // Create account only: a brand-new account needs a name (an existing email's
+  // account keeps the name it already has — the server ignores this then).
+  const [fullName, setFullName] = useState("");
   const [emailOtp, setEmailOtp] = useState<string[]>(EMPTY_CODE);
   const [error, setError] = useState<string | null>(null);
   // Sign-in only: the email typed has no account — offer "Create an account".
@@ -62,6 +65,7 @@ export function PhoneSignIn({ nextPath, mode = "signin" }: PhoneSignInProps) {
 
   const phoneIsValid = normalizeIndianMobile(phone) !== null;
   const emailIsValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+  const nameIsValid = mode !== "signup" || fullName.trim().length >= 2;
   const otpJoined = otp.join("");
   const otpIsValid = otpJoined.length === PHONE_OTP_LENGTH && /^\d+$/.test(otpJoined);
   const emailOtpJoined = emailOtp.join("");
@@ -185,7 +189,7 @@ export function PhoneSignIn({ nextPath, mode = "signin" }: PhoneSignInProps) {
 
   async function handleSendEmailCode(e: React.FormEvent) {
     e.preventDefault();
-    if (!emailIsValid || pending) return;
+    if (!emailIsValid || !nameIsValid || pending) return;
     if (await requestEmailCode()) {
       setEmailOtp(EMPTY_CODE());
       setStep("emailOtp");
@@ -203,7 +207,11 @@ export function PhoneSignIn({ nextPath, mode = "signin" }: PhoneSignInProps) {
     setError(null);
     setPending(true);
     try {
-      const result = await verifyEmailAndLinkPhone({ email, code: emailOtpJoined });
+      const result = await verifyEmailAndLinkPhone({
+        email,
+        code: emailOtpJoined,
+        fullName: mode === "signup" ? fullName : undefined,
+      });
       if (!result.ok) {
         if (result.code === "proof_expired") {
           changeNumber();
@@ -358,6 +366,27 @@ export function PhoneSignIn({ nextPath, mode = "signin" }: PhoneSignInProps) {
         </form>
       ) : step === "email" ? (
         <form onSubmit={handleSendEmailCode} className="mt-6 w-full space-y-4" noValidate>
+          {mode === "signup" ? (
+            <label className="block">
+              <span className="block text-[11px] font-medium uppercase tracking-[0.18em] text-charcoal/55">
+                Full name
+              </span>
+              <div className="mt-2 flex items-center gap-3 rounded-xl border border-cocoa/20 bg-cream px-4 py-3 transition duration-500 focus-within:border-cocoa">
+                <User className="h-4 w-4 shrink-0 text-cocoa" aria-hidden="true" />
+                <input
+                  type="text"
+                  autoComplete="name"
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder="How should we address you?"
+                  className="w-full bg-transparent text-base text-charcoal outline-none placeholder:text-charcoal/35"
+                  aria-label="Full name"
+                  autoFocus
+                />
+              </div>
+            </label>
+          ) : null}
+
           <label className="block">
             <span className="block text-[11px] font-medium uppercase tracking-[0.18em] text-charcoal/55">
               Email address
@@ -373,13 +402,13 @@ export function PhoneSignIn({ nextPath, mode = "signin" }: PhoneSignInProps) {
                 placeholder="you@example.com"
                 className="w-full bg-transparent text-base text-charcoal outline-none placeholder:text-charcoal/35"
                 aria-label="Email address"
-                autoFocus
+                autoFocus={mode !== "signup"}
               />
             </div>
           </label>
 
           <SubmitButton
-            disabled={!emailIsValid || pending}
+            disabled={!emailIsValid || !nameIsValid || pending}
             label={pending ? "Sending code…" : "Send code"}
           />
 

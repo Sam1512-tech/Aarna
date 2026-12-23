@@ -108,6 +108,11 @@ export function LoginOtpView({ nextPath, initialEmail }: LoginOtpViewProps) {
     try {
       const result = await sendEmailOtp(email);
       if (!result.ok) {
+        if (result.code === "no_account") {
+          // The email step is where the message and the "Create an account" link live.
+          setNoAccount(true);
+          setStep("email");
+        }
         setError(result.message ?? "Couldn't send code. Please try again.");
         return;
       }
