@@ -73,13 +73,14 @@ function addMonths(year: number, month: number, delta: number) {
   return { year: Math.floor(total / 12), month: (total % 12) + 1 };
 }
 
-// Indian financial quarters: Apr–Jun, Jul–Sep, Oct–Dec, Jan–Mar (Jan–Mar
-// belongs to the previous financial year's Q4).
+// Indian financial quarters: Apr–Jun, Jul–Sep, Oct–Dec, Jan–Mar. Jan–Mar is the
+// financial year's last quarter, but it still starts in January of this
+// calendar year.
 function quarterStart(year: number, month: number) {
   if (month >= 4 && month <= 6) return { year, month: 4 };
   if (month >= 7 && month <= 9) return { year, month: 7 };
   if (month >= 10 && month <= 12) return { year, month: 10 };
-  return { year: year - 1, month: 10 };
+  return { year, month: 1 };
 }
 
 function monthLabel(year: number, month: number): string {
