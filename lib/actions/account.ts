@@ -139,6 +139,7 @@ export async function getWishlist() {
       sku: productVariants.sku,
       inStock: productVariants.stock,
       isActive: productVariants.isActive,
+      productStatus: products.status,
     })
     .from(wishlists)
     .innerJoin(productVariants, eq(productVariants.id, wishlists.variantId))
@@ -166,10 +167,11 @@ export async function getWishlist() {
   }
 
   return rows.map((r) => {
-    // Same collapse as cart's hydrateCart: a deactivated variant is exactly
-    // as unavailable as zero stock — one honest number, not a separate flag
-    // the UI has to remember to check too (see lib/actions/cart.ts).
-    const stock = r.isActive ? r.inStock : 0;
+    // Same collapse as cart's hydrateCart: a deactivated variant, or a piece
+    // taken off the shop (draft/archived), is exactly as unavailable as zero
+    // stock — one honest number, not a separate flag the UI has to remember to
+    // check too (see lib/actions/cart.ts).
+    const stock = r.isActive && r.productStatus === "active" ? r.inStock : 0;
     return {
       variantId: r.variantId,
       addedAt: r.addedAt,
