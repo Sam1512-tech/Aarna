@@ -23,6 +23,7 @@ const h = vi.hoisted(() => ({
   alertAdmin: vi.fn(async (_input: { event: string; detail: string }) => {}),
   sendEmail: vi.fn(async (_input: unknown) => {}),
   logAdminAction: vi.fn(async (..._args: unknown[]) => {}),
+  printBatch: vi.fn(async (_invoices: unknown[]) => Buffer.from("pdf")),
 }));
 
 vi.mock("@/lib/db", async () => ({
@@ -45,6 +46,7 @@ vi.mock("@/lib/razorpay", () => ({}));
 vi.mock("@/lib/invoice/generate", async (orig) => ({
   ...(await orig<typeof import("@/lib/invoice/generate")>()),
   generateInvoicePdf: async () => Buffer.from("pdf"),
+  generateInvoicePdfBatch: h.printBatch,
 }));
 vi.mock("@/lib/delhivery", () => ({
   fetchWaybill: async () => "WB1",
@@ -57,6 +59,7 @@ import {
   attachAwbNumber,
   createDelhiveryShipment,
   markOrderShippedManually,
+  regenerateInvoicePdfBatch,
   resendOrderConfirmationEmail,
   updateOrderFulfillmentStatus,
 } from "./orders";
@@ -409,5 +412,19 @@ describe("resendOrderConfirmationEmail", () => {
     given({ fulfillmentStatus });
     expect(await refusal(resendOrderConfirmationEmail("o1"))).toContain(fulfillmentStatus);
     expect(h.sendEmail).not.toHaveBeenCalled();
+  });
+});
+
+describe("regenerateInvoicePdfBatch", () => {
+  it("prints an order once and counts it once, however often its id was sent", async () => {
+    given({});
+    await regenerateInvoicePdfBatch(Array(201).fill("o1"));
+    expect(h.printBatch.mock.calls[0][0]).toHaveLength(1);
+  });
+
+  it("still refuses more than 200 different orders", async () => {
+    given({});
+    const ids = Array.from({ length: 201 }, (_, i) => `o${i}`);
+    expect(await refusal(regenerateInvoicePdfBatch(ids))).toContain("200");
   });
 });

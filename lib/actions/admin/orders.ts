@@ -913,9 +913,11 @@ const MAX_BATCH_INVOICES = 200;
  * Orders without an invoice number (never paid) are silently skipped, same
  * as a single missing variant is skipped in generateHangTagsForVariants.
  */
-export async function regenerateInvoicePdfBatch(orderIds: string[]): Promise<Buffer> {
+export async function regenerateInvoicePdfBatch(selectedIds: string[]): Promise<Buffer> {
   const admin = await requireAdmin();
 
+  // One page per order, even if an id was sent twice.
+  const orderIds = [...new Set(selectedIds)];
   if (orderIds.length === 0) throw new ActionError("Pick at least one order");
   if (orderIds.length > MAX_BATCH_INVOICES) {
     throw new ActionError(`Pick ${MAX_BATCH_INVOICES} orders or fewer at a time`);
