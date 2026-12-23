@@ -21,7 +21,7 @@ import {
   removeFromWishlist,
 } from "@/lib/actions/account";
 import { getVariantsInStockForProduct } from "@/lib/actions/products";
-import { actionErrorMessage } from "@/lib/action-error";
+import { actionErrorMessage, isSignInRequired } from "@/lib/action-error";
 import { FREE_SHIPPING_MESSAGE } from "@/lib/shipping";
 import { SizeGuideModal } from "@/components/storefront/size-guide-modal";
 import { useCartCount } from "@/store/cart-count";
@@ -260,12 +260,15 @@ export function ProductDetailView({
         } else {
           await addToWishlist(resolvedVariant.id);
         }
-      } catch {
-        // Most likely "Unauthorized — please sign in".
+      } catch (err) {
         setWished(wasWished);
+        if (!isSignInRequired(err)) {
+          setWishError("Couldn't update your wishlist — please try again");
+          return;
+        }
         setWishError("Sign in to save to wishlist");
         router.push(
-          `/login/otp?next=${encodeURIComponent(`/product/${product.slug}`)}`,
+          `/login?next=${encodeURIComponent(`/product/${product.slug}`)}`,
         );
       }
     });

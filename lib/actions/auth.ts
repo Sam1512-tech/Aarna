@@ -422,10 +422,21 @@ export async function sendEmailOtp(
         message: "We couldn't find an Aarna account with that email. Create an account first.",
       };
     }
-    console.error("[auth] sendEmailOtp error:", error.message);
-    // Any other failure (mail hook down, Supabase's own send limit…) keeps the
-    // generic reply it always had.
-    return { ok: true, message: "Check your inbox — we've sent you a login code." };
+    // Supabase mails one address at most once a minute. Refused for that reason,
+    // the code it sent moments ago still works, so carry on to the code step.
+    // (If that last email was a password reset there is no such code; Resend on
+    // the code step sends one once the minute is up.)
+    if (/only request this after/i.test(error.message)) {
+      return { ok: true, message: "We sent you a code a moment ago — please use that one." };
+    }
+    console.error("[auth] sendEmailOtp error:", error.code, error.message);
+    // Nothing was sent, so say so. This used to answer "check your inbox" to
+    // hide whether the email is registered, which left people waiting for a code
+    // that never came; the no-account answer above already says that openly.
+    return {
+      ok: false,
+      message: "We couldn't send the code just now. Please wait a minute and try again.",
+    };
   }
 
   return { ok: true, message: "Check your inbox — we've sent you a login code." };

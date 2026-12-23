@@ -21,6 +21,7 @@ import { useCartCount } from "@/store/cart-count";
 import { optimizedImageUrl } from "@/lib/media";
 import type { CartLine, CartState } from "@/lib/types";
 import { formatINR } from "@/lib/utils";
+import { isSignInRequired } from "@/lib/action-error";
 
 const TAX_NOTE = "Inclusive of taxes";
 const EXIT_MS = 320;
@@ -186,9 +187,13 @@ export function CartView({ initialCart }: CartViewProps) {
     startTransition(async () => {
       try {
         await addToWishlist(line.variantId);
-      } catch {
+      } catch (err) {
+        if (!isSignInRequired(err)) {
+          flashToast("Couldn't move it to your wishlist — please try again");
+          return;
+        }
         flashToast("Sign in to save to wishlist");
-        router.push(`/login/otp?next=${encodeURIComponent("/cart")}`);
+        router.push(`/login?next=${encodeURIComponent("/cart")}`);
         return;
       }
       const optimistic = recalc(

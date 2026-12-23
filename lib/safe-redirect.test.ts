@@ -32,6 +32,26 @@ describe("safeRedirectPath", () => {
     expect(safeRedirectPath("/account/\\evil.com", "/account")).toBe("/account");
   });
 
+  it.each([
+    ["a tab", "/\t/evil.com"],
+    ["a line feed", "/\n/evil.com"],
+    ["a carriage return", "/\r/evil.com"],
+    ["a tab before the first slash pair", "/\t\t/evil.com/login"],
+    ["a dot segment that resolves to //host", "/.//evil.com"],
+    ["a parent segment that resolves to //host", "/a/..//evil.com"],
+    ["an unparseable host", "//["],
+  ])("rejects %s — the browser would read it as another site", (_label, value) => {
+    expect(safeRedirectPath(value, "/account")).toBe("/account");
+  });
+
+  it("whatever is accepted stays on our own origin when a browser resolves it", () => {
+    const accepted = ["/", "/checkout", "/account/orders?page=2", "/product/a-b#reviews", "/search?q=https://x.com//y", "/%09/evil.com"];
+    for (const value of accepted) {
+      expect(safeRedirectPath(value, "/fallback")).toBe(value);
+      expect(new URL(value, "https://shopaarna.in").host).toBe("shopaarna.in");
+    }
+  });
+
   it("allows a deep, legitimate internal path", () => {
     expect(safeRedirectPath("/account/exchanges", "/account")).toBe("/account/exchanges");
   });

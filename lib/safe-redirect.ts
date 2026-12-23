@@ -13,18 +13,28 @@
  * verified directly, not just read. Rejecting any backslash anywhere in the
  * value closes this without narrowing what a legitimate internal path ever
  * needs to contain (none of this app's routes use one).
+ *
+ * The same parser also silently REMOVES tabs and line breaks, so
+ * "/<tab>/evil.com" (?next=/%09/evil.com) is read as "//evil.com" — off-site
+ * again. Rather than chase one character at a time, the value is resolved the
+ * way a browser would and must stay on the same origin; control characters are
+ * refused outright, and so is a path that resolves to "//…" ("/.//evil.com"),
+ * which would become protocol-relative if it were ever reused as a link.
  */
+const PLACEHOLDER_ORIGIN = "https://same-origin.invalid";
+
 export function safeRedirectPath(
   next: string | null | undefined,
   fallback: string,
 ): string {
-  if (
-    next &&
-    next.startsWith("/") &&
-    !next.startsWith("//") &&
-    !next.includes("\\")
-  ) {
-    return next;
+  if (!next || !next.startsWith("/")) return fallback;
+  if (/[\u0000-\u001f\u007f\\]/.test(next)) return fallback;
+  try {
+    const resolved = new URL(next, PLACEHOLDER_ORIGIN);
+    if (resolved.origin !== PLACEHOLDER_ORIGIN) return fallback;
+    if (resolved.pathname.startsWith("//")) return fallback;
+  } catch {
+    return fallback;
   }
-  return fallback;
+  return next;
 }

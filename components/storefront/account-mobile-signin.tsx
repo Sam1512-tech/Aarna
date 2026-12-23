@@ -292,7 +292,9 @@ export function AccountMobileSignin({ linkedMasked }: AccountMobileSigninProps) 
               type="button"
               onClick={() => {
                 if (resendCountdown > 0 || pending) return;
-                void requestCode();
+                void requestCode().then((sent) => {
+                  if (sent) setOtp(Array(PHONE_OTP_LENGTH).fill(""));
+                });
               }}
               disabled={resendCountdown > 0 || pending}
               className={quietButtonClass}

@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { safeRedirectPath } from "@/lib/safe-redirect";
+import { callbackErrorCode } from "@/lib/auth/callback-error";
 import { db, schema } from "@/lib/db";
 import { mergeGuestCartOnLogin } from "@/lib/actions/cart";
 
@@ -23,9 +24,14 @@ export async function GET(request: NextRequest) {
   // Only allow same-origin relative redirects, defaulting to /account.
   const safeNext = safeRedirectPath(next, "/account");
   const fallback = type === "recovery" ? "/reset-password" : safeNext;
+  const isPasswordReset = fallback === "/reset-password";
+  // Our Google buttons always send ?next=; the only email link that does is the
+  // password reset.
+  const isGoogle = next !== null && !isPasswordReset;
 
   if (!code) {
-    return NextResponse.redirect(new URL("/login?error=missing_code", url));
+    const reason = callbackErrorCode({ supabaseCode: url.searchParams.get("error_code"), isGoogle });
+    return NextResponse.redirect(new URL(`/login?error=${reason}`, url));
   }
 
   const supabase = await createSupabaseServerClient();
@@ -33,9 +39,12 @@ export async function GET(request: NextRequest) {
 
   if (error) {
     console.error("[auth/callback] exchange failed:", error.message);
-    return NextResponse.redirect(
-      new URL("/login?error=verification_failed", url),
-    );
+    const reason = callbackErrorCode({
+      exchangeCode: error.code ?? "unknown",
+      isPasswordReset,
+      isGoogle,
+    });
+    return NextResponse.redirect(new URL(`/login?error=${reason}`, url));
   }
 
   // Email/password signup already creates this row (lib/actions/auth.ts,

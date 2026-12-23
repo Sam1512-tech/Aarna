@@ -22,6 +22,7 @@ import {
   useFocusPanelOnSelect,
   type AuthMethod,
 } from "@/components/storefront/auth-method-tabs";
+import { useCartCount } from "@/store/cart-count";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MIN_PASSWORD = 8;
@@ -102,6 +103,7 @@ export function SignupView({
           setResendCountdown(30);
           return;
         }
+        useCartCount.getState().invalidate();
         router.push(nextPath);
       } catch {
         setError("Couldn't create account. Please try again.");
