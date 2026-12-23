@@ -97,11 +97,12 @@ export function CartView({ initialCart }: CartViewProps) {
       setDiscount(res.ok ? res.discount : 0);
       if (res.ok) {
         setCouponMsg((msg) => (msg?.ok === false ? null : msg));
-      } else {
-        setCouponMsg({ ok: false, text: res.message });
-        setAppliedCode(null);
-        clearStoredCoupon();
+        return;
       }
+      setCouponMsg({ ok: false, text: res.message });
+      if (res.tryLater) return; // not a "no": keep the code, as below
+      setAppliedCode(null);
+      clearStoredCoupon();
     } catch {
       // Only the discount is unknown, the bag is fine. Don't show an amount
       // that may be wrong; the code stays saved, so checkout checks it again.
@@ -143,6 +144,9 @@ export function CartView({ initialCart }: CartViewProps) {
             setCouponCode(saved);
             setAppliedCode(saved);
             setDiscount(res.discount);
+          } else if (res.tryLater) {
+            setCouponCode(saved);
+            setCouponMsg({ ok: false, text: res.message });
           } else {
             clearStoredCoupon();
           }
@@ -276,6 +280,7 @@ export function CartView({ initialCart }: CartViewProps) {
         return;
       }
       setCouponMsg({ ok: res.ok, text: res.message });
+      if (res.tryLater) return; // not checked, so whatever was applied stays
       setDiscount(res.ok ? res.discount : 0);
       if (res.ok) {
         setAppliedCode(code);
