@@ -1,6 +1,7 @@
 "use client";
 
 import { Check, ChevronDown, MapPin, Pencil, Plus, Star, Trash2, X } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -27,6 +28,11 @@ type EditorState =
 export function AccountAddressesView({
   addresses: initial,
 }: AccountAddressesViewProps) {
+  // router.refresh() after every change: pressing Back reuses the page as it was,
+  // so checkout would reopen with the old address. (Not revalidatePath in the
+  // actions: checkout calls createAddress itself while an order is completing,
+  // and must not be re-rendered then — its bag is already empty.)
+  const router = useRouter();
   const [addresses, setAddresses] = useState<AddressRow[]>(initial);
   const [editor, setEditor] = useState<EditorState>({ mode: "closed" });
   const [pending, startTransition] = useTransition();
@@ -47,6 +53,7 @@ export function AccountAddressesView({
         setAddresses((rows) =>
           rows.map((r) => ({ ...r, isDefault: r.id === id })),
         );
+        router.refresh();
       } catch (err) {
         setError(actionErrorMessage(err, "Couldn't update default address"));
       }
@@ -66,6 +73,7 @@ export function AccountAddressesView({
             .filter((r) => r.id !== id)
             .map((r) => (r.id === promotedId ? { ...r, isDefault: true } : r)),
         );
+        router.refresh();
       } catch (err) {
         setError(actionErrorMessage(err, "Couldn't delete address"));
       }
@@ -100,6 +108,7 @@ export function AccountAddressesView({
             : [...others, row];
         });
         setEditor({ mode: "closed" });
+        router.refresh();
       } catch (err) {
         setError(actionErrorMessage(err, "Couldn't save address"));
       }
@@ -128,6 +137,7 @@ export function AccountAddressesView({
           ),
         );
         setEditor({ mode: "closed" });
+        router.refresh();
       } catch (err) {
         setError(actionErrorMessage(err, "Couldn't update address"));
       }
