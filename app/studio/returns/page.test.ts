@@ -1,0 +1,135 @@
+/**
+ * What the admin sees, and can click, for each kind of request. Renders the real
+ * page; only the data behind it is made up.
+ */
+import type { ReactElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const h = vi.hoisted(() => ({ rows: [] as object[] | null }));
+
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
+}));
+vi.mock("@/lib/actions/admin/returns", () => ({
+  getAdminReturns: async () => {
+    if (!h.rows) throw new Error("connection dropped");
+    return { items: h.rows, total: h.rows.length, page: 1, pageSize: 60 };
+  },
+}));
+
+import AdminReturnsPage from "./page";
+
+const EXCHANGE = {
+  type: "exchange",
+  refundAmount: 0,
+  desiredProductTitle: "Aura Dress",
+  desiredSize: "L",
+  desiredStock: 0,
+};
+
+async function see(over: object): Promise<string> {
+  h.rows = [
+    {
+      id: "ret-1",
+      status: "requested",
+      type: "return",
+      reason: "Too loose",
+      reasonCategory: "size_fit",
+      refundAmount: 70100,
+      photos: [],
+      rejectionReason: null,
+      adminNote: null,
+      qcOutcome: null,
+      createdAt: new Date(),
+      resolvedAt: null,
+      paymentMethod: "prepaid",
+      orderId: "order-1",
+      orderNumber: "AARNA-000123",
+      productTitle: "Aura Dress",
+      quantity: 1,
+      lineTotal: 100000,
+      paidAmount: 80000,
+      discount: 40000,
+      reversePickupAwb: null,
+      outboundAwb: null,
+      replacementReserved: false,
+      ...over,
+    },
+  ];
+  return render();
+}
+
+async function render() {
+  const page = (await AdminReturnsPage({ searchParams: Promise.resolve({}) })) as ReactElement;
+  return renderToStaticMarkup(page)
+    .replace(/<option[^>]*>[^<]*<\/option>/g, "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&#x27;/g, "'")
+    .replace(/\s+/g, " ");
+}
+
+beforeEach(() => void vi.spyOn(console, "error").mockImplementation(() => undefined));
+
+describe("an exchange after inspection", () => {
+  const SHIP = /Ship replacement|Shipped a different way/;
+
+  it("that passed can be shipped, and its replacement is put aside", async () => {
+    const text = await see({ ...EXCHANGE, status: "refunded", qcOutcome: "pass", replacementReserved: true });
+    expect(text).toMatch(SHIP);
+    expect(text).toContain("swap approved");
+    expect(text).toContain("put aside for this exchange");
+    expect(text).not.toContain("Out of stock");
+  });
+
+  it("that failed can't be, and says why", async () => {
+    const text = await see({ ...EXCHANGE, status: "refunded", qcOutcome: "fail", adminNote: "Marks on the collar" });
+    expect(text).not.toMatch(SHIP);
+    expect(text).toContain("no replacement to send");
+    expect(text).toContain("Marks on the collar");
+    expect(text).not.toContain("swap approved");
+  });
+
+  it("with a shipment that never finished saving warns instead of offering another", async () => {
+    const text = await see({ ...EXCHANGE, status: "refunded", qcOutcome: "pass", outboundAwb: "PENDING" });
+    expect(text).not.toMatch(SHIP);
+    expect(text).toContain("AARNA-000123-EXC");
+    expect(text).toContain("Don't send a second parcel");
+  });
+});
+
+describe("the courier pickup", () => {
+  it("shows its number once booked", async () => {
+    expect(await see({ status: "approved", reversePickupAwb: "PICKUP-1" })).toContain("AWB PICKUP-1");
+  });
+
+  it("says so when an approved request has none", async () => {
+    expect(await see({ status: "approved" })).toContain("Pickup not booked");
+    expect(await see({ status: "requested" })).not.toContain("Pickup not booked");
+  });
+});
+
+describe("money", () => {
+  it("shows the ₹99 taken off what was paid, not off the list price", async () => {
+    const text = await see({});
+    expect(text).toContain("Refund ₹701");
+    expect(text).toContain("₹800 item after coupon − ₹99 return shipping");
+  });
+
+  it("promises no refund on a rejected request", async () => {
+    expect(await see({ status: "rejected", rejectionReason: "not_eligible" })).not.toContain("Refund ₹");
+  });
+
+  it("offers to record a dashboard refund only where Razorpay was used", async () => {
+    const OFFER = "Refund already processed outside the app?";
+    expect(await see({ status: "received" })).toContain(OFFER);
+    expect(await see({ status: "received", paymentMethod: "cod" })).not.toContain(OFFER);
+  });
+});
+
+it("says it couldn't load, rather than showing an empty queue", async () => {
+  h.rows = null;
+  const text = await render();
+  expect(text).toContain("Couldn't load returns");
+  expect(text).not.toContain("queue is clear");
+});
