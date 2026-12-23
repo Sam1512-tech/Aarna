@@ -845,6 +845,35 @@ export const rateLimitAttempts = pgTable(
   }),
 );
 
+/**
+ * One-time codes for mobile-number (SMS OTP) login — see lib/actions/phone-auth.ts.
+ *
+ * Only a keyed HMAC of the code is stored (never the code itself), tied to the
+ * row's id + the number. A code is valid until `expires_at`, until
+ * `attempts` reaches the cap, or until `consumed_at` is set — whichever comes
+ * first — and requesting a new code retires the older ones for that number.
+ * Rows are throwaway; the daily cron deletes anything old.
+ *
+ * `phone` is the bare 10-digit Indian mobile number (no +91).
+ */
+export const phoneLoginCodes = pgTable(
+  "phone_login_codes",
+  {
+    id: uuid("id").primaryKey(),
+    phone: varchar("phone", { length: 10 }).notNull(),
+    codeHash: varchar("code_hash", { length: 64 }).notNull(),
+    attempts: integer("attempts").default(0).notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => ({
+    phoneCreated: index("phone_login_codes_phone_created_idx").on(t.phone, t.createdAt),
+  }),
+);
+
 export const updatedAtTrigger = sql`
   CREATE OR REPLACE FUNCTION set_updated_at()
   RETURNS TRIGGER AS $$

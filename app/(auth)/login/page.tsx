@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { LoginView } from "@/components/storefront/login-view";
+import { isPhoneLoginEnabled } from "@/lib/auth/phone";
 import { safeRedirectPath } from "@/lib/safe-redirect";
 
 export const metadata: Metadata = {
@@ -13,5 +14,11 @@ export default async function LoginPage({
 }) {
   const params = await searchParams;
   const safeNext = safeRedirectPath(params.next ?? params.redirect, "/account");
-  return <LoginView nextPath={safeNext} initialError={params.error} />;
+  return (
+    <LoginView
+      nextPath={safeNext}
+      initialError={params.error}
+      phoneLoginEnabled={isPhoneLoginEnabled()}
+    />
+  );
 }
