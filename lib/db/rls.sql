@@ -43,3 +43,4 @@ ALTER TABLE public.rate_limit_attempts  ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.returns              ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.reviews              ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.wishlists            ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.customer_verified_phones ENABLE ROW LEVEL SECURITY;

@@ -11,39 +11,30 @@ import { PHONE_OTP_MAX_ATTEMPTS } from "@/lib/auth/phone";
 type Rows<T> = T[];
 
 /**
- * Which customers does this mobile number belong to?
+ * Which customer has VERIFIED this mobile number — or null if nobody has?
  *
- * A number counts as "theirs" ONLY if it is the phone on a PAID order they
- * placed (paid, partially refunded or refunded — i.e. money was really taken,
- * and for cash-on-delivery the courier really delivered and collected). That
- * is deliberate: the other places a number can live — the profile field and
- * saved addresses — are typed in by the signed-in customer with no
- * verification, so anyone with a free account could "attach" a stranger's
- * number to it and make us text that stranger. A paid order costs real money,
- * which is what bounds both the SMS spend and the harassment risk.
- * `cod_pending` (a cash-on-delivery order nobody has paid for or even
- * received yet) is excluded for the same reason, as are failed/pending orders.
+ * A number belongs to an account only because someone proved they hold it: they
+ * typed the SMS code and then proved the account's email with a code mailed to
+ * it (lib/actions/phone-email-link.ts), or typed an SMS code while signed in
+ * (lib/actions/phone-link.ts). That is the ONLY thing that counts.
  *
- * Only a well-formed Indian mobile is ever considered: after stripping
- * everything but digits, the stored value must be exactly 10 digits starting
- * 6–9, optionally preceded by "0" or "91" — the same rule as
- * `normalizeIndianMobile`. A landline ("080 2345 6789"), a foreign number or a
- * mistyped extra digit never matches by accident of its last 10 digits.
+ * Deliberately NOT used: the phone on an order, the profile or an address. Those
+ * are typed in with no proof — a gift recipient's number, a relative's, or one a
+ * carrier later re-issues sits on an order without its holder having anything to
+ * do with the account. Treating them as a key would let those people sign in as
+ * the buyer.
  *
- * Returns DISTINCT customer ids. The caller treats 0 as "no account", exactly 1
- * as the match, and 2+ as ambiguous (a family sharing one number) — it must
- * never guess between them.
+ * `customer_verified_phones.phone` is UNIQUE, so there is at most one owner —
+ * the number moves to whoever proves it most recently (see saveVerifiedPhone).
  */
-export async function findCustomerIdsByPhone(phone: string): Promise<string[]> {
+export async function findCustomerIdByPhone(phone: string): Promise<string | null> {
   const rows = (await db.execute(sql`
-    SELECT DISTINCT o.customer_id::text AS id
-    FROM orders o
-    WHERE o.customer_id IS NOT NULL
-      AND o.payment_status IN ('paid', 'partially_refunded', 'refunded')
-      AND regexp_replace(o.phone, '[^0-9]', '', 'g') ~ '^(0|91)?[6-9][0-9]{9}$'
-      AND right(regexp_replace(o.phone, '[^0-9]', '', 'g'), 10) = ${phone}
+    SELECT customer_id::text AS id
+    FROM customer_verified_phones
+    WHERE phone = ${phone}
+    LIMIT 1
   `)) as unknown as Rows<{ id: string }>;
-  return rows.map((r) => r.id);
+  return rows[0]?.id ?? null;
 }
 
 /** True if this auth user / email belongs to an admin (admins use email or Google, never SMS). */
@@ -155,4 +146,56 @@ export async function cleanupOldLoginCodes(olderThanHours = 24): Promise<number>
     RETURNING id
   `)) as unknown as Rows<{ id: string }>;
   return rows.length;
+}
+
+// ---------------------------------------------------------------------------
+// Verified numbers ("add my mobile number to my account")
+// ---------------------------------------------------------------------------
+
+/** The number this customer has verified, or null. */
+export async function getVerifiedPhone(customerId: string): Promise<string | null> {
+  const rows = (await db.execute(sql`
+    SELECT phone FROM customer_verified_phones WHERE customer_id = ${customerId}::uuid
+  `)) as unknown as Rows<{ phone: string }>;
+  return rows[0]?.phone ?? null;
+}
+
+/**
+ * Records that this customer holds this number (replacing any number they had
+ * verified before) — taking it from any other account that had it.
+ *
+ * Proving you hold a number RIGHT NOW (typing the SMS code) is the strongest
+ * evidence there is, so it outranks an earlier claim: if first-come-first-served
+ * were final, a number the operator recycled to a new person could never be
+ * claimed by them, and they could instead sign in as its previous owner. The
+ * previous account just loses mobile sign-in (it still has email / Google).
+ *
+ * Done in one transaction under a per-number advisory lock, so two accounts
+ * finishing verification of the same number at the same instant are processed
+ * one after the other — the later proof wins — instead of one of them hitting
+ * the UNIQUE(phone) constraint. (The constraint remains the backstop: if it
+ * ever fires anyway the error surfaces, and the caller reports a generic error.)
+ */
+export async function saveVerifiedPhone(customerId: string, phone: string): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`phone-verified:${phone}`}))`);
+    await tx.execute(sql`
+      DELETE FROM customer_verified_phones
+      WHERE phone = ${phone} AND customer_id <> ${customerId}::uuid
+    `);
+    await tx.execute(sql`
+      INSERT INTO customer_verified_phones (customer_id, phone)
+      VALUES (${customerId}::uuid, ${phone})
+      ON CONFLICT (customer_id) DO UPDATE SET phone = EXCLUDED.phone, verified_at = now()
+    `);
+  });
+}
+
+/** Removes the customer's verified number. Returns whether there was one. */
+export async function removeVerifiedPhone(customerId: string): Promise<boolean> {
+  const rows = (await db.execute(sql`
+    DELETE FROM customer_verified_phones WHERE customer_id = ${customerId}::uuid
+    RETURNING customer_id
+  `)) as unknown as Rows<{ customer_id: string }>;
+  return rows.length > 0;
 }

@@ -3,15 +3,24 @@
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Phone, ShieldCheck } from "lucide-react";
+import { Mail, Phone, ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
 import { OtpInput, SubmitButton } from "@/components/storefront/login-otp-view";
 import { sendPhoneLoginOtp, verifyPhoneLoginOtp } from "@/lib/actions/phone-auth";
+import { sendEmailCodeForPhone, verifyEmailAndLinkPhone } from "@/lib/actions/phone-email-link";
 import { PHONE_OTP_LENGTH, normalizeIndianMobile } from "@/lib/auth/phone-format";
 
-type Step = "phone" | "otp";
+/**
+ * phone  → type the mobile number
+ * otp    → type the 6-digit SMS code
+ * email  → (first time only) the number is verified but no account has it yet:
+ *          add an email
+ * emailOtp → type the 6-digit code mailed to that email
+ */
+type Step = "phone" | "otp" | "email" | "emailOtp";
 
 const RESEND_SECONDS = 30;
+const EMPTY_CODE = () => Array<string>(PHONE_OTP_LENGTH).fill("");
 
 interface PhoneLoginViewProps {
   /** Where to land after a successful sign-in (already validated by the page). */
@@ -19,23 +28,32 @@ interface PhoneLoginViewProps {
 }
 
 /**
- * Sign in with a mobile number: enter the number → type the 6-digit SMS code.
- * Only for customers whose number is already on file from an order — the
- * server decides (and says so plainly) when it can't sign a number in.
+ * Sign in with a mobile number. A number that's already linked to an account is
+ * two steps: number → SMS code. The first time a number is used there are two
+ * more: add an email → type the code we mail it. That email code is what ties
+ * the number to the right account (an existing customer gets their past orders
+ * back; a new email becomes a new account) — see lib/actions/phone-email-link.ts.
+ * The server decides, and says plainly, when it can't sign a number in.
  */
 export function PhoneLoginView({ nextPath }: PhoneLoginViewProps) {
   const router = useRouter();
   const [step, setStep] = useState<Step>("phone");
   const [phone, setPhone] = useState("");
   const [maskedPhone, setMaskedPhone] = useState("");
-  const [otp, setOtp] = useState<string[]>(Array(PHONE_OTP_LENGTH).fill(""));
+  const [otp, setOtp] = useState<string[]>(EMPTY_CODE);
+  const [email, setEmail] = useState("");
+  const [emailOtp, setEmailOtp] = useState<string[]>(EMPTY_CODE);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [resendCountdown, setResendCountdown] = useState(0);
 
   const phoneIsValid = normalizeIndianMobile(phone) !== null;
+  const emailIsValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
   const otpJoined = otp.join("");
   const otpIsValid = otpJoined.length === PHONE_OTP_LENGTH && /^\d+$/.test(otpJoined);
+  const emailOtpJoined = emailOtp.join("");
+  const emailOtpIsValid =
+    emailOtpJoined.length === PHONE_OTP_LENGTH && /^\d+$/.test(emailOtpJoined);
 
   useEffect(() => {
     if (resendCountdown <= 0) return;
@@ -77,7 +95,7 @@ export function PhoneLoginView({ nextPath }: PhoneLoginViewProps) {
     e.preventDefault();
     if (!phoneIsValid || pending) return;
     if (await requestCode()) {
-      setOtp(Array(PHONE_OTP_LENGTH).fill(""));
+      setOtp(EMPTY_CODE());
       setStep("otp");
     }
   }
@@ -91,8 +109,16 @@ export function PhoneLoginView({ nextPath }: PhoneLoginViewProps) {
       const result = await verifyPhoneLoginOtp({ phone, code: otpJoined });
       if (!result.ok) {
         setError(result.message ?? "That code didn't work. Please try again.");
-        setOtp(Array(PHONE_OTP_LENGTH).fill(""));
+        setOtp(EMPTY_CODE());
         setPending(false);
+        return;
+      }
+      if (result.needsEmail) {
+        // The number is proven but no account has it yet — ask for an email.
+        setMaskedPhone(result.maskedPhone ?? maskedPhone);
+        setResendCountdown(0);
+        setPending(false);
+        setStep("email");
         return;
       }
       // Signed in — keep the cart and continue (or wherever ?next= says).
@@ -111,10 +137,101 @@ export function PhoneLoginView({ nextPath }: PhoneLoginViewProps) {
 
   function changeNumber() {
     setStep("phone");
-    setOtp(Array(PHONE_OTP_LENGTH).fill(""));
+    setOtp(EMPTY_CODE());
+    setEmailOtp(EMPTY_CODE());
     setError(null);
     setResendCountdown(0);
   }
+
+  /** The step-3 → step-4 hop, and the resend on step 4. Returns whether a code went out. */
+  async function requestEmailCode() {
+    setError(null);
+    setPending(true);
+    try {
+      const result = await sendEmailCodeForPhone(email);
+      if (!result.ok) {
+        if (result.code === "proof_expired") {
+          // The "number verified" step timed out — start over from the number.
+          changeNumber();
+        }
+        setError(result.message ?? "Couldn't send the code. Please try again.");
+        return false;
+      }
+      setResendCountdown(RESEND_SECONDS);
+      return true;
+    } catch {
+      setError("Couldn't send the code. Please try again.");
+      return false;
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function handleSendEmailCode(e: React.FormEvent) {
+    e.preventDefault();
+    if (!emailIsValid || pending) return;
+    if (await requestEmailCode()) {
+      setEmailOtp(EMPTY_CODE());
+      setStep("emailOtp");
+    }
+  }
+
+  async function handleResendEmail() {
+    if (resendCountdown > 0 || pending) return;
+    await requestEmailCode();
+  }
+
+  async function handleVerifyEmail(e: React.FormEvent) {
+    e.preventDefault();
+    if (!emailOtpIsValid || pending) return;
+    setError(null);
+    setPending(true);
+    try {
+      const result = await verifyEmailAndLinkPhone({ email, code: emailOtpJoined });
+      if (!result.ok) {
+        if (result.code === "proof_expired") {
+          changeNumber();
+        } else {
+          setEmailOtp(EMPTY_CODE());
+        }
+        setError(result.message ?? "That code didn't work. Please try again.");
+        setPending(false);
+        return;
+      }
+      // Signed in. If the number couldn't be saved (an admin account, or a
+      // hiccup), the profile page is where it can be added again.
+      router.push(result.linked === false ? "/account/profile" : nextPath);
+      router.refresh();
+    } catch {
+      setError("That code didn't work. Please try again.");
+      setPending(false);
+    }
+  }
+
+  function changeEmail() {
+    setStep("email");
+    setEmailOtp(EMPTY_CODE());
+    setError(null);
+    setResendCountdown(0);
+  }
+
+  const heading =
+    step === "phone"
+      ? "SIGN IN"
+      : step === "otp"
+        ? "ENTER YOUR CODE"
+        : step === "email"
+          ? "ADD YOUR EMAIL"
+          : "CHECK YOUR EMAIL";
+
+  const intro =
+    step === "phone"
+      ? "Enter your mobile number — we'll text you a one-time code."
+      : step === "otp"
+        ? `We sent a ${PHONE_OTP_LENGTH}-digit code to ${maskedPhone}.`
+        : step === "email"
+          ? `${maskedPhone} is verified. Add your email and we'll send a code to confirm it — you'll only do this once. Use the email you ordered with to see your past orders.`
+          : `We sent a ${PHONE_OTP_LENGTH}-digit code to ${email.trim()}.`;
 
   return (
     <main className="paper-grain min-h-screen bg-cream px-5 py-14 md:px-6 md:py-20">
@@ -131,12 +248,10 @@ export function PhoneLoginView({ nextPath }: PhoneLoginViewProps) {
         </Link>
 
         <h1 className="mt-7 font-display text-[40px] uppercase leading-[1.06] tracking-[0.02em] text-maroon md:text-5xl">
-          {step === "phone" ? "SIGN IN" : "ENTER YOUR CODE"}
+          {heading}
         </h1>
         <p className="mt-3 max-w-xs break-words text-center text-sm leading-6 text-charcoal/60">
-          {step === "phone"
-            ? "Use the mobile number from your Aarna orders — we'll text you a one-time code."
-            : `We sent a ${PHONE_OTP_LENGTH}-digit code to ${maskedPhone}.`}
+          {intro}
         </p>
 
         {step === "phone" ? (
@@ -175,7 +290,7 @@ export function PhoneLoginView({ nextPath }: PhoneLoginViewProps) {
               </p>
             ) : null}
           </form>
-        ) : (
+        ) : step === "otp" ? (
           <form onSubmit={handleVerify} className="mt-9 w-full space-y-5" noValidate>
             <div>
               <span className="block text-[11px] font-medium uppercase tracking-[0.18em] text-charcoal/55">
@@ -215,6 +330,82 @@ export function PhoneLoginView({ nextPath }: PhoneLoginViewProps) {
               <button
                 type="button"
                 onClick={handleResend}
+                disabled={resendCountdown > 0 || pending}
+                className="soft-link disabled:opacity-50 disabled:hover:bg-[length:0_1px]"
+              >
+                {resendCountdown > 0 ? `resend in ${resendCountdown}s` : "Resend code"}
+              </button>
+            </div>
+          </form>
+        ) : step === "email" ? (
+          <form onSubmit={handleSendEmailCode} className="mt-9 w-full space-y-4" noValidate>
+            <label className="block">
+              <span className="block text-[11px] font-medium uppercase tracking-[0.18em] text-charcoal/55">
+                Email address
+              </span>
+              <div className="mt-2 flex items-center gap-3 rounded-xl border border-cocoa/20 bg-cream px-4 py-3 transition duration-500 focus-within:border-cocoa">
+                <Mail className="h-4 w-4 shrink-0 text-cocoa" aria-hidden="true" />
+                <input
+                  type="email"
+                  inputMode="email"
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  className="w-full bg-transparent text-base text-charcoal outline-none placeholder:text-charcoal/35"
+                  aria-label="Email address"
+                  autoFocus
+                />
+              </div>
+            </label>
+
+            <SubmitButton
+              disabled={!emailIsValid || pending}
+              label={pending ? "Sending code…" : "Send code"}
+            />
+
+            {error ? (
+              <p className="text-center text-xs leading-5 text-burnt-red" role="alert">
+                {error}
+              </p>
+            ) : null}
+          </form>
+        ) : (
+          <form onSubmit={handleVerifyEmail} className="mt-9 w-full space-y-5" noValidate>
+            <div>
+              <span className="block text-[11px] font-medium uppercase tracking-[0.18em] text-charcoal/55">
+                Email verification code
+              </span>
+              <OtpInput
+                value={emailOtp}
+                onChange={setEmailOtp}
+                onComplete={() => {
+                  window.setTimeout(() => {
+                    document.getElementById("phone-email-otp-form-submit")?.click();
+                  }, 0);
+                }}
+              />
+            </div>
+
+            <SubmitButton
+              id="phone-email-otp-form-submit"
+              disabled={!emailOtpIsValid || pending}
+              label={pending ? "Verifying…" : "Verify & sign in"}
+            />
+
+            {error ? (
+              <p className="text-center text-xs leading-5 text-burnt-red" role="alert">
+                {error}
+              </p>
+            ) : null}
+
+            <div className="flex items-center justify-between text-xs text-charcoal/55">
+              <button type="button" onClick={changeEmail} className="soft-link">
+                Change email
+              </button>
+              <button
+                type="button"
+                onClick={handleResendEmail}
                 disabled={resendCountdown > 0 || pending}
                 className="soft-link disabled:opacity-50 disabled:hover:bg-[length:0_1px]"
               >
