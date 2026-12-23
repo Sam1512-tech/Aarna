@@ -7,6 +7,7 @@ import { requireAdmin } from "@/lib/actions/auth";
 import { sortBySize } from "@/lib/sizes";
 import type { Product, ProductWithVariants } from "@/lib/types";
 import { ActionError } from "@/lib/action-error";
+import { revalidateProductConsumers } from "@/lib/admin/revalidate-product";
 import { logAdminAction } from "@/lib/audit/log-admin-action";
 import type { VariantChanges } from "@/lib/admin/variant-changes";
 import { inLockOrder } from "@/lib/db/queries/inventory";
@@ -125,13 +126,6 @@ function assertWithinMrp(price: number, mrp: number | null, what: string): void 
 
 function describeVariant(v: { size: string | null; color: string | null; sku: string }): string {
   return v.size ? `Size ${[v.size, v.color].filter(Boolean).join(" / ")}` : v.sku;
-}
-
-function revalidateProductConsumers(slug?: string) {
-  revalidatePath("/", "layout");
-  revalidatePath("/shop", "layout");
-  if (slug) revalidatePath(`/product/${slug}`);
-  revalidatePath("/studio/products");
 }
 
 // ── Style code / SKU generation ─────────────────────────────────────────────
