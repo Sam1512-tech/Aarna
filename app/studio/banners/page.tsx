@@ -2,6 +2,7 @@ import Link from "next/link";
 import type { Metadata } from "next";
 import {
   AdminEmpty,
+  AdminLoadError,
   AdminPageHeader,
   StatusPill,
   tableClasses,
@@ -9,6 +10,7 @@ import {
 import { DeleteButton } from "@/components/admin/delete-button";
 import { ReorderButtons } from "@/components/admin/reorder-buttons";
 import { deleteBanner, getAdminBanners, reorderBanners } from "@/lib/actions/admin/banners";
+import { loadFailed } from "@/lib/admin/load";
 
 export const metadata: Metadata = { title: "Admin · banners" };
 
@@ -29,7 +31,7 @@ function fmtDate(d: Date | string | null) {
 }
 
 export default async function AdminBannersPage() {
-  const banners = await getAdminBanners().catch(() => []);
+  const banners = await getAdminBanners().catch(loadFailed("banners"));
   const t = tableClasses();
 
   return (
@@ -42,7 +44,9 @@ export default async function AdminBannersPage() {
       />
 
       <div className="mt-6">
-        {banners.length === 0 ? (
+        {banners === null ? (
+          <AdminLoadError what="banners" />
+        ) : banners.length === 0 ? (
           <AdminEmpty
             title="No banners yet"
             description="Add a hero image or video to fill the homepage carousel."

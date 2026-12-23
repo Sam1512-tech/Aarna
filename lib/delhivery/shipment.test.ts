@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { actionErrorMessage } from "@/lib/action-error";
+import { SHIPMENT_CLAIM_MINUTES } from "@/lib/orders/shipping-rules";
 import {
   cleanConsigneeCity,
   cleanConsigneeText,
@@ -97,6 +98,20 @@ describe("createShipment / fetchWaybill error reporting", () => {
     expect(shipment.cod_amount).toBe(1648);
   });
 
+  it("both booking calls are over before an admin can book the parcel again", async () => {
+    const limit = vi.spyOn(AbortSignal, "timeout");
+    const fetchMock = mockFetch(200, {
+      waybill: "55173410002726", // the first call's answer
+      packages: [{ waybill: "55173410002726", status: "Success" }], // the second's
+    });
+    await fetchWaybill();
+    await createShipment(input);
+    expect(fetchMock.mock.calls.every(([, init]) => init.signal instanceof AbortSignal)).toBe(true);
+    const longest = limit.mock.calls.reduce((sum, [ms]) => sum + ms, 0);
+    expect(limit).toHaveBeenCalledTimes(2);
+    expect(longest).toBeLessThan(SHIPMENT_CLAIM_MINUTES * 60 * 1000);
+  });
+
   it("surfaces Delhivery's own rejection reason to the admin", async () => {
     mockFetch(200, {
       success: false,
@@ -176,9 +191,18 @@ describe("createShipment / fetchWaybill error reporting", () => {
     mockFetch(502, "<html><body>Bad gateway ...</body></html>");
 
     const err = await createShipment(input).catch((e) => e);
+    expect(actionErrorMessage(err, "fallback")).not.toContain("<html>");
+  });
+
+  it.each([
+    ["a server error", () => mockFetch(502, "Bad gateway")],
+    ["a lost connection", () => vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("fetch failed")))],
+    ["a reply that was cut off", () => mockFetch(200, "{")],
+  ])("%s: says the parcel may be booked already, never just to try again", async (_, fail) => {
+    fail();
+    const err = await createShipment(input).catch((e) => e);
     const message = actionErrorMessage(err, "fallback");
-    expect(message).toContain("try again in a minute");
-    expect(message).not.toContain("<html>");
+    expect(message).toMatch(/may already be booked.*AARNA-001322 \(AWB 55173410002726\)/);
   });
 
   it("explains a waybill-allocation failure too", async () => {

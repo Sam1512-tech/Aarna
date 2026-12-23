@@ -13,7 +13,10 @@ import {
   RETURN_SHIPPING_FEE_PAISE,
   refundAfterReturnShippingFee,
 } from "@/lib/returns/shipping-fee";
+import { RETURN_REASON_MAX, UPI_ID_MAX } from "@/lib/returns/limits";
+import { upiIdProblem } from "@/lib/returns/upi";
 import { useModalLock } from "@/hooks/use-modal-lock";
+import { actionErrorMessage } from "@/lib/action-error";
 
 export interface RequestableItem {
   orderItemId: string;
@@ -23,7 +26,9 @@ export interface RequestableItem {
   productTitle: string;
   variantLabel: string | null;
   quantity: number;
-  lineTotal: number;
+  /** What was paid for the item after any coupon (lib/returns/paid-amount.ts),
+   *  not its list price: the refund shown here is worked out from it. */
+  paidAmount: number;
   paymentMethod: "prepaid" | "cod";
 }
 
@@ -65,7 +70,6 @@ const EXCHANGE_CATEGORIES: ReturnCategory[] = [
 ];
 
 const MIN_DETAIL_LEN = 15;
-const MAX_DETAIL_LEN = 500;
 
 interface Props {
   open: boolean;
@@ -148,15 +152,17 @@ export function ReturnExchangeModal({
   const detailLen = detail.trim().length;
   const photosRequired = category === "damaged";
   const photosOk = !photosRequired || photos.length > 0;
-  const variantOk =
-    intent === "return" || variantOptions.length === 0 || !!desiredVariantId;
+  const variantOk = intent === "return" || !!desiredVariantId;
+  const upiOk =
+    intent !== "return" || chosen?.paymentMethod !== "cod" || !upiIdProblem(upiId);
   const canSubmit =
     !!chosen &&
     !!category &&
     detailLen >= MIN_DETAIL_LEN &&
-    detailLen <= MAX_DETAIL_LEN &&
+    detailLen <= RETURN_REASON_MAX &&
     photosOk &&
-    variantOk;
+    variantOk &&
+    upiOk;
 
   function reset() {
     setStep(1);
@@ -192,7 +198,7 @@ export function ReturnExchangeModal({
 
     startTransition(async () => {
       try {
-        await requestReturn({
+        const created = await requestReturn({
           orderItemId: chosen.orderItemId,
           reason: trimmedDetail,
           reasonCategory: category,
@@ -206,7 +212,7 @@ export function ReturnExchangeModal({
               : undefined,
         });
         onSubmitted({
-          id: `pending-${Date.now()}`,
+          id: created.id,
           type: intent,
           orderNumber: chosen.orderNumber,
           productTitle: chosen.productTitle,
@@ -214,24 +220,18 @@ export function ReturnExchangeModal({
           quantity: chosen.quantity,
           reason: trimmedDetail,
           status: "requested",
-          refundAmount:
-            intent === "return"
-              ? refundAfterReturnShippingFee(chosen.lineTotal)
-              : null,
+          // What was saved, not a second calculation here.
+          refundAmount: intent === "return" ? created.refundAmount : null,
           returnShippingFee:
             intent === "return"
-              ? chosen.lineTotal - refundAfterReturnShippingFee(chosen.lineTotal)
+              ? Math.max(0, chosen.paidAmount - (created.refundAmount ?? 0))
               : 0,
           createdAt: new Date(),
           paymentMethod: chosen.paymentMethod,
         });
         close();
       } catch (err) {
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Something went wrong. Please try again.",
-        );
+        setError(actionErrorMessage(err, "Something went wrong. Please try again."));
       }
     });
   }
@@ -485,14 +485,14 @@ function StepIntent({
           </p>
           <p className="mt-1">
             <span className="font-medium text-cocoa">
-              {formatINR(refundAfterReturnShippingFee(chosen.lineTotal))}
+              {formatINR(refundAfterReturnShippingFee(chosen.paidAmount))}
             </span>{" "}
             {chosen.paymentMethod === "cod"
               ? "via UPI, once we've received and inspected the piece."
               : "back to your original payment method in 5–7 business days."}
           </p>
           <p className="mt-1 text-xs text-charcoal/55">
-            {formatINR(chosen.lineTotal)} item price −{" "}
+            {formatINR(chosen.paidAmount)} paid for this piece −{" "}
             {formatINR(RETURN_SHIPPING_FEE_PAISE)} return shipping.
           </p>
         </div>
@@ -589,6 +589,9 @@ function StepReason({
   setUpiId,
 }: StepReasonProps) {
   const detailShort = detailLen > 0 && detailLen < MIN_DETAIL_LEN;
+  // Only once they've left the field: every UPI ID is "wrong" while half typed.
+  const [upiLeft, setUpiLeft] = useState(upiId !== "");
+  const upiProblem = upiLeft ? upiIdProblem(upiId) : null;
   const detailPromptCopy =
     intent === "exchange"
       ? "Anything else we should know? Add any notes."
@@ -661,9 +664,17 @@ function StepReason({
             type="text"
             value={upiId}
             onChange={(e) => setUpiId(e.target.value)}
+            onBlur={() => setUpiLeft(true)}
+            maxLength={UPI_ID_MAX}
+            autoCapitalize="none"
+            aria-label="UPI ID for your refund"
+            aria-invalid={!!upiProblem}
             placeholder="yourname@upi"
             className="mt-2 block w-full rounded-xl border border-cocoa/20 bg-cream px-4 py-3 text-base text-charcoal outline-none transition duration-500 placeholder:text-charcoal/35 focus:border-cocoa"
           />
+          {upiProblem ? (
+            <p className="mt-1.5 text-xs text-burnt-red">{upiProblem}</p>
+          ) : null}
           <p className="mt-1.5 text-xs text-charcoal/50">
             This order was Cash on Delivery, so any refund is sent manually via
             UPI. Optional here — you can also share it later if you don&apos;t
@@ -696,14 +707,14 @@ function StepReason({
               detailShort ? "text-burnt-red" : "text-charcoal/45"
             }`}
           >
-            {detailLen}/{MAX_DETAIL_LEN}
+            {detailLen}/{RETURN_REASON_MAX}
           </p>
         </div>
         <textarea
           value={detail}
           onChange={(e) => setDetail(e.target.value)}
           rows={4}
-          maxLength={MAX_DETAIL_LEN}
+          maxLength={RETURN_REASON_MAX}
           placeholder={detailPromptCopy}
           className="mt-2 block w-full resize-none rounded-xl border border-cocoa/20 bg-cream px-4 py-3 text-base leading-6 text-charcoal outline-none transition duration-500 placeholder:text-charcoal/40 focus:border-cocoa"
         />

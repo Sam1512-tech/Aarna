@@ -13,9 +13,10 @@ export const metadata: Metadata = {
 export default async function SearchPage({
   searchParams,
 }: {
-  searchParams: Promise<{ q?: string }>;
+  searchParams: Promise<{ q?: string | string[] }>;
 }) {
-  const { q } = await searchParams;
+  // "?q=a&q=b" arrives as a list; use the first.
+  const query = [(await searchParams).q].flat()[0] ?? "";
   const [categories, productList] = await Promise.all([
     getCategories(),
     getProducts({ pageSize: 60 }),
@@ -40,12 +41,13 @@ export default async function SearchPage({
         mrp: p.mrp,
         image: p.image,
         fabric: p.fabric,
-        defaultVariantId: defaultVariants.get(p.id) ?? null,
+        defaultVariantId: defaultVariants.get(p.id)?.id ?? null,
+        inStock: defaultVariants.get(p.id)?.inStock ?? false,
         categorySlug: p.categoryId
           ? (categoryIdToSlug.get(p.categoryId) ?? null)
           : null,
       }))}
-      initialQuery={q ?? ""}
+      initialQuery={query}
     />
   );
 }

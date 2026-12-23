@@ -1,0 +1,487 @@
+/**
+ * What the admin's order buttons do to an order, its stock and Delhivery.
+ *
+ * Runs the REAL actions and the REAL stock code, with everything outside them
+ * faked. One order lives in `h.order`; a conditional UPDATE only changes it when
+ * the WHERE the code wrote still fits it, so a missing condition shows. Two calls
+ * at the same moment can't be played here: for those, what's asserted is that the
+ * order is read with a lock and written in the same transaction.
+ */
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { actionErrorMessage } from "@/lib/action-error";
+import type { FakeQuery } from "@/lib/test-utils/fake-db";
+
+const h = vi.hoisted(() => ({
+  fake: null as unknown as ReturnType<typeof import("@/lib/test-utils/fake-db").createFakeDb>,
+  order: null as Record<string, unknown> | null,
+  /** The order that already has the AWB being attached. */
+  otherOrder: null as string | null,
+  stock: 5,
+  /** The stock log: what this order took (-) and gave back (+) so far. */
+  movements: [] as Array<{ variantId: string; delta: number }>,
+  /** Makes the writes it picks fail the way a database timeout does. */
+  fails: (_q: FakeQuery): boolean => false,
+  createShipment: vi.fn(async (_input: unknown) => ({ waybill: "WB1" })),
+  alertAdmin: vi.fn(async (_input: { event: string; detail: string }) => {}),
+  sendEmail: vi.fn(async (_input: unknown) => {}),
+  logAdminAction: vi.fn(async (..._args: unknown[]) => {}),
+  printBatch: vi.fn(async (_invoices: unknown[]) => Buffer.from("pdf")),
+}));
+
+vi.mock("@/lib/db", async () => ({
+  get db() {
+    return h.fake.db;
+  },
+  schema: await import("@/lib/db/schema"),
+}));
+vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+vi.mock("next/server", () => ({ after: vi.fn() }));
+vi.mock("@/lib/actions/auth", () => ({ requireAdmin: async () => ({ id: "admin-1" }) }));
+vi.mock("@/lib/audit/log-admin-action", () => ({ logAdminAction: h.logAdminAction }));
+vi.mock("@/lib/security/alert-admin", () => ({ alertAdminSuspiciousActivity: h.alertAdmin }));
+vi.mock("@/lib/resend", () => ({ sendEmail: h.sendEmail }));
+vi.mock("@/lib/loyalty/notify", () => ({ notifyIfFourthOrder: vi.fn() }));
+vi.mock("@/lib/db/queries/loyalty", () => ({}));
+vi.mock("@/lib/db/queries/credit-notes", () => ({}));
+vi.mock("@/lib/whatsapp/notify", () => ({}));
+vi.mock("@/lib/razorpay", () => ({}));
+vi.mock("@/lib/invoice/generate", async (orig) => ({
+  ...(await orig<typeof import("@/lib/invoice/generate")>()),
+  generateInvoicePdf: async () => Buffer.from("pdf"),
+  generateInvoicePdfBatch: h.printBatch,
+}));
+vi.mock("@/lib/delhivery", () => ({
+  fetchWaybill: async () => "WB1",
+  createShipment: h.createShipment,
+}));
+
+import { createFakeDb } from "@/lib/test-utils/fake-db";
+import { releaseOrderHold } from "@/lib/db/queries/orders";
+import { UnclearBookingError } from "@/lib/delhivery/unclear-booking";
+import {
+  attachAwbNumber,
+  clearShipmentClaim,
+  createDelhiveryShipment,
+  markOrderShippedManually,
+  regenerateInvoicePdfBatch,
+  resendOrderConfirmationEmail,
+  updateOrderFulfillmentStatus,
+} from "./orders";
+
+/** A paid order for 2 pieces, ready to ship; 5 more are on sale. */
+const PAID = {
+  id: "o1",
+  orderNumber: "AARNA-1",
+  email: "customer@example.com",
+  paymentMethod: "prepaid",
+  paymentStatus: "paid",
+  fulfillmentStatus: "processing",
+  stockReserved: true,
+  awbNumber: null,
+  deliveredAt: null,
+  createdAt: new Date("2026-12-01T06:00:00Z"),
+  placedAt: new Date("2026-12-01T06:05:00Z"),
+  invoiceNumber: "AL/26-27/00001",
+  total: 214800,
+  subtotal: 214800,
+  shippingFee: 0,
+  codFee: 0,
+  discount: 0,
+  shippingAddress: {
+    fullName: "Test Customer",
+    phone: "9999999999",
+    line1: "12 MG Road",
+    city: "Bengaluru",
+    state: "Karnataka",
+    pincode: "560001",
+  },
+};
+const COD = { paymentMethod: "cod", paymentStatus: "cod_pending" };
+const UNPAID = { paymentStatus: "pending", fulfillmentStatus: "pending" };
+const LINE = { orderId: "o1", variantId: "v1", quantity: 2, weightGrams: null, unitPriceSnapshot: 107400, lineTotal: 214800 };
+
+/** Whether the order still fits the WHERE an UPDATE was written with. */
+function fits(where: string): boolean {
+  const o = h.order!;
+  const now: Record<string, unknown> = {
+    id: o.id,
+    awb_number: o.awbNumber,
+    payment_status: o.paymentStatus,
+    fulfillment_status: o.fulfillmentStatus,
+  };
+  const equals = [...where.matchAll(/"orders"\."(\w+)" = '([^']*)'/g)];
+  const oneOf = [...where.matchAll(/"orders"\."(\w+)" in \(([^)]*)\)/g)];
+  const empty = [...where.matchAll(/"orders"\."(\w+)" is null/g)];
+  return (
+    equals.every(([, column, value]) => now[column] === value) &&
+    oneOf.every(([, column, list]) => list.includes(`'${now[column]}'`)) &&
+    empty.every(([, column]) => now[column] === null)
+  );
+}
+
+function answer(q: FakeQuery) {
+  if (q.op === "update" && h.fails(q)) throw new Error("canceling statement due to statement timeout");
+  if (q.table === "order_items") return [LINE];
+  if (q.table === "product_variants") {
+    if (q.op === "update") h.stock = q.set!.stock as number;
+    return [{ stock: h.stock }];
+  }
+  if (q.table === "inventory_movements") {
+    if (q.op === "insert") h.movements.push(q.values as (typeof h.movements)[number]);
+    return [...h.movements];
+  }
+  if (q.table !== "orders" || !h.order) return [];
+  if (q.op === "select") {
+    if (!q.where.includes(`"awb_number" =`)) return [{ ...h.order }];
+    return h.otherOrder ? [{ orderNumber: h.otherOrder }] : [];
+  }
+  if (!fits(q.where)) return [];
+  for (const [column, value] of Object.entries(q.set!)) {
+    // The only SQL written here is `coalesce(delivered_at, now())`.
+    h.order[column] = column === "deliveredAt" ? (h.order[column] ?? new Date()) : value;
+  }
+  return [{ ...h.order }];
+}
+
+function given(over: Record<string, unknown>) {
+  h.fake = createFakeDb(answer);
+  h.order = { ...PAID, ...over };
+  h.stock = 5;
+  // Two pieces taken at checkout, and put back if its hold ended.
+  const deltas = !h.order.stockReserved ? [] : h.order.paymentStatus === "failed" ? [-2, 2] : [-2];
+  h.movements = deltas.map((delta) => ({ variantId: "v1", delta }));
+}
+
+/** The message the admin would see: errors masked in production come back as "MASKED". */
+const refusal = (action: Promise<unknown>) =>
+  action.then(
+    () => "no error",
+    (err) => actionErrorMessage(err, "MASKED"),
+  );
+
+/** The order was locked before it was looked at, and everything happened in that one transaction. */
+function expectOneLockedTransaction() {
+  expect(h.fake.transactions).toHaveLength(1);
+  expect(h.fake.queries.every((q) => q.tx === 0)).toBe(true);
+  expect(h.fake.queries.find((q) => q.op === "select" && q.table === "orders")?.forUpdate).toBe(true);
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  h.otherOrder = null;
+  h.fails = () => false;
+});
+
+describe("cancelling an order", () => {
+  it.each([
+    ["paid online", {}],
+    ["Cash on Delivery", COD],
+  ])("puts the pieces of a %s order back once, however often it is cancelled", async (_name, over) => {
+    given(over);
+    await updateOrderFulfillmentStatus("o1", "cancelled");
+    expectOneLockedTransaction();
+    await updateOrderFulfillmentStatus("o1", "cancelled");
+    expect(h.stock).toBe(7);
+    expect(h.order!.fulfillmentStatus).toBe("cancelled");
+    expect(h.logAdminAction).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives up an unpaid order's hold, so nothing can restock it a second time", async () => {
+    given(UNPAID);
+    const updated = await updateOrderFulfillmentStatus("o1", "cancelled");
+    expectOneLockedTransaction();
+    // "failed" is what tells markOrderPaid to take the pieces again on a late payment.
+    expect(updated).toMatchObject({ fulfillmentStatus: "cancelled", paymentStatus: "failed" });
+    expect(await releaseOrderHold("o1")).toBe(false); // the expired-hold sweep
+    expect(h.stock).toBe(7);
+  });
+
+  it("puts back only the piece it really had, when a late payment had found the other one sold", async () => {
+    given({});
+    h.movements = [-2, 2, -1].map((delta) => ({ variantId: "v1", delta }));
+    await updateOrderFulfillmentStatus("o1", "cancelled");
+    expect(h.stock).toBe(6);
+  });
+
+  it.each([
+    ["the hold was already given up", { paymentStatus: "failed", fulfillmentStatus: "pending" }],
+    ["nothing was held for a paid order", { stockReserved: false }],
+    ["nothing was held for an unpaid order", { ...UNPAID, stockReserved: false }],
+  ])("leaves stock alone when %s", async (_name, over) => {
+    given(over);
+    await updateOrderFulfillmentStatus("o1", "cancelled");
+    expect(h.stock).toBe(5);
+  });
+
+  it.each([
+    ["the stock", "product_variants", {}],
+    ["the status", "orders", {}],
+    ["the status of an unpaid order", "orders", UNPAID],
+  ])("changes nothing when %s can't be saved", async (_name, table, over) => {
+    given(over);
+    h.fails = (q) => q.table === table && !("paymentStatus" in q.set!);
+    await expect(updateOrderFulfillmentStatus("o1", "cancelled")).rejects.toThrow();
+    expect(h.fake.transactions).toEqual(["rolled back"]);
+    expectOneLockedTransaction();
+    expect(h.logAdminAction).not.toHaveBeenCalled();
+  });
+});
+
+describe("other status changes", () => {
+  it("don't touch stock, and set the delivery date once", async () => {
+    given({ fulfillmentStatus: "shipped", awbNumber: "WB1" });
+    await updateOrderFulfillmentStatus("o1", "delivered");
+    const { deliveredAt } = h.order!;
+    expect(deliveredAt).toBeInstanceOf(Date);
+    await updateOrderFulfillmentStatus("o1", "delivered");
+    expect(h.order!.deliveredAt).toBe(deliveredAt);
+    expect(h.stock).toBe(5);
+  });
+
+  it("are refused when the order can't make that move", async () => {
+    given({ fulfillmentStatus: "delivered" });
+    expect(await refusal(updateOrderFulfillmentStatus("o1", "cancelled"))).toContain("delivered");
+    expect(h.order!.fulfillmentStatus).toBe("delivered");
+    h.order = null;
+    expect(await refusal(updateOrderFulfillmentStatus("o1", "cancelled"))).toBe("Order not found");
+  });
+});
+
+describe("createDelhiveryShipment", () => {
+  it("books once and saves the AWB", async () => {
+    given({});
+    await createDelhiveryShipment("o1");
+    expect(h.order).toMatchObject({ awbNumber: "WB1", fulfillmentStatus: "shipped" });
+    expect(await refusal(createDelhiveryShipment("o1"))).toContain("WB1");
+    expect(h.createShipment).toHaveBeenCalledTimes(1);
+    expect(h.alertAdmin).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["another click claimed it", { awbNumber: "PENDING" }],
+    ["it was cancelled", { fulfillmentStatus: "cancelled" }],
+    ["it was refunded", { paymentStatus: "refunded" }],
+  ])("books nothing when %s just after the page was checked", async (_name, change) => {
+    given({});
+    h.fake = createFakeDb((q) => {
+      const result = answer(q);
+      if (q.op === "select") Object.assign(h.order!, change);
+      return result;
+    });
+    expect(await refusal(createDelhiveryShipment("o1"))).toContain("refresh the page");
+    expect(h.createShipment).not.toHaveBeenCalled();
+    expect(h.order).toMatchObject(change);
+  });
+
+  it("never books a second parcel when a booked AWB couldn't be saved, and says which AWB it was", async () => {
+    given({});
+    h.fails = (q) => q.set!.awbNumber === "WB1";
+    expect(await refusal(createDelhiveryShipment("o1"))).toContain("AWB WB1");
+    expect(h.order).toMatchObject({ awbNumber: "PENDING", fulfillmentStatus: "processing" });
+    expect(h.alertAdmin).toHaveBeenCalledTimes(1);
+    expect(h.alertAdmin.mock.calls[0][0].detail).toContain("WB1");
+
+    h.fails = () => false;
+    expect(await refusal(createDelhiveryShipment("o1"))).toContain("Don't create it again");
+    expect(h.createShipment).toHaveBeenCalledTimes(1);
+
+    await attachAwbNumber("o1", "WB1");
+    expect(h.order).toMatchObject({ awbNumber: "WB1", fulfillmentStatus: "shipped" });
+  });
+
+  it("when Delhivery gives no clear answer: no second booking until someone has looked", async () => {
+    given({});
+    h.createShipment.mockRejectedValueOnce(new UnclearBookingError("may already be booked (AWB WB1)."));
+    expect(await refusal(createDelhiveryShipment("o1"))).toContain("AWB WB1");
+    expect(h.order).toMatchObject({ awbNumber: "PENDING", fulfillmentStatus: "processing" });
+    expect(h.alertAdmin.mock.calls.map(([a]) => a.detail).join()).toContain("AWB WB1");
+    expect(await refusal(createDelhiveryShipment("o1"))).toContain("already started");
+    expect(h.createShipment).toHaveBeenCalledTimes(1);
+
+    await clearShipmentClaim("o1");
+    await createDelhiveryShipment("o1");
+    expect(h.order).toMatchObject({ awbNumber: "WB1", fulfillmentStatus: "shipped" });
+  });
+
+  it("can be tried again when Delhivery refused, because nothing was booked", async () => {
+    given({});
+    h.createShipment.mockRejectedValueOnce(new Error("rejected"));
+    await expect(createDelhiveryShipment("o1")).rejects.toThrow("rejected");
+    expect(h.order!.awbNumber).toBeNull();
+    await createDelhiveryShipment("o1");
+    expect(h.order!.awbNumber).toBe("WB1");
+  });
+
+  it.each([
+    ["cancelled", { fulfillmentStatus: "cancelled" }],
+    ["given another AWB", { awbNumber: "OTHER" }],
+  ])("doesn't overwrite an order that was %s while Delhivery was answering", async (_name, change) => {
+    given({});
+    h.createShipment.mockImplementationOnce(async () => {
+      Object.assign(h.order!, change);
+      return { waybill: "WB1" };
+    });
+    expect(await refusal(createDelhiveryShipment("o1"))).toContain("WB1");
+    expect(h.order).toMatchObject(change);
+    expect(h.order!.awbNumber).not.toBe("WB1");
+    expect(h.alertAdmin.mock.calls[0][0].detail).toContain("WB1");
+  });
+
+  it.each([
+    ["unpaid", UNPAID, "not paid"],
+    ["cancelled", { fulfillmentStatus: "cancelled" }, "cancelled"],
+    ["already shipped", { fulfillmentStatus: "shipped", awbNumber: "WB9" }, "WB9"],
+  ])("refuses an order that is %s", async (_name, over, reason) => {
+    given(over);
+    expect(await refusal(createDelhiveryShipment("o1"))).toContain(reason);
+    expect(h.createShipment).not.toHaveBeenCalled();
+  });
+});
+
+describe("clearShipmentClaim", () => {
+  it("never cuts off a booking that is still under way", async () => {
+    given({ awbNumber: "PENDING" });
+    await clearShipmentClaim("o1");
+    const [, before] = h.fake.queries[0].where.match(/"updated_at" < '([^']+)'/)!;
+    expect(Date.now() - new Date(before).getTime()).toBeGreaterThanOrEqual(2 * 60 * 1000);
+  });
+
+  it.each([{ awbNumber: "WB1", fulfillmentStatus: "shipped" }, { awbNumber: null }])(
+    "leaves an order without a claim alone (%o)",
+    async (over) => {
+      given(over);
+      expect(await refusal(clearShipmentClaim("o1"))).toContain("look at the order again");
+      expect(h.order).toMatchObject(over);
+    },
+  );
+});
+
+describe("attachAwbNumber", () => {
+  it.each([
+    ["paid online", {}],
+    ["Cash on Delivery", COD],
+    ["never moved to processing", { fulfillmentStatus: "pending" }],
+    ["partly refunded", { paymentStatus: "partially_refunded" }],
+    ["set to shipped by hand", { fulfillmentStatus: "shipped" }],
+  ])("puts the AWB on an order that is %s, and it is shipped", async (_name, over) => {
+    given(over);
+    await attachAwbNumber("o1", " WB1 ");
+    expect(h.order).toMatchObject({ awbNumber: "WB1", fulfillmentStatus: "shipped" });
+    expectOneLockedTransaction();
+  });
+
+  it.each([
+    ["cancelled", { fulfillmentStatus: "cancelled" }],
+    ["returned to sender", { fulfillmentStatus: "returned" }],
+    ["delivered", { fulfillmentStatus: "delivered" }],
+    ["never paid", { paymentStatus: "failed" }],
+    ["fully refunded", { paymentStatus: "refunded" }],
+  ])("refuses an order that is %s, replacing or not", async (_name, over) => {
+    given(over);
+    expect(await refusal(attachAwbNumber("o1", "WB1"))).toContain("can't be attached");
+    given({ ...over, awbNumber: "OLD" });
+    expect(await refusal(attachAwbNumber("o1", "WB1", { replace: true }))).toContain("can't be attached");
+    expect(h.order!.awbNumber).toBe("OLD");
+  });
+
+  it("only overwrites an AWB when told to replace it", async () => {
+    given({ fulfillmentStatus: "out_for_delivery", awbNumber: "OLD" });
+    expect(await refusal(attachAwbNumber("o1", "WB1"))).toContain("Replace shipment");
+    expect(h.order!.awbNumber).toBe("OLD");
+    await attachAwbNumber("o1", "WB1", { replace: true });
+    expect(h.order).toMatchObject({ awbNumber: "WB1", fulfillmentStatus: "out_for_delivery" });
+  });
+
+  it("refuses an AWB that is already on another order, also when replacing", async () => {
+    given({});
+    h.otherOrder = "AARNA-2";
+    expect(await refusal(attachAwbNumber("o1", "WB1"))).toContain("already on order AARNA-2");
+    given({ awbNumber: "OLD", fulfillmentStatus: "shipped" });
+    expect(await refusal(attachAwbNumber("o1", "WB1", { replace: true }))).toContain("AARNA-2");
+    expect(h.order!.awbNumber).toBe("OLD");
+  });
+
+  it("takes a courier's name typed there as a parcel sent by hand, as often as it's used", async () => {
+    given({});
+    h.otherOrder = "AARNA-2";
+    await attachAwbNumber("o1", " porter ");
+    expect(h.order).toMatchObject({ awbNumber: "MANUAL:porter", fulfillmentStatus: "shipped" });
+  });
+
+  it("makes two orders being given the same AWB take turns, before looking for it", async () => {
+    given({});
+    await attachAwbNumber("o1", "WB1");
+    const [first] = h.fake.queries;
+    expect(first).toMatchObject({ op: "execute", tx: 0 });
+    expect(first.where).toContain("pg_advisory_xact_lock(hashtext('awb:WB1'))");
+    const duplicateCheck = h.fake.queries.find((q) => q.where.includes(`"awb_number" = 'WB1'`));
+    expect(duplicateCheck?.where).toContain(`"orders"."id" <> 'o1'`);
+  });
+
+  it("refuses a number that wouldn't fit, or none", async () => {
+    given({});
+    expect(await refusal(attachAwbNumber("o1", "1".repeat(61)))).toContain("too long");
+    expect(await refusal(attachAwbNumber("o1", "  "))).toContain("required");
+    expect(h.fake.queries).toEqual([]);
+  });
+});
+
+describe("markOrderShippedManually", () => {
+  it("records how the order went out", async () => {
+    given(COD);
+    await markOrderShippedManually("o1", { carrier: " Porter ", trackingReference: " ORD-9921 " });
+    expect(h.order).toMatchObject({ awbNumber: "MANUAL:Porter · ORD-9921", fulfillmentStatus: "shipped" });
+    expectOneLockedTransaction();
+  });
+
+  it("explains when the reference is too long, instead of failing on save", async () => {
+    given({});
+    const link = "https://porter.in/track_live_order?booking_id=CRN1234567890&customer_uuid=1";
+    expect(await refusal(markOrderShippedManually("o1", { carrier: "Porter", trackingReference: link }))).toContain(
+      "53 characters",
+    );
+    expect(h.fake.queries).toEqual([]);
+  });
+
+  it.each([
+    ["unpaid", UNPAID, "not paid"],
+    ["cancelled", { fulfillmentStatus: "cancelled" }, "cancelled"],
+    ["already shipped", { fulfillmentStatus: "shipped", awbNumber: "WB9" }, "WB9"],
+    ["being booked with Delhivery", { awbNumber: "PENDING" }, "already started"],
+  ])("refuses an order that is %s", async (_name, over, reason) => {
+    given(over);
+    expect(await refusal(markOrderShippedManually("o1", { carrier: "Porter" }))).toContain(reason);
+    expect(h.fake.queries.some((q) => q.op === "update")).toBe(false);
+  });
+});
+
+describe("resendOrderConfirmationEmail", () => {
+  it("sends the order as it is now, so a delivered COD order isn't asked for cash again", async () => {
+    given({ ...COD, paymentStatus: "paid", fulfillmentStatus: "delivered" });
+    await resendOrderConfirmationEmail("o1");
+    expect(h.sendEmail.mock.calls[0][0]).toMatchObject({
+      data: { order: { paymentMethod: "cod", paymentStatus: "paid" } },
+    });
+  });
+
+  it.each(["cancelled", "returned"])("refuses an order that is %s", async (fulfillmentStatus) => {
+    given({ fulfillmentStatus });
+    expect(await refusal(resendOrderConfirmationEmail("o1"))).toContain(fulfillmentStatus);
+    expect(h.sendEmail).not.toHaveBeenCalled();
+  });
+});
+
+describe("regenerateInvoicePdfBatch", () => {
+  it("prints an order once and counts it once, however often its id was sent", async () => {
+    given({});
+    await regenerateInvoicePdfBatch(Array(201).fill("o1"));
+    expect(h.printBatch.mock.calls[0][0]).toHaveLength(1);
+  });
+
+  it("still refuses more than 200 different orders", async () => {
+    given({});
+    const ids = Array.from({ length: 201 }, (_, i) => `o${i}`);
+    expect(await refusal(regenerateInvoicePdfBatch(ids))).toContain("200");
+  });
+});

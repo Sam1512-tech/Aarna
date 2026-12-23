@@ -1,14 +1,21 @@
 "use server";
 
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
 import { getCurrentCustomer } from "@/lib/actions/auth";
 import type { AddressInput } from "@/lib/types";
 import { ActionError } from "@/lib/action-error";
+import { normalizeIndianMobile } from "@/lib/auth/phone-format";
 import { notifyWhatsApp, firstNameFromAddress } from "@/lib/whatsapp/notify";
 import { computeIsDefaultForNewAddress } from "@/lib/address-default";
+import { findSameAddress } from "@/lib/address-match";
+import { shippingAddressSchema, withNormalizedPhone } from "@/lib/checkout/address-schema";
 import { validateReturnPhotoUrl } from "@/lib/returns/validate-photo-url";
-import { refundAfterReturnShippingFee } from "@/lib/returns/shipping-fee";
+import { RETURN_REASON_MAX } from "@/lib/returns/limits";
+import { noteForCustomer } from "@/lib/returns/messages";
+import { getPaidPerItem } from "@/lib/returns/paid-amount";
+import { refundAfterReturnShippingFee, refundOf } from "@/lib/returns/shipping-fee";
+import { upiIdProblem } from "@/lib/returns/upi";
 import { postgresErrorCode } from "@/lib/db/postgres-error";
 
 const {
@@ -39,7 +46,9 @@ export async function getMyOrders() {
   const rows = await db
     .select()
     .from(orders)
-    .where(eq(orders.customerId, customer.id))
+    // "failed" is a checkout that was never paid for, not an order: listing it
+    // showed people a "Preparing" order for something they hadn't bought.
+    .where(and(eq(orders.customerId, customer.id), ne(orders.paymentStatus, "failed")))
     .orderBy(desc(orders.createdAt));
 
   if (rows.length === 0) return [];
@@ -134,6 +143,7 @@ export async function getWishlist() {
       sku: productVariants.sku,
       inStock: productVariants.stock,
       isActive: productVariants.isActive,
+      productStatus: products.status,
     })
     .from(wishlists)
     .innerJoin(productVariants, eq(productVariants.id, wishlists.variantId))
@@ -161,10 +171,11 @@ export async function getWishlist() {
   }
 
   return rows.map((r) => {
-    // Same collapse as cart's hydrateCart: a deactivated variant is exactly
-    // as unavailable as zero stock — one honest number, not a separate flag
-    // the UI has to remember to check too (see lib/actions/cart.ts).
-    const stock = r.isActive ? r.inStock : 0;
+    // Same collapse as cart's hydrateCart: a deactivated variant, or a piece
+    // taken off the shop (draft/archived), is exactly as unavailable as zero
+    // stock — one honest number, not a separate flag the UI has to remember to
+    // check too (see lib/actions/cart.ts).
+    const stock = r.isActive && r.productStatus === "active" ? r.inStock : 0;
     return {
       variantId: r.variantId,
       addedAt: r.addedAt,
@@ -215,46 +226,91 @@ export async function getMyAddresses() {
     .orderBy(desc(addresses.isDefault), desc(addresses.createdAt));
 }
 
+/** First problem with an address the customer typed, as a message they can act on. */
+function addressProblem(result: { success: false; error: { issues: Array<{ message: string }> } }): string {
+  return result.error.issues[0]?.message ?? "Please check the address";
+}
+
 export async function createAddress(input: AddressInput & { isDefault?: boolean }) {
   const customer = await requireCustomer();
 
-  // First address auto-becomes default
-  const existing = await db
-    .select({ id: addresses.id })
-    .from(addresses)
-    .where(eq(addresses.customerId, customer.id))
-    .limit(1);
+  // The same server-side rule checkout applies (a real Indian mobile, a 6-digit
+  // pincode, nothing blank) — the address book used to accept anything, which
+  // is how odd phone numbers got saved and then reused at checkout.
+  const parsed = shippingAddressSchema.safeParse(input);
+  if (!parsed.success) throw new ActionError(addressProblem(parsed));
+  const address = withNormalizedPhone(parsed.data);
 
-  const isDefault = computeIsDefaultForNewAddress(existing.length, input.isDefault);
+  // One transaction, one lock per customer: two quick saves of the same new
+  // address can't both pass the duplicate check, and a failed insert can't
+  // leave the customer with their old default already switched off.
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`address-book:${customer.id}`}))`);
 
-  // If marking default, unset others first
-  if (isDefault && existing.length > 0) {
-    await db
-      .update(addresses)
-      .set({ isDefault: false })
+    const existing = await tx
+      .select()
+      .from(addresses)
       .where(eq(addresses.customerId, customer.id));
-  }
 
-  const [created] = await db
-    .insert(addresses)
-    .values({
-      customerId: customer.id,
-      fullName: input.fullName,
-      phone: input.phone,
-      line1: input.line1,
-      line2: input.line2,
-      city: input.city,
-      state: input.state,
-      pincode: input.pincode,
-      isDefault,
-    })
-    .returning();
+    // Already in the book? (a retry after a cancelled payment, a double tap, the
+    // same address typed again) — hand back that one instead of adding a copy.
+    // If the caller asked for it to be the default, make it so.
+    const duplicate = findSameAddress(existing, address);
+    if (duplicate) {
+      if (input.isDefault && !duplicate.isDefault) {
+        await tx
+          .update(addresses)
+          .set({ isDefault: false })
+          .where(eq(addresses.customerId, customer.id));
+        const [promoted] = await tx
+          .update(addresses)
+          .set({ isDefault: true })
+          .where(and(eq(addresses.id, duplicate.id), eq(addresses.customerId, customer.id)))
+          .returning();
+        return promoted ?? duplicate;
+      }
+      return duplicate;
+    }
 
-  return created;
+    // First address auto-becomes default
+    const isDefault = computeIsDefaultForNewAddress(existing.length, input.isDefault);
+
+    // If marking default, unset others first
+    if (isDefault && existing.length > 0) {
+      await tx
+        .update(addresses)
+        .set({ isDefault: false })
+        .where(eq(addresses.customerId, customer.id));
+    }
+
+    const [created] = await tx
+      .insert(addresses)
+      .values({
+        customerId: customer.id,
+        fullName: address.fullName,
+        phone: address.phone,
+        line1: address.line1,
+        line2: address.line2,
+        city: address.city,
+        state: address.state,
+        pincode: address.pincode,
+        isDefault,
+      })
+      .returning();
+
+    return created;
+  });
 }
 
 export async function updateAddress(id: string, input: Partial<AddressInput>) {
   const customer = await requireCustomer();
+
+  // Only the fields being changed are checked, with the same rules as a new
+  // address (the edit form always sends all of them).
+  const parsed = shippingAddressSchema.partial().safeParse(input);
+  if (!parsed.success) throw new ActionError(addressProblem(parsed));
+  const changes = parsed.data;
+  if (changes.phone !== undefined) changes.phone = withNormalizedPhone({ phone: changes.phone }).phone;
 
   // Verify ownership
   const owned = await db
@@ -267,63 +323,82 @@ export async function updateAddress(id: string, input: Partial<AddressInput>) {
   await db
     .update(addresses)
     .set({
-      ...(input.fullName !== undefined && { fullName: input.fullName }),
-      ...(input.phone !== undefined && { phone: input.phone }),
-      ...(input.line1 !== undefined && { line1: input.line1 }),
-      ...(input.line2 !== undefined && { line2: input.line2 }),
-      ...(input.city !== undefined && { city: input.city }),
-      ...(input.state !== undefined && { state: input.state }),
-      ...(input.pincode !== undefined && { pincode: input.pincode }),
+      ...(changes.fullName !== undefined && { fullName: changes.fullName }),
+      ...(changes.phone !== undefined && { phone: changes.phone }),
+      ...(changes.line1 !== undefined && { line1: changes.line1 }),
+      ...(changes.line2 !== undefined && { line2: changes.line2 }),
+      ...(changes.city !== undefined && { city: changes.city }),
+      ...(changes.state !== undefined && { state: changes.state }),
+      ...(changes.pincode !== undefined && { pincode: changes.pincode }),
     })
-    .where(eq(addresses.id, id));
+    .where(and(eq(addresses.id, id), eq(addresses.customerId, customer.id)));
 
   return { ok: true };
 }
 
-export async function deleteAddress(id: string) {
+/**
+ * Deletes an address. If it was the default, the most recent remaining one
+ * becomes the default — and `promotedId` says which, so the page can show it
+ * (it used to show no default until refreshed).
+ */
+export async function deleteAddress(id: string): Promise<{ ok: true; promotedId: string | null }> {
   const customer = await requireCustomer();
-  const result = await db
-    .delete(addresses)
-    .where(and(eq(addresses.id, id), eq(addresses.customerId, customer.id)))
-    .returning({ id: addresses.id, wasDefault: addresses.isDefault });
 
-  if (!result[0]) throw new ActionError("Address not found");
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`address-book:${customer.id}`}))`);
 
-  // If deleted address was default, promote the most recent remaining one
-  if (result[0].wasDefault) {
-    const next = await db
-      .select({ id: addresses.id })
-      .from(addresses)
-      .where(eq(addresses.customerId, customer.id))
-      .orderBy(desc(addresses.createdAt))
-      .limit(1);
-    if (next[0]) {
-      await db
-        .update(addresses)
-        .set({ isDefault: true })
-        .where(eq(addresses.id, next[0].id));
+    const result = await tx
+      .delete(addresses)
+      .where(and(eq(addresses.id, id), eq(addresses.customerId, customer.id)))
+      .returning({ id: addresses.id, wasDefault: addresses.isDefault });
+
+    if (!result[0]) throw new ActionError("Address not found");
+
+    let promotedId: string | null = null;
+    if (result[0].wasDefault) {
+      const next = await tx
+        .select({ id: addresses.id })
+        .from(addresses)
+        .where(eq(addresses.customerId, customer.id))
+        .orderBy(desc(addresses.createdAt))
+        .limit(1);
+      if (next[0]) {
+        await tx
+          .update(addresses)
+          .set({ isDefault: true })
+          .where(and(eq(addresses.id, next[0].id), eq(addresses.customerId, customer.id)));
+        promotedId = next[0].id;
+      }
     }
-  }
 
-  return { ok: true };
+    return { ok: true, promotedId };
+  });
 }
 
 export async function setDefaultAddress(id: string) {
   const customer = await requireCustomer();
 
-  const owned = await db
-    .select({ id: addresses.id })
-    .from(addresses)
-    .where(and(eq(addresses.id, id), eq(addresses.customerId, customer.id)))
-    .limit(1);
-  if (!owned[0]) throw new ActionError("Address not found");
+  // Unset-all then set-one in one transaction, so a failure in between can't
+  // leave the customer with no default.
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`address-book:${customer.id}`}))`);
 
-  // Unset all, then set this one
-  await db
-    .update(addresses)
-    .set({ isDefault: false })
-    .where(eq(addresses.customerId, customer.id));
-  await db.update(addresses).set({ isDefault: true }).where(eq(addresses.id, id));
+    const owned = await tx
+      .select({ id: addresses.id })
+      .from(addresses)
+      .where(and(eq(addresses.id, id), eq(addresses.customerId, customer.id)))
+      .limit(1);
+    if (!owned[0]) throw new ActionError("Address not found");
+
+    await tx
+      .update(addresses)
+      .set({ isDefault: false })
+      .where(eq(addresses.customerId, customer.id));
+    await tx
+      .update(addresses)
+      .set({ isDefault: true })
+      .where(and(eq(addresses.id, id), eq(addresses.customerId, customer.id)));
+  });
 
   return { ok: true };
 }
@@ -352,6 +427,15 @@ export interface ReturnRequestInput {
 export async function requestReturn(input: ReturnRequestInput) {
   const customer = await requireCustomer();
 
+  const reason = input.reason.trim();
+  if (!reason) throw new ActionError("Tell us why you're sending this back");
+  if (reason.length > RETURN_REASON_MAX) {
+    throw new ActionError(`Keep the reason to ${RETURN_REASON_MAX} characters`);
+  }
+  const upiId = input.type === "return" ? input.upiId?.trim() || null : null;
+  const upiProblem = upiIdProblem(upiId);
+  if (upiProblem) throw new ActionError(upiProblem);
+
   // Verify the order item belongs to this customer, and fetch order context
   const row = await db
     .select({
@@ -363,6 +447,7 @@ export async function requestReturn(input: ReturnRequestInput) {
       placedAt: orders.placedAt,
       deliveredAt: orders.deliveredAt,
       updatedAt: orders.updatedAt,
+      discount: orders.discount,
       lineTotal: orderItems.lineTotal,
       variantId: orderItems.variantId,
       phone: orders.phone,
@@ -411,7 +496,11 @@ export async function requestReturn(input: ReturnRequestInput) {
   const photos = input.photos?.map((url) => validateReturnPhotoUrl(url, cloudName));
 
   let desiredVariantId: string | null = null;
-  if (type === "exchange" && input.desiredVariantId) {
+  if (type === "exchange") {
+    // Without one there's nothing to send, and the request could never finish.
+    if (!input.desiredVariantId) {
+      throw new ActionError("Pick the size or colour you'd like instead");
+    }
     // The desired variant must belong to the SAME product as the item being
     // exchanged — a customer/client bug shouldn't be able to point this at
     // an unrelated product's variant.
@@ -431,27 +520,31 @@ export async function requestReturn(input: ReturnRequestInput) {
     desiredVariantId = input.desiredVariantId;
   }
 
+  // What the customer really paid for this piece, after any coupon: they get
+  // that back, not the list price.
+  const paid =
+    (await getPaidPerItem([{ id: row[0].orderId, discount: row[0].discount }])).get(
+      row[0].orderItemId,
+    ) ?? row[0].lineTotal;
+
   let created;
   try {
     [created] = await db
       .insert(returns)
       .values({
         orderItemId: input.orderItemId,
-        reason: input.reason,
+        reason,
         reasonCategory: input.reasonCategory,
-        // A plain return is refunded the item price less the return-shipping
+        // A plain return is refunded what was paid less the return-shipping
         // fee, fixed here at request time so the customer's preview, the
         // admin's QC screen and the eventual refund all show the same number
         // (an exchange refunds nothing; its stored amount is only the cap an
         // admin can enter if the swap fails QC).
-        refundAmount:
-          type === "return"
-            ? refundAfterReturnShippingFee(row[0].lineTotal)
-            : row[0].lineTotal,
+        refundAmount: type === "return" ? refundAfterReturnShippingFee(paid) : paid,
         type,
         desiredVariantId,
         photos: photos ?? [],
-        refundUpiId: type === "return" && input.upiId ? input.upiId.trim() : null,
+        refundUpiId: upiId,
       })
       .returning();
   } catch (err) {
@@ -494,7 +587,7 @@ export async function requestReturn(input: ReturnRequestInput) {
 export async function getMyReturns() {
   const customer = await requireCustomer();
 
-  return db
+  const rows = await db
     .select({
       returnId: returns.id,
       reason: returns.reason,
@@ -502,6 +595,9 @@ export async function getMyReturns() {
       status: returns.status,
       refundAmount: returns.refundAmount,
       // Needed to show the return-shipping deduction as its own line.
+      orderId: orders.id,
+      orderItemId: orderItems.id,
+      discount: orders.discount,
       lineTotal: orderItems.lineTotal,
       createdAt: returns.createdAt,
       resolvedAt: returns.resolvedAt,
@@ -537,6 +633,19 @@ export async function getMyReturns() {
     .innerJoin(orders, eq(orders.id, orderItems.orderId))
     .where(eq(orders.customerId, customer.id))
     .orderBy(desc(returns.createdAt));
+
+  const paid = await getPaidPerItem(rows.map((r) => ({ id: r.orderId, discount: r.discount })));
+  return rows.map((r) => {
+    const paidAmount = paid.get(r.orderItemId) ?? r.lineTotal;
+    return {
+      ...r,
+      paidAmount,
+      refundAmount: refundOf({ ...r, paidAmount }),
+      // Internal remarks stay with the admin. Dropped here, not in the page, so
+      // no screen can show one by accident.
+      adminNote: noteForCustomer(r),
+    };
+  });
 }
 
 export interface ReturnableItem {
@@ -547,7 +656,8 @@ export interface ReturnableItem {
   variantId: string;
   variantLabel: string | null;
   quantity: number;
-  lineTotal: number;
+  /** What was paid for the item, after any coupon — the refund is based on it. */
+  paidAmount: number;
   /** Lets the return/exchange modal conditionally show the UPI-ID field —
    *  only meaningful for a "return" (never "exchange", nothing to refund). */
   paymentMethod: "prepaid" | "cod";
@@ -572,6 +682,8 @@ export async function getReturnableItems(): Promise<ReturnableItem[]> {
       variantId: orderItems.variantId,
       variantLabel: orderItems.variantLabelSnapshot,
       quantity: orderItems.quantity,
+      orderId: orders.id,
+      discount: orders.discount,
       lineTotal: orderItems.lineTotal,
       paymentMethod: orders.paymentMethod,
       deliveredAt: orders.deliveredAt,
@@ -601,18 +713,41 @@ export async function getReturnableItems(): Promise<ReturnableItem[]> {
   const alreadyRequested = new Set(existing.map((r) => r.orderItemId));
 
   const now = Date.now();
-  return candidates
+  const returnable = candidates
     .filter((c) => !alreadyRequested.has(c.orderItemId))
     .filter((c) => {
       const reference = c.deliveredAt ?? c.placedAt;
       const ts = reference ? new Date(reference).getTime() : 0;
       return (now - ts) / MS_PER_DAY <= RETURN_WINDOW_DAYS;
-    })
-    .map(({ deliveredAt: _deliveredAt, placedAt: _placedAt, ...rest }) => rest);
+    });
+
+  const paid = await getPaidPerItem(
+    returnable.map((c) => ({ id: c.orderId, discount: c.discount })),
+  );
+  return returnable.map((c) => ({
+    orderItemId: c.orderItemId,
+    orderNumber: c.orderNumber,
+    productId: c.productId,
+    productTitle: c.productTitle,
+    variantId: c.variantId,
+    variantLabel: c.variantLabel,
+    quantity: c.quantity,
+    paidAmount: paid.get(c.orderItemId) ?? c.lineTotal,
+    paymentMethod: c.paymentMethod,
+  }));
 }
 
 // ── Profile ──────────────────────────────────────────────────────────────────
 
+/** Longest name we store (customers.full_name is varchar(160)). */
+const MAX_NAME_LENGTH = 160;
+
+/**
+ * Fields left out are left alone. A phone of "" removes the saved number; any
+ * other must be a real Indian mobile and is stored as its bare 10 digits (it
+ * prefills checkout). This number is contact information only — signing in by
+ * mobile uses the separately verified one, never this.
+ */
 export async function updateProfile(input: {
   fullName?: string;
   phone?: string;
@@ -620,11 +755,23 @@ export async function updateProfile(input: {
 }) {
   const customer = await requireCustomer();
 
+  const fullName = input.fullName?.trim();
+  if (fullName !== undefined && (fullName.length < 2 || fullName.length > MAX_NAME_LENGTH)) {
+    throw new ActionError("Please enter your full name");
+  }
+  let phone: string | null | undefined;
+  if (input.phone !== undefined) {
+    phone = input.phone.trim() === "" ? null : normalizeIndianMobile(input.phone);
+    if (phone === null && input.phone.trim() !== "") {
+      throw new ActionError("Enter a valid 10-digit Indian mobile number");
+    }
+  }
+
   await db
     .update(schema.customers)
     .set({
-      ...(input.fullName !== undefined && { fullName: input.fullName }),
-      ...(input.phone !== undefined && { phone: input.phone }),
+      ...(fullName !== undefined && { fullName }),
+      ...(phone !== undefined && { phone }),
       ...(input.whatsappOptIn !== undefined && {
         whatsappOptIn: input.whatsappOptIn,
       }),

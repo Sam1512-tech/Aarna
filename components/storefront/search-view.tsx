@@ -6,14 +6,11 @@ import { useRouter } from "next/navigation";
 import {
   ArrowRight,
   Check,
-  Clock,
   Heart,
   Plus,
   Search,
-  Shirt,
   ShoppingBag,
   X,
-  type LucideIcon,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useRecentSearches } from "@/store/recent-searches";
@@ -26,6 +23,8 @@ import {
 } from "@/lib/actions/account";
 import { formatINR } from "@/lib/utils";
 import { optimizedImageUrl } from "@/lib/media";
+import { actionErrorMessage, isSignInRequired } from "@/lib/action-error";
+import { highlightParts, matchesSearch, searchWords } from "@/lib/search";
 
 interface SearchProduct {
   id: string;
@@ -36,6 +35,7 @@ interface SearchProduct {
   image: { url: string; altText: string | null } | null;
   fabric: string | null;
   defaultVariantId: string | null;
+  inStock: boolean;
   /** Which category this product actually belongs to — needed so searching
    *  a category NAME can match by real membership, not just by whether that
    *  name happens to appear inside a product's title (see matchedProducts:
@@ -50,52 +50,13 @@ interface SearchCategory {
   imageUrl: string | null;
 }
 
+/** For cards shown outside a search: nothing to highlight. */
+const NO_WORDS: string[] = [];
+
 interface SearchViewProps {
   categories: SearchCategory[];
   products: SearchProduct[];
   initialQuery?: string;
-}
-
-// Static picks only — category picks are appended from the categories prop at
-// render (dynamic-categories rule: /shop/bestsellers and /shop/new-arrivals
-// aren't real categories and 404'd).
-const QUICK_PICKS = [
-  { label: "Continue shopping", href: "/shop", Icon: ShoppingBag },
-  { label: "Recently viewed", href: "/shop", Icon: Clock },
-];
-
-// A dress silhouette — Lucide (checked the full ~1950-icon set first) has no
-// literal dress/gown/skirt icon, so this is a small hand-drawn one matching
-// Lucide's own conventions (24x24, 2px stroke, round caps/joins, currentColor)
-// rather than reaching for a mismatched generic icon.
-function DressIcon({ className }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={2}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={className}
-      aria-hidden="true"
-    >
-      <path d="M9 3.5 7 7l1.6 2-1.8 10.5a1 1 0 0 0 1 1.5h8.4a1 1 0 0 0 1-1.5L15.4 9l1.6-2-2-3.5" />
-      <path d="M9 3.5c1 .8 2 .8 3 0M12 3.5c1 .8 2 .8 3 0" />
-      <path d="M9.3 9h5.4" />
-    </svg>
-  );
-}
-
-// Matched by category identity (slug), never by array position — a category
-// added later that isn't one of these two falls through to a neutral generic
-// icon instead of silently inheriting whatever happened to be left over.
-const CATEGORY_ICON_BY_SLUG: Record<string, LucideIcon | typeof DressIcon> = {
-  dresses: DressIcon,
-  tops: Shirt,
-};
-function categoryIcon(slug: string): LucideIcon | typeof DressIcon {
-  return CATEGORY_ICON_BY_SLUG[slug] ?? ShoppingBag;
 }
 
 export function SearchView({
@@ -110,7 +71,9 @@ export function SearchView({
   const removeRecent = useRecentSearches((s) => s.remove);
   const clearRecent = useRecentSearches((s) => s.clear);
   const [wished, setWished] = useState<Set<string>>(new Set());
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ text: string; about: "bag" | "wishlist" } | null>(
+    null,
+  );
 
   // Hydrate real wishlist membership on mount — this used to start empty
   // unconditionally, so a product already saved from a previous visit
@@ -126,36 +89,38 @@ export function SearchView({
     };
   }, []);
 
-  function flashToast(message: string) {
-    setToast(message);
-    window.setTimeout(() => setToast((t) => (t === message ? null : t)), 2200);
+  function flashToast(text: string, about: "bag" | "wishlist") {
+    const next = { text, about };
+    setToast(next);
+    window.setTimeout(() => setToast((t) => (t === next ? null : t)), 2200);
   }
 
   const trimmed = query.trim();
   const isSearching = trimmed.length > 0;
 
-  const matchedCategories = useMemo(() => {
-    if (!isSearching) return [];
-    const q = trimmed.toLowerCase();
-    return categories.filter((c) => c.name.toLowerCase().includes(q));
-  }, [categories, trimmed, isSearching]);
+  const words = useMemo(() => searchWords(trimmed), [trimmed]);
+
+  const matchedCategories = useMemo(
+    () => categories.filter((c) => matchesSearch(words, c.name)),
+    [categories, words],
+  );
 
   const matchedProducts = useMemo(() => {
-    if (!isSearching) return [];
-    const q = trimmed.toLowerCase();
     // Real category membership, not just whether the category's name
     // happens to appear inside a title — it essentially never does
     // ("Dresses" the category vs. "Beige Aura Dress" the product title),
     // which is exactly why searching or clicking a category used to always
     // land on "No products found" even when it genuinely has products.
-    const matchedSlugs = new Set(matchedCategories.map((c) => c.slug));
-    return products.filter(
-      (p) =>
-        p.title.toLowerCase().includes(q) ||
-        (p.fabric ?? "").toLowerCase().includes(q) ||
-        (p.categorySlug !== null && matchedSlugs.has(p.categorySlug)),
+    const categoryName = new Map(categories.map((c) => [c.slug, c.name]));
+    return products.filter((p) =>
+      matchesSearch(
+        words,
+        p.title,
+        p.fabric,
+        p.categorySlug === null ? null : categoryName.get(p.categorySlug),
+      ),
     );
-  }, [products, trimmed, isSearching, matchedCategories]);
+  }, [products, categories, words]);
 
   const recommended = useMemo(() => products.slice(0, 8), [products]);
 
@@ -193,17 +158,21 @@ export function SearchView({
         await removeFromWishlist(variantId);
       } else {
         await addToWishlist(variantId);
-        flashToast("Saved to wishlist");
+        flashToast("Saved to wishlist", "wishlist");
       }
-    } catch {
+    } catch (err) {
       setWished((prev) => {
         const next = new Set(prev);
         if (wasWished) next.add(variantId);
         else next.delete(variantId);
         return next;
       });
-      flashToast("Sign in to save to wishlist");
-      router.push(`/login/otp?next=${encodeURIComponent("/search")}`);
+      if (!isSignInRequired(err)) {
+        flashToast("Couldn't update your wishlist — please try again", "wishlist");
+        return;
+      }
+      flashToast("Sign in to save to wishlist", "wishlist");
+      router.push(`/login?next=${encodeURIComponent("/search")}`);
     }
   }
 
@@ -213,7 +182,11 @@ export function SearchView({
       const next = await addToCart(product.defaultVariantId, 1);
       useCartCount.getState().set(next.itemCount);
       return true;
-    } catch {
+    } catch (err) {
+      flashToast(
+        actionErrorMessage(err, "Couldn't add to bag — please try again"),
+        "bag",
+      );
       return false;
     }
   }
@@ -266,7 +239,7 @@ export function SearchView({
                       className="rounded-full border border-cocoa/20 bg-cocoa/5 px-5 py-2.5 transition duration-500 hover:-translate-y-0.5 hover:border-cocoa/35 hover:bg-cocoa/10"
                     >
                       <span className="text-sm text-charcoal/80">
-                        <Highlight text={c.name} query={trimmed} />
+                        <Highlight text={c.name} words={words} />
                       </span>
                     </Link>
                   ))}
@@ -286,7 +259,7 @@ export function SearchView({
                     <ProductCard
                       key={product.id}
                       product={product}
-                      query={trimmed}
+                      words={words}
                       wished={
                         !!product.defaultVariantId &&
                         wished.has(product.defaultVariantId)
@@ -311,20 +284,19 @@ export function SearchView({
               <SectionLabel>Quick picks</SectionLabel>
               <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-4">
                 {[
-                  ...QUICK_PICKS,
-                  ...categories.slice(0, 2).map((c) => ({
+                  { label: "Continue shopping", href: "/shop" },
+                  ...categories.slice(0, 3).map((c) => ({
                     label: c.name,
                     href: `/shop/${c.slug}`,
-                    Icon: categoryIcon(c.slug),
                   })),
-                ].map(({ label, href, Icon }) => (
+                ].map(({ label, href }) => (
                   <Link
                     key={label}
                     href={href}
                     className="group flex items-center gap-3 rounded-2xl border border-cocoa/14 bg-cream/70 px-4 py-4 shadow-[0_10px_30px_rgba(43,38,35,0.04)] transition duration-500 hover:-translate-y-0.5 hover:border-cocoa/25 hover:shadow-[0_18px_44px_rgba(43,38,35,0.08)]"
                   >
                     <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-cocoa/10 text-cocoa">
-                      <Icon className="h-4 w-4" aria-hidden="true" />
+                      <ShoppingBag className="h-4 w-4" aria-hidden="true" />
                     </span>
                     <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-charcoal/72">
                       {label}
@@ -436,7 +408,7 @@ export function SearchView({
                     <div key={product.id} className="w-[200px] shrink-0 snap-start md:w-[230px]">
                       <ProductCard
                         product={product}
-                        query=""
+                        words={NO_WORDS}
                         wished={
                           !!product.defaultVariantId &&
                           wished.has(product.defaultVariantId)
@@ -453,7 +425,7 @@ export function SearchView({
         )}
       </div>
 
-      {/* Wishlist confirmation */}
+      {/* Bag and wishlist messages */}
       <div
         aria-live="polite"
         className={`pointer-events-none fixed inset-x-0 z-[60] flex justify-center px-4 transition-all duration-500 ${
@@ -463,8 +435,12 @@ export function SearchView({
       >
         {toast ? (
           <div className="flex items-center gap-2 rounded-full border border-maroon/10 bg-cream/95 px-5 py-3 text-xs tracking-wide text-maroon shadow-[0_18px_50px_rgba(43,38,35,0.16)] backdrop-blur-xl">
-            <Heart className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-            {toast}
+            {toast.about === "wishlist" ? (
+              <Heart className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+            ) : (
+              <ShoppingBag className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            {toast.text}
           </div>
         ) : null}
       </div>
@@ -480,30 +456,31 @@ function SectionLabel({ children }: { children: React.ReactNode }) {
   );
 }
 
-function Highlight({ text, query }: { text: string; query: string }) {
-  if (!query) return <>{text}</>;
-  const idx = text.toLowerCase().indexOf(query.toLowerCase());
-  if (idx === -1) return <>{text}</>;
+function Highlight({ text, words }: { text: string; words: string[] }) {
   return (
     <>
-      {text.slice(0, idx)}
-      <mark className="bg-transparent font-semibold text-maroon">
-        {text.slice(idx, idx + query.length)}
-      </mark>
-      {text.slice(idx + query.length)}
+      {highlightParts(text, words).map((part, i) =>
+        part.match ? (
+          <mark key={i} className="bg-transparent font-semibold text-maroon">
+            {part.text}
+          </mark>
+        ) : (
+          <span key={i}>{part.text}</span>
+        ),
+      )}
     </>
   );
 }
 
 function ProductCard({
   product,
-  query,
+  words,
   wished,
   onWish,
   onAdd,
 }: {
   product: SearchProduct;
-  query: string;
+  words: string[];
   wished: boolean;
   onWish: () => void;
   onAdd: () => Promise<boolean>;
@@ -570,12 +547,15 @@ function ProductCard({
         <button
           type="button"
           onClick={handleAdd}
-          disabled={!product.defaultVariantId || adding}
-          aria-label={product.defaultVariantId ? "Add to bag" : "Out of stock"}
+          disabled={!product.inStock || adding}
+          aria-label={product.inStock ? "Add to bag" : "Out of stock"}
+          // Tucked away until hover only where hovering exists. On a touch
+          // screen it always shows: hidden, it still took taps meant for the
+          // photo and added the piece to the bag.
           className={`absolute inset-x-3 bottom-3 flex min-h-11 items-center justify-center gap-2 rounded-full bg-maroon shadow-[0_12px_28px_rgba(74,31,31,0.25)] transition-all duration-500 disabled:cursor-not-allowed disabled:opacity-60 ${
             justAdded
               ? "translate-y-0 opacity-100"
-              : "opacity-100 md:translate-y-2 md:opacity-0 md:group-hover:translate-y-0 md:group-hover:opacity-100"
+              : "opacity-100 focus-visible:translate-y-0 focus-visible:opacity-100 md:group-hover:translate-y-0 md:group-hover:opacity-100 md:[@media(hover:hover)]:translate-y-2 md:[@media(hover:hover)]:opacity-0"
           }`}
         >
           <span className="flex items-center gap-2 text-[11px] font-medium tracking-[0.18em] text-cream">
@@ -584,7 +564,7 @@ function ProductCard({
                 <Check className="h-3.5 w-3.5" aria-hidden="true" />
                 Added to bag
               </>
-            ) : !product.defaultVariantId ? (
+            ) : !product.inStock ? (
               "Out of stock"
             ) : (
               <>
@@ -597,7 +577,7 @@ function ProductCard({
       </div>
       <Link href={`/product/${product.slug}`} className="mt-3.5 block">
         <h3 className="font-sans text-sm font-normal leading-snug text-charcoal">
-          <Highlight text={product.title} query={query} />
+          <Highlight text={product.title} words={words} />
         </h3>
         <p className="mt-1 flex items-baseline gap-1.5 text-sm text-charcoal/65">
           <span>{formatINR(product.basePrice)}</span>

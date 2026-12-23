@@ -1,18 +1,20 @@
 "use server";
 
-import { and, desc, eq, gte, ilike, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, ilike, inArray, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { db, schema } from "@/lib/db";
 import { requireAdmin } from "@/lib/actions/auth";
+import { UnclearBookingError } from "@/lib/delhivery/unclear-booking";
 import { generateInvoicePdf, generateInvoicePdfBatch } from "@/lib/invoice/generate";
 import {
   buildInvoiceData,
   checkCouponPerCustomerOverage,
   incrementCouponUsage,
+  releaseOrderHold,
 } from "@/lib/db/queries/orders";
 import { getCreditNotesForOrder } from "@/lib/db/queries/credit-notes";
 import { sendEmail } from "@/lib/resend";
-import { applyStockMovement } from "@/lib/db/queries/inventory";
+import { applyStockMovement, getStockTakenByOrder } from "@/lib/db/queries/inventory";
 import { ActionError } from "@/lib/action-error";
 import { logAdminAction } from "@/lib/audit/log-admin-action";
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
@@ -22,6 +24,18 @@ import {
   canTransitionFulfillment,
   type FulfillmentStatus,
 } from "@/lib/orders/fulfillment-transitions";
+import { isCalledOff } from "@/lib/orders/called-off";
+import {
+  AWB_MAX_LENGTH,
+  isCourierName,
+  manualShipmentProblem,
+  manualShipmentReference,
+  SHIPMENT_CLAIM_MINUTES,
+  shipmentLabel,
+  SHIPPABLE_STATUSES,
+  whyNoNewShipment,
+  whyNotAttachable,
+} from "@/lib/orders/shipping-rules";
 
 const { orders, orderItems, productImages, productVariants, orderRefundEvents } = schema;
 
@@ -290,134 +304,70 @@ export async function updateOrderFulfillmentStatus(
 ) {
   const admin = await requireAdmin();
 
-  const existing = await db
-    .select({
-      fulfillmentStatus: orders.fulfillmentStatus,
-      orderNumber: orders.orderNumber,
-    })
-    .from(orders)
-    .where(eq(orders.id, orderId))
-    .limit(1);
+  const { updated, changed } = await db.transaction(async (tx) => {
+    // Locked, so a double click, a second admin or a courier update waits here
+    // and then sees what this one did, instead of both acting on the old status.
+    const [order] = await tx
+      .select({
+        orderNumber: orders.orderNumber,
+        fulfillmentStatus: orders.fulfillmentStatus,
+      })
+      .from(orders)
+      .where(eq(orders.id, orderId))
+      .limit(1)
+      .for("update");
+    if (!order) throw new ActionError("Order not found");
 
-  if (!existing[0]) throw new ActionError("Order not found");
+    assertValidTransition(order.fulfillmentStatus, newStatus);
+    const changed = order.fulfillmentStatus !== newStatus;
 
-  const fromStatus = existing[0].fulfillmentStatus;
-  assertValidTransition(fromStatus, newStatus);
+    // Cancelling puts the pieces back on sale, in this same transaction so the
+    // order can't end up cancelled with its stock lost. An unpaid order gives up
+    // its hold (payment "failed"), so if the customer still pays, markOrderPaid
+    // knows to take the pieces again; nothing is left to give back after that.
+    if (changed && newStatus === "cancelled") {
+      await releaseOrderHold(orderId, tx);
+      const taken = await getStockTakenByOrder(order.orderNumber, tx);
+      await applyStockMovement(taken, 1, "return", order.orderNumber, tx);
+    }
 
-  // Conditional on the exact fulfillment_status we just validated the
-  // transition from — this is what actually closes the race, not the
-  // validation above. Two concurrent requests (double-click, two admin
-  // tabs) can both read the same starting status and both pass
-  // assertValidTransition before either write lands; only the request whose
-  // WHERE clause still matches when it reaches Postgres actually flips the
-  // row. The loser gets zero rows back from .returning() and must bail out
-  // before running the restock branch below — same "only proceed if this
-  // specific update actually changed a row" pattern as
-  // markOrderPaid/incrementCouponUsage in lib/db/queries/orders.ts.
-  const [updated] = await db
-    .update(orders)
-    .set({
-      fulfillmentStatus: newStatus,
-      updatedAt: new Date(),
-      // coalesce — delivered: [] in FORWARD_TRANSITIONS means this can only
-      // be reached once per order, but coalesce keeps it safe regardless.
-      ...(newStatus === "delivered"
-        ? { deliveredAt: sql`coalesce(${orders.deliveredAt}, now())` }
-        : {}),
-    })
-    .where(and(eq(orders.id, orderId), eq(orders.fulfillmentStatus, fromStatus)))
-    .returning();
-
-  if (!updated) {
-    throw new ActionError(
-      "Order status changed since this page loaded — refresh and try again",
-    );
-  }
-
-  // Cancelling an order whose stock is still genuinely held restores it —
-  // the goods never left the warehouse. Checked via
-  // `stockReserved && paymentStatus !== "failed"`, NOT a plain
-  // paymentStatus === "paid" check (the original code) or a plain
-  // stockReserved check (a first attempt at this fix, which reintroduced a
-  // real double-restock bug — see below).
-  //
-  // Plain paymentStatus === "paid" silently leaked stock forever on a
-  // cancelled COD order — a cod_pending order has its stock reserved at
-  // checkout (initCheckout) exactly like a prepaid one, but never passes
-  // through paymentStatus "paid" until applyDelhiveryStatus confirms
-  // delivery, and most COD cancellations happen well before that
-  // (pre-shipment).
-  //
-  // Plain stockReserved alone double-restocks: that column is set once at
-  // checkout and NEVER reset back to false anywhere in the codebase — not
-  // by releaseExpiredCheckoutHolds, not by markOrderPaymentFailed, both of
-  // which already restock a stale/failed order's stock and flip
-  // paymentStatus to "failed" in the process. A prepaid order abandoned
-  // mid-checkout, released by either of those, still reads stockReserved:
-  // true forever — so an admin cancelling that same order later (a real,
-  // UI-reachable "pending" -> "cancelled" transition, independent of
-  // payment status) would restock it a SECOND time, inflating real saleable
-  // stock. paymentStatus === "failed" is exactly the signal
-  // markOrderPaid's own needsStockDecrement logic already uses to detect
-  // "this order's reservation was already released" — reusing the same
-  // signal here (in its negated form: skip restocking when it's true)
-  // closes the same gap for the cancel path.
-  //
-  // Also gated on `fromStatus !== newStatus` — canTransitionFulfillment
-  // treats a same-status call as a valid no-op transition (by design, for
-  // idempotent webhook resends), so a *fully sequential* second "Cancel"
-  // click — the first request already completed and committed before the
-  // second one is even sent, not a byte-exact overlap — would read
-  // fromStatus "cancelled" fresh, and the WHERE clause above would then
-  // genuinely match "cancelled" again (it's not a stale read, that really
-  // is the row's current value), returning a row from `updated` a second
-  // time. Without this extra check the WHERE-clause guard above only
-  // closes the perfectly-overlapping-request race, not the equally-likely
-  // "click, then click again a moment later" case the finding is actually
-  // named after — confirmed live: a strictly sequential second call still
-  // matched the WHERE clause and re-ran this branch before this guard was
-  // added. Requiring a genuine state change closes both.
-  if (
-    fromStatus !== newStatus &&
-    newStatus === "cancelled" &&
-    updated.stockReserved &&
-    updated.paymentStatus !== "failed"
-  ) {
-    const items = await db
-      .select({ variantId: orderItems.variantId, quantity: orderItems.quantity })
-      .from(orderItems)
-      .where(eq(orderItems.orderId, orderId));
-    await applyStockMovement(items, 1, "return", existing[0].orderNumber);
-  }
+    const [updated] = await tx
+      .update(orders)
+      .set({
+        fulfillmentStatus: newStatus,
+        updatedAt: new Date(),
+        // coalesce: setting "delivered" again must not move the delivery date.
+        ...(newStatus === "delivered"
+          ? { deliveredAt: sql`coalesce(${orders.deliveredAt}, now())` }
+          : {}),
+      })
+      .where(eq(orders.id, orderId))
+      .returning();
+    return { updated, changed };
+  });
 
   revalidatePath("/studio/orders");
-  revalidatePath(`/studio/orders/${existing[0].orderNumber}`);
+  revalidatePath(`/studio/orders/${updated.orderNumber}`);
   revalidatePath("/account/orders"); // customer-facing order list
 
-  await logAdminAction(admin.id, "order.fulfillment_status_update", "order", orderId, {
-    newStatus,
-  });
+  if (changed) {
+    await logAdminAction(admin.id, "order.fulfillment_status_update", "order", orderId, {
+      newStatus,
+    });
+  }
 
   return updated;
 }
 
 /**
- * Attach a courier AWB number (after admin creates the shipment manually, or
- * to recover from a "PENDING" claim left behind by a failed
- * createDelhiveryShipment rollback — see that function's catch block). This
- * is the point at which the order is considered "shipped" — so we move the
- * status forward automatically.
+ * Attach a courier AWB number: after booking the shipment outside the app, or to
+ * recover an order left at "PENDING" (see createDelhiveryShipment). Attaching to
+ * an order that hasn't shipped yet marks it shipped, same as creating one does.
  *
- * Blocks silently overwriting an already-attached real AWB by default — a
- * genuine duplicate/data-corruption bug found live in the dev DB: order
- * AARNA-001034 ended up with awb_number "5517341000004455173410000044", two
- * real waybills ("55173410000044") concatenated into one string, because
- * this action previously had no check at all and the admin UI's input
- * starts pre-filled with the existing AWB — nothing stopped submitting a
- * second attach over it. Pass `{ replace: true }` for the one legitimate
- * case, correcting a mistake — the UI surfaces that as an explicit,
- * separately-confirmed "Replace shipment" action, not the same "Attach"
- * button silently allowing it.
+ * An AWB that is already there is only overwritten with `{ replace: true }`, the
+ * separately confirmed "Replace shipment" on the order page. Overwriting used to
+ * be silent, and once left an order with two waybills run together in one value
+ * (AARNA-001034, a barcode scanned twice).
  */
 export async function attachAwbNumber(
   orderId: string,
@@ -426,73 +376,77 @@ export async function attachAwbNumber(
 ) {
   const admin = await requireAdmin();
 
-  const existing = await db
-    .select({
-      fulfillmentStatus: orders.fulfillmentStatus,
-      orderNumber: orders.orderNumber,
-      awbNumber: orders.awbNumber,
-    })
-    .from(orders)
-    .where(eq(orders.id, orderId))
-    .limit(1);
-
-  if (!existing[0]) throw new ActionError("Order not found");
-
-  const trimmed = awbNumber.trim();
-  if (!trimmed) throw new ActionError("AWB number is required");
-
-  const currentAwb = existing[0].awbNumber;
-  // "PENDING" is createDelhiveryShipment's internal claim sentinel, not a
-  // real shipment — attaching over it is the legitimate recovery path, not
-  // a replace.
-  const hasRealAwb = !!currentAwb && currentAwb !== "PENDING";
-
-  if (hasRealAwb && !options?.replace) {
+  const typed = awbNumber.trim();
+  if (!typed) throw new ActionError("AWB number is required");
+  const byHand = isCourierName(typed);
+  const awb = byHand ? manualShipmentReference(typed) : typed;
+  if (awb.length > AWB_MAX_LENGTH) {
     throw new ActionError(
-      trimmed === currentAwb
-        ? `This order already has this AWB attached (${currentAwb}).`
-        : `This order already has a shipment attached — AWB: ${currentAwb}. Use "Replace shipment" to override.`,
+      `That's ${typed.length} characters, too long for an AWB number. Check it wasn't pasted or scanned twice.`,
     );
   }
 
-  const willMoveToShipped = existing[0].fulfillmentStatus === "processing";
+  const { updated, replacedAwb } = await db.transaction(async (tx) => {
+    // Courier updates find their order by AWB, so one AWB must never sit on two
+    // orders. There is no unique index on the column: this makes two admins
+    // attaching the same number take turns, so the second one sees the first.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`awb:${awb}`}))`);
 
-  // Conditional on the SAME "may I write" check re-evaluated at the instant
-  // of the write, not just the SELECT above — otherwise two concurrent
-  // attach attempts could both pass the check above and both write, the
-  // second one silently overwriting the first with no error to either
-  // admin. Mirrors the atomic-claim pattern createDelhiveryShipment already
-  // uses for the same reason.
-  const [updated] = await db
-    .update(orders)
-    .set({
-      awbNumber: trimmed,
-      ...(willMoveToShipped && { fulfillmentStatus: "shipped" }),
-      updatedAt: new Date(),
-    })
-    .where(
-      and(
-        eq(orders.id, orderId),
-        hasRealAwb
-          ? eq(orders.awbNumber, currentAwb)
-          : or(isNull(orders.awbNumber), eq(orders.awbNumber, "PENDING")),
-      ),
-    )
-    .returning();
+    const [order] = await tx
+      .select({
+        paymentMethod: orders.paymentMethod,
+        paymentStatus: orders.paymentStatus,
+        fulfillmentStatus: orders.fulfillmentStatus,
+        awbNumber: orders.awbNumber,
+      })
+      .from(orders)
+      .where(eq(orders.id, orderId))
+      .limit(1)
+      .for("update");
+    if (!order) throw new ActionError("Order not found");
 
-  if (!updated) {
-    throw new ActionError(
-      "This order's shipment changed while you were editing it — refresh and try again.",
-    );
-  }
+    const problem = whyNotAttachable(order);
+    if (problem) throw new ActionError(`${problem}, so an AWB can't be attached`);
+
+    const replacedAwb = order.awbNumber === "PENDING" ? null : order.awbNumber;
+    if (replacedAwb && !options?.replace) {
+      throw new ActionError(
+        `${shipmentLabel(replacedAwb)}. Use "Replace shipment" if that is wrong.`,
+      );
+    }
+
+    const [other] = byHand
+      ? []
+      : await tx
+          .select({ orderNumber: orders.orderNumber })
+          .from(orders)
+          .where(and(eq(orders.awbNumber, awb), ne(orders.id, orderId)))
+          .limit(1);
+    if (other) {
+      throw new ActionError(`AWB ${awb} is already on order ${other.orderNumber}. Check the number.`);
+    }
+
+    const [updated] = await tx
+      .update(orders)
+      .set({
+        awbNumber: awb,
+        ...(SHIPPABLE_STATUSES.includes(order.fulfillmentStatus) && {
+          fulfillmentStatus: "shipped" as const,
+        }),
+        updatedAt: new Date(),
+      })
+      .where(eq(orders.id, orderId))
+      .returning();
+    return { updated, replacedAwb };
+  });
 
   revalidatePath("/studio/orders");
-  revalidatePath(`/studio/orders/${existing[0].orderNumber}`);
+  revalidatePath(`/studio/orders/${updated.orderNumber}`);
   revalidatePath("/account/orders");
 
   await logAdminAction(admin.id, "order.attach_awb", "order", orderId, {
-    awbNumber: trimmed,
-    ...(hasRealAwb && { replacedAwb: currentAwb }),
+    awbNumber: awb,
+    ...(replacedAwb && { replacedAwb }),
   });
 
   return updated;
@@ -509,6 +463,10 @@ const FALLBACK_ITEM_WEIGHT_GRAMS = 450; // typical garment when variant has no w
  * Flow: allocate waybill → manifest shipment with the order's shipping
  * address → save AWB on the order (auto-advances processing → shipped).
  * Delhivery then owns pickup + all customer shipping notifications.
+ *
+ * Every successful call books a real parcel (Delhivery doesn't notice a repeated
+ * order number), so the order is claimed with "PENDING" first, and once
+ * Delhivery has confirmed, the claim is never given back.
  */
 export async function createDelhiveryShipment(orderId: string) {
   const admin = await requireAdmin();
@@ -521,27 +479,8 @@ export async function createDelhiveryShipment(orderId: string) {
     .then((rows) => rows[0] ?? null);
 
   if (!order) throw new ActionError("Order not found");
-  // A COD order has to ship BEFORE cash can ever be collected — waiting for
-  // paymentStatus "paid" first is backwards for COD (it only reaches "paid"
-  // once applyDelhiveryStatus confirms delivery). cod_pending is COD's own
-  // normal, shippable state, same role "paid" plays for a prepaid order.
-  const payable =
-    order.paymentStatus === "paid" ||
-    (order.paymentMethod === "cod" && order.paymentStatus === "cod_pending");
-  if (!payable) {
-    throw new ActionError("Order is not paid — cannot create a shipment");
-  }
-  if (order.awbNumber) {
-    throw new ActionError(`Shipment already exists (AWB ${order.awbNumber})`);
-  }
-  if (
-    order.fulfillmentStatus !== "processing" &&
-    order.fulfillmentStatus !== "pending"
-  ) {
-    throw new ActionError(
-      `Cannot create a shipment for an order in "${order.fulfillmentStatus}" state`,
-    );
-  }
+  const problem = whyNoNewShipment(order);
+  if (problem) throw new ActionError(problem);
 
   // Atomically claim the order BEFORE calling Delhivery's real
   // waybill+manifest API. The order.awbNumber check above is just a
@@ -549,18 +488,25 @@ export async function createDelhiveryShipment(orderId: string) {
   // near-simultaneous clicks (double-click, two admin tabs) from both
   // passing it and both calling Delhivery, booking two physical pickups for
   // one order. This conditional UPDATE is the actual lock: only the request
-  // whose WHERE clause still matches (awb_number still NULL) claims the
-  // order with a "PENDING" sentinel; the loser gets zero rows back and
-  // aborts before ever touching Delhivery.
+  // whose WHERE clause still matches (awb_number still NULL, not cancelled or
+  // refunded meanwhile) claims the order with a "PENDING" sentinel; the loser gets
+  // zero rows back and aborts before ever touching Delhivery.
   const claimed = await db
     .update(orders)
     .set({ awbNumber: "PENDING", updatedAt: new Date() })
-    .where(and(eq(orders.id, orderId), isNull(orders.awbNumber)))
+    .where(
+      and(
+        eq(orders.id, orderId),
+        isNull(orders.awbNumber),
+        eq(orders.paymentStatus, order.paymentStatus),
+        inArray(orders.fulfillmentStatus, [...SHIPPABLE_STATUSES]),
+      ),
+    )
     .returning({ id: orders.id });
 
   if (claimed.length === 0) {
     throw new ActionError(
-      "Shipment creation is already in progress for this order — refresh and try again",
+      "This order changed, or a shipment is already being created for it — refresh the page to see",
     );
   }
 
@@ -574,6 +520,7 @@ export async function createDelhiveryShipment(orderId: string) {
     pincode: string;
   };
 
+  let waybill: string;
   try {
     // Total parcel weight = sum of variant weights × quantities (fallback per item)
     const items = await db
@@ -599,7 +546,7 @@ export async function createDelhiveryShipment(orderId: string) {
     // returned waybill is what Delhivery confirmed, which should match
     // requestedWaybill but is trusted over it as the source of truth for
     // what was really created.
-    const { waybill } = await createShipment({
+    ({ waybill } = await createShipment({
       orderNumber: order.orderNumber,
       waybill: requestedWaybill,
       name: shipping.fullName,
@@ -616,88 +563,28 @@ export async function createDelhiveryShipment(orderId: string) {
       // merchandise value.
       codAmount:
         order.paymentMethod === "cod" ? Math.round(order.total / 100) : undefined,
-    });
-
-    // Conditional on both the "PENDING" claim AND the fulfillment_status
-    // still being what it was when we claimed the order — the claim above
-    // only stops a second createDelhiveryShipment call from racing this
-    // one; it does nothing to stop an entirely different admin action
-    // (cancelling this same order) from landing while the slow Delhivery
-    // API call above was in flight. Cancel doesn't touch awb_number at all
-    // (see updateOrderFulfillmentStatus), so checking awb_number alone
-    // here would NOT catch that — a concurrently-cancelled order would
-    // still match "PENDING" and this write would silently flip
-    // fulfillment_status from "cancelled" back to "shipped", resurrecting
-    // an order everyone was just told was cancelled (and which already had
-    // its stock restored by that same cancel).
-    const [updated] = await db
-      .update(orders)
-      .set({
-        awbNumber: waybill,
-        fulfillmentStatus: "shipped",
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(orders.id, orderId),
-          eq(orders.awbNumber, "PENDING"),
-          inArray(orders.fulfillmentStatus, ["processing", "pending"]),
-        ),
-      )
-      .returning();
-
-    if (!updated) {
-      // The Delhivery shipment is real and already booked — waybill is a
-      // genuine external side effect that already happened — but the order
-      // changed state (almost certainly cancelled) while that API call was
-      // in flight, so it was deliberately NOT recorded on the order rather
-      // than silently overwriting whatever its real current state is. This
-      // needs a human, not a guess: same "flag for a human, don't guess"
-      // principle as deleteStaleUnpaidOrders and the Delhivery RTO handler.
-      console.error(
-        `[admin] createDelhiveryShipment: order ${orderId} changed state before the final write — a real Delhivery shipment (AWB ${waybill}) was booked but NOT recorded on the order.`,
-      );
-      await alertAdminSuspiciousActivity({
-        event: "Delhivery shipment booked for an order that changed state mid-request",
-        detail: `Order ${order.orderNumber}: a real Delhivery pickup (AWB ${waybill}) was just booked, but the order's status changed — most likely it was cancelled — while that API call was in progress, so the AWB was deliberately NOT saved on the order. The shipment is real and needs manual reconciliation: check Delhivery's panel and /studio/orders/${order.orderNumber}.`,
-      }).catch((alertErr) => {
-        console.error("[admin] createDelhiveryShipment reconciliation alert failed:", alertErr);
-      });
-      throw new ActionError(
-        `A Delhivery shipment (AWB ${waybill}) was created, but this order's status changed while that was in progress (it may have just been cancelled) — the shipment was not recorded and needs manual reconciliation. Check Delhivery's panel.`,
-      );
-    }
-
-    revalidatePath("/studio/orders");
-    revalidatePath(`/studio/orders/${order.orderNumber}`);
-    revalidatePath("/account/orders");
-
-    await logAdminAction(admin.id, "order.create_shipment", "order", orderId, {
-      awbNumber: updated.awbNumber,
-    });
-
-    return updated;
+    }));
   } catch (err) {
-    // The Delhivery call (or something after it) failed — clear the
-    // "PENDING" claim back to NULL so the order doesn't sit permanently
-    // looking like it has a shipment when it doesn't, and so a retry can
-    // actually claim it again. Only clears it if it's still our sentinel
-    // (defensive — nothing else should be writing awb_number in this
-    // window, but never clobber a real AWB that landed some other way).
+    // It may be booked: keep the claim, so nobody books a second parcel without
+    // looking in Delhivery's panel first (then attachAwbNumber or
+    // clearShipmentClaim). Emailed too: what's on screen is gone on a reload.
+    if (err instanceof UnclearBookingError) {
+      await alertAdminSuspiciousActivity({
+        event: "A Delhivery parcel may or may not be booked",
+        detail: `${err.message} Do that on /studio/orders/${order.orderNumber}: attach the AWB there, or press "It isn't in Delhivery's panel".`,
+      }).catch((alertErr) => {
+        console.error("[admin] unclear-booking alert failed:", alertErr);
+      });
+      throw err;
+    }
+    // Nothing was booked: give the claim back so a retry can work.
     await db
       .update(orders)
       .set({ awbNumber: null, updatedAt: new Date() })
       .where(and(eq(orders.id, orderId), eq(orders.awbNumber, "PENDING")))
       .catch((rollbackErr) => {
-        // If this rollback itself fails (plausible given this project's
-        // documented recurring pooler flakiness), the order is stuck at
-        // awb_number='PENDING' indefinitely — "PENDING" is truthy, so the
-        // admin UI's own !order.awbNumber check permanently hides "Create
-        // shipment" for this order with no automatic retry. There IS a
-        // manual escape hatch (the always-visible "Attach AWB" field,
-        // unconditional, not blocked by the sentinel), but nothing
-        // previously told the admin they now need it — a silent
-        // console.error is not a signal anyone will see in time.
+        // The order now stays at "PENDING" and "Create shipment" stays off, so
+        // somebody has to be told that "Attach AWB" is the way out.
         console.error(
           `[admin] failed to roll back PENDING awb claim for order ${orderId} after shipment creation failure:`,
           rollbackErr,
@@ -711,26 +598,109 @@ export async function createDelhiveryShipment(orderId: string) {
       });
     throw err;
   }
+
+  // From here on the parcel is really booked. If its AWB can't be saved, the
+  // claim stays at "PENDING" (nothing below clears it), so another click can't
+  // book a second one, and the admin gets the AWB to attach by hand.
+  //
+  // Still conditional: the order may have been cancelled, or given another AWB,
+  // while Delhivery was answering, and that must not be overwritten.
+  const [updated] = await db
+    .update(orders)
+    .set({
+      awbNumber: waybill,
+      fulfillmentStatus: "shipped",
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(orders.id, orderId),
+        eq(orders.awbNumber, "PENDING"),
+        inArray(orders.fulfillmentStatus, [...SHIPPABLE_STATUSES]),
+      ),
+    )
+    .returning()
+    .catch(async (err) => {
+      console.error(
+        `[admin] createDelhiveryShipment: AWB ${waybill} is booked for ${order.orderNumber} but couldn't be saved:`,
+        err,
+      );
+      await alertAdminSuspiciousActivity({
+        event: "Delhivery shipment booked but its AWB wasn't saved",
+        detail: `Order ${order.orderNumber}: Delhivery booked AWB ${waybill}, but saving it on the order failed. Don't create the shipment again. Open /studio/orders/${order.orderNumber}, paste ${waybill} into "AWB number" and press Attach.`,
+      });
+      throw new ActionError(
+        `Delhivery booked this shipment (AWB ${waybill}), but it couldn't be saved here. Don't create it again: paste ${waybill} into "AWB number" and press Attach.`,
+      );
+    });
+
+  if (!updated) {
+    console.error(
+      `[admin] createDelhiveryShipment: AWB ${waybill} is booked for ${order.orderNumber}, but the order changed meanwhile, so it was NOT recorded.`,
+    );
+    await alertAdminSuspiciousActivity({
+      event: "Delhivery shipment booked for an order that changed state mid-request",
+      detail: `Order ${order.orderNumber}: Delhivery booked AWB ${waybill}, but the order was changed (most likely cancelled) while that was in progress, so the AWB was not saved on it. The shipment is real. If the order was cancelled, cancel AWB ${waybill} in Delhivery's panel too; if it wasn't, check which AWB /studio/orders/${order.orderNumber} should have.`,
+    });
+    throw new ActionError(
+      `Delhivery booked this shipment (AWB ${waybill}), but the order was changed while that was in progress (it may have just been cancelled), so the AWB was not saved. If it was cancelled, cancel AWB ${waybill} in Delhivery's panel too.`,
+    );
+  }
+
+  revalidatePath("/studio/orders");
+  revalidatePath(`/studio/orders/${order.orderNumber}`);
+  revalidatePath("/account/orders");
+
+  await logAdminAction(admin.id, "order.create_shipment", "order", orderId, {
+    awbNumber: updated.awbNumber,
+  });
+
+  return updated;
 }
 
-// A manually-recorded shipment reference is stored in the same awbNumber
-// column a real Delhivery waybill uses (no schema change), tagged with this
-// prefix so the UI can tell the two apart and never render a broken
-// Delhivery tracking link for a shipment Delhivery never actually booked.
-// Mirrors the exact same convention already used for exchange outbound
-// shipments — see MANUAL_SHIPMENT_PREFIX in lib/actions/admin/returns.ts.
-const MANUAL_SHIPMENT_PREFIX = "MANUAL:";
+/**
+ * Gives an order left at "PENDING" back to "Create shipment", once the admin has
+ * looked in Delhivery's panel and the parcel isn't there. If it is there,
+ * attachAwbNumber is the way on instead.
+ */
+export async function clearShipmentClaim(orderId: string) {
+  const admin = await requireAdmin();
+
+  const startedBefore = new Date(Date.now() - SHIPMENT_CLAIM_MINUTES * 60 * 1000);
+  const [updated] = await db
+    .update(orders)
+    .set({ awbNumber: null, updatedAt: new Date() })
+    .where(
+      and(
+        eq(orders.id, orderId),
+        eq(orders.awbNumber, "PENDING"),
+        lt(orders.updatedAt, startedBefore),
+      ),
+    )
+    .returning();
+  if (!updated) {
+    throw new ActionError(
+      `This shipment was started less than ${SHIPMENT_CLAIM_MINUTES} minutes ago, or the order has changed since. Wait a moment, then look at the order again.`,
+    );
+  }
+
+  revalidatePath("/studio/orders");
+  revalidatePath(`/studio/orders/${updated.orderNumber}`);
+  await logAdminAction(admin.id, "order.clear_shipment_claim", "order", orderId);
+
+  return updated;
+}
 
 /**
  * Records an order as shipped by some means outside Delhivery — e.g. an
  * in-city order handed to Porter or another local courier, or delivered in
  * person. Same eligibility as createDelhiveryShipment (a paid, unshipped
- * order) and the same atomic-claim shape, just without ever calling
- * Delhivery: nothing here should differ from a real Delhivery-booked
- * shipment except which carrier actually delivered it and that awbNumber
- * holds a plain reference instead of a real waybill. No stock movement
- * here — unlike an exchange's replacement, a forward order's stock was
- * already decremented at checkout (initCheckout), not at shipment time.
+ * order), just without ever calling Delhivery: nothing here should differ from
+ * a real Delhivery-booked shipment except which carrier actually delivered it
+ * and that awbNumber holds a "MANUAL:" reference instead of a real waybill
+ * (lib/returns/manual-shipment.ts). No stock movement here — unlike an
+ * exchange's replacement, a forward order's stock was already decremented at
+ * checkout (initCheckout), not at shipment time.
  */
 export async function markOrderShippedManually(
   orderId: string,
@@ -738,64 +708,39 @@ export async function markOrderShippedManually(
 ) {
   const admin = await requireAdmin();
 
-  const carrier = input.carrier.trim();
-  if (!carrier) {
-    throw new ActionError("Carrier / method is required (e.g. Porter, hand-delivered)");
-  }
+  const inputProblem = manualShipmentProblem(input.carrier, input.trackingReference);
+  if (inputProblem) throw new ActionError(inputProblem);
+  const reference = manualShipmentReference(input.carrier, input.trackingReference);
 
-  const [order] = await db
-    .select({
-      paymentStatus: orders.paymentStatus,
-      paymentMethod: orders.paymentMethod,
-      fulfillmentStatus: orders.fulfillmentStatus,
-      awbNumber: orders.awbNumber,
-      orderNumber: orders.orderNumber,
-    })
-    .from(orders)
-    .where(eq(orders.id, orderId))
-    .limit(1);
+  const updated = await db.transaction(async (tx) => {
+    // Locked, so nothing can cancel or ship this order between the checks and
+    // the write.
+    const [order] = await tx
+      .select({
+        paymentStatus: orders.paymentStatus,
+        paymentMethod: orders.paymentMethod,
+        fulfillmentStatus: orders.fulfillmentStatus,
+        awbNumber: orders.awbNumber,
+      })
+      .from(orders)
+      .where(eq(orders.id, orderId))
+      .limit(1)
+      .for("update");
+    if (!order) throw new ActionError("Order not found");
 
-  if (!order) throw new ActionError("Order not found");
+    const problem = whyNoNewShipment(order);
+    if (problem) throw new ActionError(problem);
 
-  // Same "is this order actually ready to ship" gate as
-  // createDelhiveryShipment, for the same reason — see its own comment.
-  const payable =
-    order.paymentStatus === "paid" ||
-    (order.paymentMethod === "cod" && order.paymentStatus === "cod_pending");
-  if (!payable) {
-    throw new ActionError("Order is not paid — cannot record a shipment");
-  }
-  if (order.awbNumber) {
-    throw new ActionError(`Shipment already exists (${order.awbNumber})`);
-  }
-  if (order.fulfillmentStatus !== "processing" && order.fulfillmentStatus !== "pending") {
-    throw new ActionError(
-      `Cannot record a shipment for an order in "${order.fulfillmentStatus}" state`,
-    );
-  }
-
-  const reference = `${MANUAL_SHIPMENT_PREFIX}${carrier}${
-    input.trackingReference?.trim() ? ` · ${input.trackingReference.trim()}` : ""
-  }`;
-
-  // Conditional on the order still genuinely unshipped at write time — same
-  // atomic-claim shape attachAwbNumber/createDelhiveryShipment already use,
-  // so this can't race a concurrent attach/create/manual-ship call for the
-  // same order.
-  const [updated] = await db
-    .update(orders)
-    .set({ awbNumber: reference, fulfillmentStatus: "shipped", updatedAt: new Date() })
-    .where(and(eq(orders.id, orderId), isNull(orders.awbNumber)))
-    .returning();
-
-  if (!updated) {
-    throw new ActionError(
-      "This order's shipment changed while you were editing it — refresh and try again.",
-    );
-  }
+    const [updated] = await tx
+      .update(orders)
+      .set({ awbNumber: reference, fulfillmentStatus: "shipped", updatedAt: new Date() })
+      .where(eq(orders.id, orderId))
+      .returning();
+    return updated;
+  });
 
   revalidatePath("/studio/orders");
-  revalidatePath(`/studio/orders/${order.orderNumber}`);
+  revalidatePath(`/studio/orders/${updated.orderNumber}`);
   revalidatePath("/account/orders");
 
   await logAdminAction(admin.id, "order.ship_manually", "order", orderId, {
@@ -968,6 +913,11 @@ export async function resendOrderConfirmationEmail(orderId: string): Promise<{ o
   if (!eligible) {
     throw new ActionError("Order hasn't been paid — nothing to send a confirmation for");
   }
+  if (isCalledOff(order.fulfillmentStatus)) {
+    throw new ActionError(
+      `Order is ${order.fulfillmentStatus}, so its confirmation can't be sent again`,
+    );
+  }
   if (!order.invoiceNumber) {
     throw new ActionError(
       "Order has no invoice number — invoice is generated when payment is captured.",
@@ -1008,9 +958,11 @@ const MAX_BATCH_INVOICES = 200;
  * Orders without an invoice number (never paid) are silently skipped, same
  * as a single missing variant is skipped in generateHangTagsForVariants.
  */
-export async function regenerateInvoicePdfBatch(orderIds: string[]): Promise<Buffer> {
+export async function regenerateInvoicePdfBatch(selectedIds: string[]): Promise<Buffer> {
   const admin = await requireAdmin();
 
+  // One page per order, even if an id was sent twice.
+  const orderIds = [...new Set(selectedIds)];
   if (orderIds.length === 0) throw new ActionError("Pick at least one order");
   if (orderIds.length > MAX_BATCH_INVOICES) {
     throw new ActionError(`Pick ${MAX_BATCH_INVOICES} orders or fewer at a time`);

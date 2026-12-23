@@ -1,8 +1,9 @@
 import type { Metadata } from "next";
-import { AdminEmpty, AdminPageHeader } from "@/components/admin/admin-primitives";
+import { AdminEmpty, AdminLoadError, AdminPageHeader } from "@/components/admin/admin-primitives";
 import { AutoSubmitForm } from "@/components/admin/auto-submit-form";
 import { Pagination } from "@/components/admin/pagination";
 import { getAdminCustomers } from "@/lib/actions/admin/customers";
+import { loadFailed } from "@/lib/admin/load";
 import { parseCustomerFilter } from "@/lib/loyalty/fourth-order";
 import { CustomersTable } from "./customers-table";
 
@@ -25,7 +26,7 @@ export default async function AdminCustomersPage({
   const search = params.search?.trim() || undefined;
 
   const result = await getAdminCustomers({ filter, search, page, pageSize: 30 }).catch(
-    () => null,
+    loadFailed("customers"),
   );
 
   const totalPages = result ? Math.max(1, Math.ceil(result.total / result.pageSize)) : 1;
@@ -76,10 +77,7 @@ export default async function AdminCustomersPage({
 
       <div className="mt-6">
         {result === null ? (
-          <AdminEmpty
-            title="Couldn't load customers"
-            description="Something went wrong reading the customer list. Refresh the page to try again."
-          />
+          <AdminLoadError what="customers" />
         ) : result.items.length === 0 ? (
           <AdminEmpty
             title={filter === "ordered" ? "No customers match" : "Nobody here yet"}

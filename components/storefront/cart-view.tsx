@@ -3,8 +3,8 @@
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ArrowRight, Heart, Minus, Plus, X } from "lucide-react";
-import { useEffect, useState, useTransition } from "react";
+import { ArrowRight, Heart, Minus, Plus, ShoppingBag, X } from "lucide-react";
+import { useEffect, useEffectEvent, useRef, useState, useTransition } from "react";
 import {
   applyCoupon,
   getCart,
@@ -21,9 +21,12 @@ import { useCartCount } from "@/store/cart-count";
 import { optimizedImageUrl } from "@/lib/media";
 import type { CartLine, CartState } from "@/lib/types";
 import { formatINR } from "@/lib/utils";
+import { actionErrorMessage, isSignInRequired } from "@/lib/action-error";
 
 const TAX_NOTE = "Inclusive of taxes";
 const EXIT_MS = 320;
+const BAG_FAILED = "Couldn't update your bag — please try again";
+const COUPON_CHECK_FAILED = "Couldn't check your coupon — please apply it again";
 
 function recalc(lines: CartLine[]): CartState {
   return {
@@ -61,29 +64,106 @@ export function CartView({ initialCart }: CartViewProps) {
   const [couponMsg, setCouponMsg] = useState<{ ok: boolean; text: string } | null>(
     null,
   );
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ text: string; about: "bag" | "wishlist" } | null>(
+    null,
+  );
   const [isPending, startTransition] = useTransition();
+  // Nothing else can be changed while a change is being saved, or while a
+  // removed piece is still sliding out (its removal hasn't been sent yet).
+  const busy = isPending || removing.size > 0;
 
-  function flashToast(message: string) {
-    setToast(message);
-    window.setTimeout(() => setToast((t) => (t === message ? null : t)), 2200);
+  // Goes up each time the shopper changes the bag, so a re-read that started
+  // before the change can't put the old bag back.
+  const changes = useRef(0);
+
+  function flashToast(text: string, about: "bag" | "wishlist") {
+    const next = { text, about };
+    setToast(next);
+    window.setTimeout(() => setToast((t) => (t === next ? null : t)), 2200);
   }
 
-  // Re-apply a coupon saved from a previous visit (e.g. reload, or coming
-  // back from checkout) so the discount doesn't silently disappear.
+  function showBag(next: CartState) {
+    setCart(next);
+    useCartCount.getState().set(next.itemCount);
+  }
+
+  // The discount is worked out server-side from the subtotal, so it is stale
+  // the moment the bag changes: a percentage scales with the subtotal, a flat
+  // coupon can drop below its minimum. Ask again rather than leave the old
+  // amount on screen.
+  async function recheckCoupon(code: string) {
+    try {
+      const res = await applyCoupon(code);
+      setDiscount(res.ok ? res.discount : 0);
+      if (res.ok) {
+        setCouponMsg((msg) => (msg?.ok === false ? null : msg));
+        return;
+      }
+      setCouponMsg({ ok: false, text: res.message });
+      if (res.tryLater) return; // not a "no": keep the code, as below
+      setAppliedCode(null);
+      clearStoredCoupon();
+    } catch {
+      // Only the discount is unknown, the bag is fine. Don't show an amount
+      // that may be wrong; the code stays saved, so checkout checks it again.
+      setDiscount(0);
+      setCouponMsg({ ok: false, text: COUPON_CHECK_FAILED });
+    }
+  }
+
+  // The server's reply is the bag, even when it's empty (bought or emptied in
+  // another tab).
+  async function settleBag(next: CartState) {
+    showBag(next);
+    if (appliedCode && next.lines.length > 0) await recheckCoupon(appliedCode);
+  }
+
+  const onBagReread = useEffectEvent((fresh: CartState, startedAt: number) => {
+    if (changes.current !== startedAt) return;
+    showBag(fresh);
+    // Only when it matters — coupon checks are rate-limited per visitor.
+    if (appliedCode && fresh.lines.length > 0 && fresh.subtotal !== cart.subtotal) {
+      startTransition(() => recheckCoupon(appliedCode));
+    }
+  });
+
+  // Re-read the bag whenever this page appears. Pressing Back brings the page
+  // back exactly as it was first loaded, so without this it shows an old bag.
+  // A coupon saved from a previous visit is re-applied at the same time; that
+  // reply already includes the current bag.
   useEffect(() => {
     const saved = getStoredCoupon();
-    if (!saved) return;
-    startTransition(async () => {
-      const res = await applyCoupon(saved);
-      if (res.ok) {
-        setCouponCode(saved);
-        setAppliedCode(saved);
-        setDiscount(res.discount);
-      } else {
-        clearStoredCoupon();
-      }
-    });
+    const startedAt = changes.current;
+    if (saved) {
+      startTransition(async () => {
+        try {
+          const res = await applyCoupon(saved);
+          if (changes.current !== startedAt) return;
+          showBag(res.cart);
+          if (res.ok) {
+            setCouponCode(saved);
+            setAppliedCode(saved);
+            setDiscount(res.discount);
+          } else if (res.tryLater) {
+            setCouponCode(saved);
+            setCouponMsg({ ok: false, text: res.message });
+          } else {
+            clearStoredCoupon();
+          }
+        } catch {
+          setCouponCode(saved);
+          setCouponMsg({ ok: false, text: COUPON_CHECK_FAILED });
+        }
+      });
+    } else {
+      getCart().then(
+        (fresh) => onBagReread(fresh, startedAt),
+        () => {}, // offline: keep what's on screen
+      );
+    }
+    return () => {
+      changes.current += 1;
+    };
   }, []);
 
   // Stock can change while this tab is just sitting open — someone else's
@@ -95,27 +175,16 @@ export function CartView({ initialCart }: CartViewProps) {
   useEffect(() => {
     function refreshOnReturn() {
       if (document.visibilityState !== "visible") return;
-      getCart().then((fresh) => {
-        setCart(fresh);
-        useCartCount.getState().set(fresh.itemCount);
-      });
+      const startedAt = changes.current;
+      getCart().then(
+        (fresh) => onBagReread(fresh, startedAt),
+        () => {},
+      );
     }
     document.addEventListener("visibilitychange", refreshOnReturn);
     return () =>
       document.removeEventListener("visibilitychange", refreshOnReturn);
   }, []);
-
-  // Persist a removal through the server action. The server return is
-  // authoritative in production; the `length > 0` guard keeps the page
-  // interactive under the dev DB stub (no DATABASE_URL), which returns empty.
-  function persistRemoval(variantId: string, optimistic: CartState) {
-    startTransition(async () => {
-      const next = await removeFromCart(variantId);
-      const settled = next.lines.length > 0 ? next : optimistic;
-      setCart(settled);
-      useCartCount.getState().set(settled.itemCount);
-    });
-  }
 
   // Play the collapse/slide-out animation, then commit the state change.
   function animateOut(variantId: string, commit: () => void) {
@@ -132,48 +201,47 @@ export function CartView({ initialCart }: CartViewProps) {
 
   function changeQty(line: CartLine, nextQty: number) {
     if (nextQty < 1) return;
-    const optimistic = recalc(
-      cart.lines.map((l) =>
-        l.variantId === line.variantId ? { ...l, quantity: nextQty } : l,
+    const before = cart;
+    changes.current += 1;
+    showBag(
+      recalc(
+        before.lines.map((l) =>
+          l.variantId === line.variantId ? { ...l, quantity: nextQty } : l,
+        ),
       ),
     );
-    setCart(optimistic);
-    useCartCount.getState().set(optimistic.itemCount);
     startTransition(async () => {
-      const next = await updateCartItem(line.variantId, nextQty);
-      const settled = next.lines.length > 0 ? next : optimistic;
-      setCart(settled);
-      useCartCount.getState().set(settled.itemCount);
-
-      // The discount is derived server-side from the subtotal, so a coupon
-      // applied before this quantity change can be stale now (percentage
-      // coupons scale with subtotal; flat coupons can drop below
-      // minOrderAmount). Re-validate instead of leaving the old amount on
-      // screen until a manual refresh.
-      if (appliedCode) {
-        const res = await applyCoupon(appliedCode);
-        setDiscount(res.ok ? res.discount : 0);
-        if (!res.ok) {
-          setCouponMsg({ ok: false, text: res.message });
-          setAppliedCode(null);
-          clearStoredCoupon();
-        }
+      let next: CartState;
+      try {
+        next = await updateCartItem(line.variantId, nextQty);
+      } catch (err) {
+        showBag(before);
+        flashToast(actionErrorMessage(err, BAG_FAILED), "bag");
+        return;
       }
+      await settleBag(next);
     });
   }
 
-  function removeLine(line: CartLine) {
-    const optimistic = recalc(
-      cart.lines.filter((l) => l.variantId !== line.variantId),
-    );
+  function removeLine(line: CartLine, onRemoved?: () => void) {
+    const before = cart;
+    changes.current += 1;
     animateOut(line.variantId, () => {
-      setCart(optimistic);
-      setDiscount(0);
-      setCouponCode("");
-      setAppliedCode(null);
-      setCouponMsg(null);
-      clearStoredCoupon();
-      persistRemoval(line.variantId, optimistic);
+      showBag(
+        recalc(before.lines.filter((l) => l.variantId !== line.variantId)),
+      );
+      startTransition(async () => {
+        let next: CartState;
+        try {
+          next = await removeFromCart(line.variantId);
+        } catch (err) {
+          showBag(before);
+          flashToast(actionErrorMessage(err, BAG_FAILED), "bag");
+          return;
+        }
+        onRemoved?.();
+        await settleBag(next);
+      });
     });
   }
 
@@ -186,24 +254,16 @@ export function CartView({ initialCart }: CartViewProps) {
     startTransition(async () => {
       try {
         await addToWishlist(line.variantId);
-      } catch {
-        flashToast("Sign in to save to wishlist");
-        router.push(`/login/otp?next=${encodeURIComponent("/cart")}`);
+      } catch (err) {
+        if (!isSignInRequired(err)) {
+          flashToast("Couldn't move it to your wishlist — please try again", "wishlist");
+          return;
+        }
+        flashToast("Sign in to save to wishlist", "wishlist");
+        router.push(`/login?next=${encodeURIComponent("/cart")}`);
         return;
       }
-      const optimistic = recalc(
-        cart.lines.filter((l) => l.variantId !== line.variantId),
-      );
-      animateOut(line.variantId, () => {
-        setCart(optimistic);
-        setDiscount(0);
-        setCouponCode("");
-        setAppliedCode(null);
-        setCouponMsg(null);
-        clearStoredCoupon();
-        persistRemoval(line.variantId, optimistic);
-        flashToast("Moved to wishlist");
-      });
+      removeLine(line, () => flashToast("Moved to wishlist", "wishlist"));
     });
   }
 
@@ -212,8 +272,15 @@ export function CartView({ initialCart }: CartViewProps) {
     const code = couponCode.trim();
     if (!code) return;
     startTransition(async () => {
-      const res = await applyCoupon(code);
+      let res: Awaited<ReturnType<typeof applyCoupon>>;
+      try {
+        res = await applyCoupon(code);
+      } catch {
+        flashToast("Couldn't apply your coupon — please try again", "bag");
+        return;
+      }
       setCouponMsg({ ok: res.ok, text: res.message });
+      if (res.tryLater) return; // not checked, so whatever was applied stays
       setDiscount(res.ok ? res.discount : 0);
       if (res.ok) {
         setAppliedCode(code);
@@ -271,7 +338,7 @@ export function CartView({ initialCart }: CartViewProps) {
                         <CartItemCard
                           line={line}
                           leaving={isLeaving}
-                          disabled={isPending}
+                          disabled={busy}
                           onDecrease={() => changeQty(line, line.quantity - 1)}
                           onIncrease={() => changeQty(line, line.quantity + 1)}
                           onRemove={() => removeLine(line)}
@@ -316,7 +383,7 @@ export function CartView({ initialCart }: CartViewProps) {
                 />
                 <button
                   type="submit"
-                  disabled={isPending || !couponCode.trim()}
+                  disabled={busy || !couponCode.trim()}
                   className="min-h-12 rounded-xl bg-cocoa px-6 text-xs font-medium tracking-[0.22em] text-white transition duration-700 hover:bg-cocoa/85 disabled:opacity-45"
                 >
                   Apply
@@ -356,12 +423,12 @@ export function CartView({ initialCart }: CartViewProps) {
 
               <Link
                 href="/checkout"
-                aria-disabled={isPending || hasStockIssue}
+                aria-disabled={busy || hasStockIssue}
                 onClick={(e) => {
-                  if (isPending || hasStockIssue) e.preventDefault();
+                  if (busy || hasStockIssue) e.preventDefault();
                 }}
                 className={`group/cta mt-7 flex min-h-[58px] items-center justify-center rounded-2xl bg-maroon px-6 shadow-[0_18px_40px_rgba(74,31,31,0.22)] transition duration-700 hover:bg-maroon/90 hover:shadow-[0_22px_52px_rgba(74,31,31,0.3)] ${
-                  isPending || hasStockIssue ? "pointer-events-none opacity-60" : ""
+                  busy || hasStockIssue ? "pointer-events-none opacity-60" : ""
                 }`}
               >
                 <span className="flex items-center gap-3 text-xs font-medium tracking-[0.24em] text-cream">
@@ -387,7 +454,7 @@ export function CartView({ initialCart }: CartViewProps) {
         </div>
       </div>
 
-      {/* Wishlist confirmation */}
+      {/* Bag and wishlist messages */}
       <div
         aria-live="polite"
         // bottom-6 plus the iPhone home-indicator safe area — the layout
@@ -400,8 +467,12 @@ export function CartView({ initialCart }: CartViewProps) {
       >
         {toast ? (
           <div className="flex items-center gap-2 rounded-full border border-maroon/10 bg-cream/95 px-5 py-3 text-xs tracking-wide text-maroon shadow-[0_18px_50px_rgba(43,38,35,0.16)] backdrop-blur-xl">
-            <Heart className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-            {toast}
+            {toast.about === "wishlist" ? (
+              <Heart className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+            ) : (
+              <ShoppingBag className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            {toast.text}
           </div>
         ) : null}
       </div>

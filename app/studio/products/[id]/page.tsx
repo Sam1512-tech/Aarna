@@ -15,8 +15,8 @@ export default async function AdminProductDetailPage({
 }) {
   const { id } = await params;
   const [product, categories] = await Promise.all([
-    getAdminProductDetail(id).catch(() => null),
-    getAdminCategories().catch(() => []),
+    getAdminProductDetail(id),
+    getAdminCategories(),
   ]);
   if (!product) notFound();
 

@@ -1,10 +1,12 @@
 import Link from "next/link";
 import { ArrowRight, Check, MapPin, ShieldCheck } from "lucide-react";
+import { PaymentStatusRefresher } from "@/components/storefront/payment-status-refresher";
 import type { AddressInput } from "@/lib/types";
 
 interface OrderConfirmationViewProps {
   orderNumber: string;
   shipping: AddressInput | null;
+  /** False when the order couldn't be loaded just now. */
   hasDetail: boolean;
   paymentStatus:
     | "pending"
@@ -32,7 +34,7 @@ export function OrderConfirmationView({
   // cod_pending is a fully confirmed order (invoiced, stock reserved) — only
   // "pending" (a prepaid order whose payment.captured webhook hasn't landed
   // yet) is the real "still verifying" state.
-  const stillVerifying = hasDetail && paymentStatus === "pending";
+  const stillVerifying = !hasDetail || paymentStatus === "pending";
   const isCod = paymentMethod === "cod";
   const paymentMethodLabel = isCod
     ? `Cash on Delivery${codFee ? ` · pay ₹${(codFee / 100).toLocaleString("en-IN")} extra at delivery` : ""}`
@@ -40,6 +42,7 @@ export function OrderConfirmationView({
 
   return (
     <section className="paper-grain min-h-screen bg-cream px-5 pb-24 pt-[128px] md:px-6 md:pt-36">
+      {stillVerifying ? <PaymentStatusRefresher /> : null}
       <div className="mx-auto max-w-3xl">
         <header className="flex flex-col items-center text-center">
           <SuccessMark />
@@ -52,9 +55,11 @@ export function OrderConfirmationView({
               : "Your order is placed."}
           </h1>
           <p className="mt-5 max-w-md text-base leading-7 text-charcoal/65">
-            {stillVerifying
-              ? "Your payment is still being verified. We'll automatically update your order status once confirmation is received."
-              : SUPPORT_NOTE}
+            {!hasDetail
+              ? "We couldn't load your order just now. This page will keep trying."
+              : stillVerifying
+                ? "Your payment is still being verified. We'll automatically update your order status once confirmation is received."
+                : SUPPORT_NOTE}
           </p>
         </header>
 
@@ -86,17 +91,12 @@ export function OrderConfirmationView({
             </DetailRow>
           ) : null}
 
-          <DetailRow
-            label="Payment method"
-            icon={<ShieldCheck className="h-4 w-4 text-cocoa" aria-hidden="true" />}
-            value={paymentMethodLabel}
-          />
-
-          {!hasDetail ? (
-            <p className="mt-6 rounded-2xl border border-cocoa/12 bg-cocoa/5 px-5 py-4 text-sm leading-6 text-charcoal/65">
-              Full order details have been sent to your email. Sign in or create
-              an account with the same email to view your orders here later.
-            </p>
+          {hasDetail ? (
+            <DetailRow
+              label="Payment method"
+              icon={<ShieldCheck className="h-4 w-4 text-cocoa" aria-hidden="true" />}
+              value={paymentMethodLabel}
+            />
           ) : null}
         </div>
 

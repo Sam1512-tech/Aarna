@@ -14,6 +14,7 @@ import {
 import { CloudinaryImagePicker } from "@/components/admin/cloudinary-image-picker";
 import { updateBanner, type Banner } from "@/lib/actions/admin/banners";
 import { actionErrorMessage } from "@/lib/action-error";
+import { parseSortOrder } from "@/lib/admin/sort-order";
 import { uploadAdminImage } from "@/lib/cloudinary/upload-client";
 
 function toDateOrNull(v: string): Date | null {
@@ -65,7 +66,7 @@ export function BannerEditView({ banner }: { banner: Banner }) {
           mobileImageUrl: mobileImageUrl.trim() || null,
           ctaLabel: ctaLabel.trim() || null,
           ctaHref: ctaHref.trim() || null,
-          sortOrder: Number.parseInt(sortOrder, 10) || 0,
+          sortOrder: parseSortOrder(sortOrder),
           startsAt: toDateOrNull(startsAt),
           endsAt: toDateOrNull(endsAt),
           isActive,

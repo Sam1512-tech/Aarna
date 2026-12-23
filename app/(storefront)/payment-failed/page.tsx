@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { PaymentFailedView } from "@/components/storefront/payment-failed-view";
 import { getMyOrderDetail } from "@/lib/actions/account";
+import { mayStillBePaid } from "@/lib/checkout/abandoned-checkouts";
 
 export const metadata: Metadata = {
   title: "Payment couldn't be completed",
@@ -29,6 +30,15 @@ export default async function PaymentFailedPage({
     try {
       const o = await getMyOrderDetail(order);
       paymentStatus = o?.paymentStatus ?? null;
+      // Same check as the confirmation page: "failed" on our side can be a
+      // payment whose confirmation hasn't reached us yet.
+      if (
+        paymentStatus === "failed" &&
+        o?.razorpayOrderId &&
+        (await mayStillBePaid(o.razorpayOrderId))
+      ) {
+        paymentStatus = "pending";
+      }
     } catch {
       paymentStatus = null;
     }

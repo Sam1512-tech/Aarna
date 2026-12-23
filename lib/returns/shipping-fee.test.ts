@@ -83,15 +83,27 @@ describe("orderRefundStatus", () => {
 });
 
 describe("returnShippingFeeKept", () => {
-  const base = { type: "return" as const, qcOutcome: null, lineTotal: 249900 };
+  const base = { type: "return" as const, qcOutcome: null, lineTotal: 249900, paidAmount: 249900 };
 
-  it("is the gap between the item price and the stored refund, before and after a QC pass", () => {
+  it("is the gap between what was paid and the stored refund, before and after a QC pass", () => {
     expect(returnShippingFeeKept({ ...base, refundAmount: 240000 })).toBe(9900);
     expect(returnShippingFeeKept({ ...base, qcOutcome: "pass", refundAmount: 240000 })).toBe(9900);
   });
 
-  it("is the whole item price when the item cost less than the fee", () => {
-    expect(returnShippingFeeKept({ ...base, lineTotal: 7500, refundAmount: 0 })).toBe(7500);
+  it("is all that was paid when that is less than the fee", () => {
+    expect(
+      returnShippingFeeKept({ ...base, lineTotal: 7500, paidAmount: 7500, refundAmount: 0 }),
+    ).toBe(7500);
+  });
+
+  it("never counts a coupon's discount as a shipping fee", () => {
+    const withCoupon = { ...base, paidAmount: 199900 };
+    expect(returnShippingFeeKept({ ...withCoupon, refundAmount: 190000 })).toBe(9900);
+    expect(returnShippingFeeKept({ ...withCoupon, refundAmount: 199900 })).toBe(0);
+  });
+
+  it("still shows the fee on an older coupon-order request, stored as list price less the fee", () => {
+    expect(returnShippingFeeKept({ ...base, paidAmount: 199900, refundAmount: 240000 })).toBe(9900);
   });
 
   it("is 0 for a request raised before the fee existed", () => {

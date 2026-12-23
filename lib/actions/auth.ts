@@ -1,11 +1,21 @@
 "use server";
 
 import { eq } from "drizzle-orm";
+import { cookies } from "next/headers";
 import { db, schema } from "@/lib/db";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { mergeGuestCartOnLogin } from "@/lib/actions/cart";
 import { ActionError } from "@/lib/action-error";
 import { checkRateLimit, getClientIp, RATE_LIMITS } from "@/lib/security/rate-limit";
+import { findCustomerForAuthUser } from "@/lib/db/queries/customer-lookup";
+import {
+  AFTER_CONFIRM_COOKIE,
+  AFTER_CONFIRM_PATH,
+  AFTER_CONFIRM_SECONDS,
+  RESET_SENT_COOKIE,
+  RESET_SENT_SECONDS,
+} from "@/lib/auth/cookies";
+import { safeRedirectPath } from "@/lib/safe-redirect";
 
 const TOO_MANY_ATTEMPTS = "Too many attempts — please wait a few minutes and try again.";
 
@@ -16,7 +26,8 @@ export interface SignupInput {
   password: string;
   fullName: string;
   phone?: string;
-  whatsappOptIn?: boolean;
+  /** Where they were heading, e.g. /checkout — used once the email is confirmed. */
+  next?: string;
 }
 
 export interface LoginInput {
@@ -49,6 +60,26 @@ export interface AuthResult {
 
 function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
+}
+
+/** Leaves this browser a short-lived note; a failure only loses a convenience. */
+async function rememberInBrowser(name: string, value: string, maxAge: number, path = "/") {
+  try {
+    (await cookies()).set(name, value, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      maxAge,
+      path,
+    });
+  } catch (err) {
+    console.error(`[auth] couldn't set ${name}:`, err);
+  }
+}
+
+/** Supabase's "one email a minute per address" refusal. */
+function isMailCooldown(error: { message: string }): boolean {
+  return /only request this after/i.test(error.message);
 }
 
 function passwordPolicyError(password: string): string | null {
@@ -89,16 +120,35 @@ export async function signup(input: SignupInput): Promise<AuthResult> {
 
   // Mirror the Supabase auth user into our customers table.
   // Using onConflictDoNothing in case the user re-signs-up (e.g., didn't verify first time).
-  await db
-    .insert(customers)
-    .values({
-      id: data.user.id,
-      email,
-      fullName,
-      phone: input.phone ?? null,
-      whatsappOptIn: input.whatsappOptIn ?? false,
-    })
-    .onConflictDoNothing();
+  //
+  // NOT when the email is already registered: Supabase then answers with a
+  // throw-away user (a random id, `identities: []`) so the reply doesn't reveal
+  // that the email exists. Mirroring that fake id used to leave a customers row
+  // that no auth account owns — and when the real account had no row yet, the
+  // person was then signed in but treated as signed out for good (see
+  // lib/db/queries/customer-lookup.ts). The reply below stays the same either way.
+  if (data.user.identities?.length !== 0) {
+    await db
+      .insert(customers)
+      .values({
+        id: data.user.id,
+        email,
+        fullName,
+        phone: input.phone ?? null,
+      })
+      .onConflictDoNothing();
+  }
+
+  // The confirmation link has to come back to a fixed address, so where they were
+  // heading is kept here instead of in the link.
+  if (!data.session) {
+    await rememberInBrowser(
+      AFTER_CONFIRM_COOKIE,
+      safeRedirectPath(input.next, "/account"),
+      AFTER_CONFIRM_SECONDS,
+      AFTER_CONFIRM_PATH,
+    );
+  }
 
   return {
     ok: true,
@@ -141,15 +191,21 @@ export async function login(input: LoginInput): Promise<AuthResult> {
   if (!data.user) return { ok: false, message: "Login failed" };
 
   // Defensive: if customer row was never created (edge case from older accounts), create it now.
-  await db
-    .insert(customers)
-    .values({
-      id: data.user.id,
-      email,
-      fullName: (data.user.user_metadata?.full_name as string) ?? "",
-      whatsappOptIn: false,
-    })
-    .onConflictDoNothing();
+  // The session already exists, so a failed write here must not report the
+  // sign-in as failed — getCurrentCustomer() creates a missing row on the next
+  // page load anyway.
+  try {
+    await db
+      .insert(customers)
+      .values({
+        id: data.user.id,
+        email,
+        fullName: (data.user.user_metadata?.full_name as string) ?? "",
+      })
+      .onConflictDoNothing();
+  } catch (err) {
+    console.error("[auth] login: customers mirror failed (self-heals on next load):", err);
+  }
 
   // Merge guest cart from cookie into the user's cart
   await mergeGuestCartOnLogin().catch(() => {
@@ -188,25 +244,36 @@ export async function requestPasswordReset(email: string): Promise<AuthResult> {
     return { ok: false, message: TOO_MANY_ATTEMPTS };
   }
 
-  // Route through /auth/callback (not directly to /reset-password) — Supabase's
-  // recovery link carries a PKCE ?code=... that must be exchanged for a session
-  // before /reset-password's updatePassword() call has anything to act on.
-  // /auth/callback already forwards type=recovery here after the exchange.
+  // The email itself links to /auth/confirm (app/api/auth/email-hook/route.ts);
+  // this address is where Supabase's own link, the fallback, comes back to.
   const supabase = await createSupabaseServerClient();
   const { error } = await supabase.auth.resetPasswordForEmail(normalized, {
     redirectTo: `${process.env.NEXT_PUBLIC_APP_URL}/auth/callback?next=/reset-password`,
   });
 
-  // Always return ok regardless — don't leak whether the email is registered
+  const sent: AuthResult = {
+    ok: true,
+    message: "If that email is registered, we've sent a reset link. Please check your inbox.",
+  };
+
+  // An unknown email is not an error to Supabase, so an error means a real one
+  // wasn't sent — saying "check your inbox" left people waiting for nothing.
   if (error) {
-    console.error("[auth] reset password error:", error.message);
+    if (isMailCooldown(error)) {
+      const justAsked = (await cookies()).get(RESET_SENT_COOKIE)?.value === normalized;
+      return justAsked
+        ? sent
+        : { ok: false, message: "We emailed you a moment ago. Please wait a minute and try again." };
+    }
+    console.error("[auth] reset password error:", error.code, error.message);
+    return {
+      ok: false,
+      message: "We couldn't send the reset link just now. Please wait a minute and try again.",
+    };
   }
 
-  return {
-    ok: true,
-    message:
-      "If that email is registered, we've sent a reset link. Please check your inbox.",
-  };
+  await rememberInBrowser(RESET_SENT_COOKIE, normalized, RESET_SENT_SECONDS);
+  return sent;
 }
 
 /**
@@ -282,13 +349,10 @@ export async function getCurrentCustomer() {
   const { data } = await supabase.auth.getUser();
   if (!data.user) return null;
 
-  const customer = await db
-    .select()
-    .from(customers)
-    .where(eq(customers.id, data.user.id))
-    .limit(1);
-
-  if (customer[0]) return customer[0];
+  // By id, or — for a row whose id was never this auth user's — by the same
+  // confirmed email (see lib/db/queries/customer-lookup.ts).
+  const found = await findCustomerForAuthUser(data.user);
+  if (found) return found;
 
   // Self-heal: a valid Supabase session with no customers row means some
   // sign-in path failed to mirror the auth user (the exact bug that silently
@@ -306,7 +370,6 @@ export async function getCurrentCustomer() {
         id: data.user.id,
         email: data.user.email ?? "",
         fullName: (data.user.user_metadata?.full_name as string) ?? "",
-        whatsappOptIn: false,
       })
       .onConflictDoNothing();
   } catch (err) {
@@ -314,13 +377,7 @@ export async function getCurrentCustomer() {
     return null;
   }
 
-  const healed = await db
-    .select()
-    .from(customers)
-    .where(eq(customers.id, data.user.id))
-    .limit(1);
-
-  return healed[0] ?? null;
+  return findCustomerForAuthUser(data.user);
 }
 
 /**
@@ -414,10 +471,27 @@ export async function sendEmailOtp(
         message: "We couldn't find an Aarna account with that email. Create an account first.",
       };
     }
-    console.error("[auth] sendEmailOtp error:", error.message);
-    // Any other failure (mail hook down, Supabase's own send limit…) keeps the
-    // generic reply it always had.
-    return { ok: true, message: "Check your inbox — we've sent you a login code." };
+    // Supabase mails one address at most once a minute. Refused for that reason,
+    // the code it sent moments ago still works, so carry on to the code step —
+    // unless what was sent moments ago was a password reset, which has no code.
+    if (isMailCooldown(error)) {
+      if ((await cookies()).get(RESET_SENT_COOKIE)?.value === normalized) {
+        return {
+          ok: false,
+          message:
+            "We've just emailed you a password reset link. To get a code instead, please wait a minute and try again.",
+        };
+      }
+      return { ok: true, message: "We sent you a code a moment ago — please use that one." };
+    }
+    console.error("[auth] sendEmailOtp error:", error.code, error.message);
+    // Nothing was sent, so say so. This used to answer "check your inbox" to
+    // hide whether the email is registered, which left people waiting for a code
+    // that never came; the no-account answer above already says that openly.
+    return {
+      ok: false,
+      message: "We couldn't send the code just now. Please wait a minute and try again.",
+    };
   }
 
   return { ok: true, message: "Check your inbox — we've sent you a login code." };
@@ -468,16 +542,21 @@ export async function verifyEmailOtp(input: VerifyEmailOtpInput): Promise<AuthRe
   }
 
   // Mirror the auth user into customers on first verify. onConflictDoNothing
-  // makes re-logins a no-op.
-  await db
-    .insert(customers)
-    .values({
-      id: data.user.id,
-      email,
-      fullName: input.fullName?.trim() || (data.user.user_metadata?.full_name as string) || "",
-      whatsappOptIn: false,
-    })
-    .onConflictDoNothing();
+  // makes re-logins a no-op. The code is already spent and the session exists,
+  // so a failed write must not report this as a failed sign-in — the row is
+  // created on the next page load (getCurrentCustomer).
+  try {
+    await db
+      .insert(customers)
+      .values({
+        id: data.user.id,
+        email,
+        fullName: input.fullName?.trim() || (data.user.user_metadata?.full_name as string) || "",
+      })
+      .onConflictDoNothing();
+  } catch (err) {
+    console.error("[auth] verifyEmailOtp: customers mirror failed (self-heals on next load):", err);
+  }
 
   // Best-effort cart merge — don't block login on failure
   await mergeGuestCartOnLogin().catch(() => undefined);

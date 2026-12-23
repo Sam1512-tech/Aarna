@@ -12,46 +12,24 @@ import {
 } from "@/components/admin/admin-form";
 import { updateCoupon, type Coupon } from "@/lib/actions/admin/coupons";
 import { actionErrorMessage } from "@/lib/action-error";
+import { parseCouponValue } from "@/lib/coupons/value";
+import { istDay, istDayEnd, istDayStart } from "@/lib/ist";
+import { RUPEE_INPUT_ERROR, paiseToRupeesInput, parseRupeesToPaise } from "@/lib/money";
 
 type CouponType = "flat" | "percent";
 
-function rupeesToPaise(v: string) {
-  const num = Number.parseFloat(v);
-  if (!Number.isFinite(num) || num < 0) return NaN;
-  return Math.round(num * 100);
-}
-function paiseToRupees(p: number) {
-  return (p / 100).toString();
-}
-
 function toDateInputValue(d: Date | string | null): string {
-  if (!d) return "";
-  const dt = typeof d === "string" ? new Date(d) : d;
-  if (Number.isNaN(dt.getTime())) return "";
-  return dt.toISOString().slice(0, 10);
-}
-
-// Browser-local Y-M-D, not UTC — an admin picking "today" should mean their
-// own today. This only constrains the picker UI for a NEW selection;
-// updateCoupon independently re-validates server-side against IST (and
-// deliberately allows an already-past start date to remain untouched, since
-// the coupon may already be active — see validateDateRange).
-function todayDateInputValue(): string {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+  return d ? istDay(new Date(d)) : "";
 }
 
 export function CouponEditView({ coupon }: { coupon: Coupon }) {
   const [code, setCode] = useState(coupon.code);
   const [type, setType] = useState<CouponType>(coupon.type);
   const [value, setValue] = useState(
-    coupon.type === "percent" ? String(coupon.value) : paiseToRupees(coupon.value),
+    coupon.type === "percent" ? String(coupon.value) : paiseToRupeesInput(coupon.value),
   );
   const [minOrderRupees, setMinOrderRupees] = useState(
-    coupon.minOrderAmount > 0 ? paiseToRupees(coupon.minOrderAmount) : "",
+    coupon.minOrderAmount > 0 ? paiseToRupeesInput(coupon.minOrderAmount) : "",
   );
   const [usageLimit, setUsageLimit] = useState(
     coupon.usageLimit ? String(coupon.usageLimit) : "",
@@ -66,7 +44,8 @@ export function CouponEditView({ coupon }: { coupon: Coupon }) {
   const [saved, setSaved] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
 
-  const today = todayDateInputValue();
+  // The Indian day, wherever the admin's laptop is. The server checks this again.
+  const today = istDay(new Date());
   // The picker's own min stays "today" (no picking a NEW past date), but an
   // already-past start date the coupon already has shouldn't be blocked
   // from just being displayed/kept — only the min-selectable date going
@@ -76,39 +55,35 @@ export function CouponEditView({ coupon }: { coupon: Coupon }) {
       ? toDateInputValue(coupon.startsAt)
       : today;
   const codeValid = /^[A-Z0-9_-]{3,32}$/.test(code);
-  const rawValue = Number.parseFloat(value);
-  const valueValid =
-    Number.isFinite(rawValue) &&
-    rawValue > 0 &&
-    (type === "percent" ? rawValue <= 100 : true);
-  // Mirrors the server's "expiry must be after start" check — a light,
-  // immediate UX signal only; updateCoupon is the real enforcement.
-  const rangeValid = !startsAt || !expiresAt || expiresAt > startsAt;
-  const canSubmit = codeValid && valueValid && rangeValid && !pending;
+  const discount = parseCouponValue(type, value);
+  const minOrderPaise = minOrderRupees.trim() ? parseRupeesToPaise(minOrderRupees) : 0;
+  // A coupon may start and end on the same day. This only helps while typing;
+  // updateCoupon is the real check.
+  const rangeValid = !startsAt || !expiresAt || expiresAt >= startsAt;
+  const canSubmit =
+    codeValid && discount.value !== null && minOrderPaise !== null && rangeValid && !pending;
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!canSubmit) return;
+    if (!canSubmit || discount.value === null || minOrderPaise === null) return;
+    const discountValue = discount.value;
     setError(null);
     setSaved(null);
     startTransition(async () => {
       try {
-        const numericValue =
-          type === "percent" ? Math.round(rawValue) : rupeesToPaise(value);
         await updateCoupon(coupon.id, {
           code: code.toUpperCase(),
           type,
-          value: numericValue,
-          minOrderAmount:
-            minOrderRupees.length > 0 ? rupeesToPaise(minOrderRupees) : 0,
+          value: discountValue,
+          minOrderAmount: minOrderPaise,
           usageLimit:
             usageLimit.length > 0 ? Number.parseInt(usageLimit, 10) : null,
           perCustomerLimit:
             perCustomerLimit.length > 0
               ? Number.parseInt(perCustomerLimit, 10)
               : 1,
-          startsAt: startsAt ? new Date(startsAt) : null,
-          expiresAt: expiresAt ? new Date(expiresAt) : null,
+          startsAt: startsAt ? istDayStart(startsAt) : null,
+          expiresAt: expiresAt ? istDayEnd(expiresAt) : null,
           isActive,
         });
         setSaved("Saved.");
@@ -147,7 +122,8 @@ export function CouponEditView({ coupon }: { coupon: Coupon }) {
         <Field
           label={type === "percent" ? "value (%)" : "value (₹)"}
           required
-          hint={type === "percent" ? "1-100" : "e.g. 200 for ₹200 off"}
+          hint={type === "percent" ? "Whole number, 1-100" : "e.g. 200 for ₹200 off"}
+          error={discount.error}
         >
           <TextInput
             inputMode="decimal"
@@ -159,6 +135,7 @@ export function CouponEditView({ coupon }: { coupon: Coupon }) {
         <Field
           label="Minimum order (₹)"
           hint="Order subtotal required to redeem. Leave blank for none."
+          error={minOrderPaise === null ? RUPEE_INPUT_ERROR : undefined}
         >
           <TextInput
             inputMode="decimal"
@@ -169,7 +146,7 @@ export function CouponEditView({ coupon }: { coupon: Coupon }) {
         </Field>
         <Field
           label="Starts on"
-          hint="Optional — coupon can't be redeemed before this date."
+          hint="Optional — works from the start of this day."
         >
           <TextInput
             type="date"
@@ -180,8 +157,8 @@ export function CouponEditView({ coupon }: { coupon: Coupon }) {
         </Field>
         <Field
           label="Expires on"
-          hint="Optional — coupon becomes invalid after this date."
-          error={!rangeValid ? "Must be after the start date" : undefined}
+          hint="Optional — works until the end of this day."
+          error={!rangeValid ? "Must be on or after the start date" : undefined}
         >
           <TextInput
             type="date"

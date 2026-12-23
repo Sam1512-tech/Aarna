@@ -8,6 +8,7 @@ import { OtpInput, SubmitButton } from "@/components/storefront/login-otp-view";
 import { sendPhoneLoginOtp, verifyPhoneLoginOtp } from "@/lib/actions/phone-auth";
 import { sendEmailCodeForPhone, verifyEmailAndLinkPhone } from "@/lib/actions/phone-email-link";
 import { PHONE_OTP_LENGTH, normalizeIndianMobile } from "@/lib/auth/phone-format";
+import { useCartCount } from "@/store/cart-count";
 
 /**
  * phone  → type the mobile number
@@ -19,6 +20,8 @@ import { PHONE_OTP_LENGTH, normalizeIndianMobile } from "@/lib/auth/phone-format
 type Step = "phone" | "otp" | "email" | "emailOtp";
 
 const RESEND_SECONDS = 30;
+/** Emails: Supabase mails one address at most once a minute, so an earlier resend sends nothing. */
+const EMAIL_RESEND_SECONDS = 60;
 const EMPTY_CODE = () => Array<string>(PHONE_OTP_LENGTH).fill("");
 
 interface PhoneSignInProps {
@@ -139,6 +142,7 @@ export function PhoneSignIn({ nextPath, mode = "signin" }: PhoneSignInProps) {
         return;
       }
       // Signed in — keep the cart and continue (or wherever ?next= says).
+      useCartCount.getState().invalidate();
       router.push(nextPath);
       router.refresh();
     } catch {
@@ -149,7 +153,7 @@ export function PhoneSignIn({ nextPath, mode = "signin" }: PhoneSignInProps) {
 
   async function handleResend() {
     if (resendCountdown > 0 || pending) return;
-    await requestCode();
+    if (await requestCode()) setOtp(EMPTY_CODE());
   }
 
   function changeNumber() {
@@ -177,7 +181,7 @@ export function PhoneSignIn({ nextPath, mode = "signin" }: PhoneSignInProps) {
         setError(result.message ?? "Couldn't send the code. Please try again.");
         return false;
       }
-      setResendCountdown(RESEND_SECONDS);
+      setResendCountdown(EMAIL_RESEND_SECONDS);
       return true;
     } catch {
       setError("Couldn't send the code. Please try again.");
@@ -198,7 +202,7 @@ export function PhoneSignIn({ nextPath, mode = "signin" }: PhoneSignInProps) {
 
   async function handleResendEmail() {
     if (resendCountdown > 0 || pending) return;
-    await requestEmailCode();
+    if (await requestEmailCode()) setEmailOtp(EMPTY_CODE());
   }
 
   async function handleVerifyEmail(e: React.FormEvent) {
@@ -224,6 +228,7 @@ export function PhoneSignIn({ nextPath, mode = "signin" }: PhoneSignInProps) {
       }
       // Signed in. If the number couldn't be saved (an admin account, or a
       // hiccup), the profile page is where it can be added again.
+      useCartCount.getState().invalidate();
       router.push(result.linked === false ? "/account/profile" : nextPath);
       router.refresh();
     } catch {

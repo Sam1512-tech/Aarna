@@ -1,8 +1,9 @@
 import type { Metadata } from "next";
-import { AdminEmpty, AdminPageHeader } from "@/components/admin/admin-primitives";
+import { AdminEmpty, AdminLoadError, AdminPageHeader } from "@/components/admin/admin-primitives";
 import { AutoSubmitForm } from "@/components/admin/auto-submit-form";
 import { Pagination } from "@/components/admin/pagination";
 import { getAdminOrders } from "@/lib/actions/admin/orders";
+import { loadFailed } from "@/lib/admin/load";
 import { OrdersTable } from "./orders-table";
 
 export const metadata: Metadata = { title: "Admin · orders" };
@@ -54,9 +55,9 @@ export default async function AdminOrdersPage({
     search,
     page,
     pageSize: 30,
-  }).catch(() => ({ items: [], total: 0, page: 1, pageSize: 30 }));
+  }).catch(loadFailed("orders"));
 
-  const totalPages = Math.max(1, Math.ceil(result.total / result.pageSize));
+  const totalPages = result ? Math.max(1, Math.ceil(result.total / result.pageSize)) : 1;
 
   return (
     <div>
@@ -121,7 +122,9 @@ export default async function AdminOrdersPage({
       </AutoSubmitForm>
 
       <div className="mt-6">
-        {result.items.length === 0 ? (
+        {result === null ? (
+          <AdminLoadError what="orders" />
+        ) : result.items.length === 0 ? (
           <AdminEmpty
             title="No orders match"
             description="Try widening the filters or clearing the search."
@@ -132,7 +135,7 @@ export default async function AdminOrdersPage({
       </div>
 
       <Pagination
-        page={result.page}
+        page={page}
         totalPages={totalPages}
         basePath="/studio/orders"
         params={{ payment: paymentStatus, fulfillment: fulfillmentStatus, search }}

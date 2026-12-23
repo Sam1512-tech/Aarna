@@ -21,6 +21,15 @@ const {
   collectionProducts,
 } = schema;
 
+/**
+ * Sorts always end on the id: products that tie on price or date would otherwise
+ * come back in a different order each time, and repeat or go missing between
+ * pages.
+ */
+const newestFirst = [desc(products.createdAt), desc(products.id)];
+/** The order an admin arranged a collection in. */
+const collectionOrder = [asc(collectionProducts.sortOrder), ...newestFirst];
+
 export interface ProductFilters {
   category?: string;
   collection?: string;
@@ -78,14 +87,15 @@ async function attachCardImages(items: Product[]): Promise<CardProduct[]> {
 }
 
 /**
- * One default variant id per product (first in-stock in garment-size order,
- * falling back to the first variant if every size is out of stock). For
- * listing surfaces that quick-add without a full PDP size/color picker (e.g.
- * search results) — not meant for anywhere a customer should choose a size.
+ * One default variant per product (first in-stock in garment-size order,
+ * falling back to the first variant if every size is out of stock, which
+ * `inStock` then says). For listing surfaces that quick-add without a full PDP
+ * size/color picker (e.g. search results) — not meant for anywhere a customer
+ * should choose a size.
  */
 export async function getDefaultVariantsForProducts(
   productIds: string[],
-): Promise<Map<string, string>> {
+): Promise<Map<string, { id: string; inStock: boolean }>> {
   if (productIds.length === 0) return new Map();
 
   const rows = await db
@@ -109,11 +119,11 @@ export async function getDefaultVariantsForProducts(
     byProduct.get(row.productId)!.push(row);
   }
 
-  const result = new Map<string, string>();
+  const result = new Map<string, { id: string; inStock: boolean }>();
   for (const [productId, variants] of byProduct) {
     const sorted = sortBySize(variants);
     const pick = sorted.find((v) => v.stock > 0) ?? sorted[0];
-    if (pick) result.set(productId, pick.id);
+    if (pick) result.set(productId, { id: pick.id, inStock: pick.stock > 0 });
   }
   return result;
 }
@@ -150,7 +160,7 @@ export async function getCategories(): Promise<Category[]> {
     .select(PUBLIC_CATEGORY_COLUMNS)
     .from(categories)
     .where(eq(categories.isActive, true))
-    .orderBy(asc(categories.sortOrder));
+    .orderBy(asc(categories.sortOrder), asc(categories.createdAt), asc(categories.id));
 }
 
 // ── Collections ──────────────────────────────────────────────────────────────
@@ -160,7 +170,7 @@ export async function getCollections(): Promise<Collection[]> {
     .select()
     .from(collections)
     .where(eq(collections.isActive, true))
-    .orderBy(asc(collections.sortOrder));
+    .orderBy(asc(collections.sortOrder), asc(collections.createdAt), asc(collections.id));
 }
 
 export async function getCollectionBySlug(
@@ -207,7 +217,7 @@ export async function getHomepageFeaturedCollection(
         eq(products.status, "active"),
       ),
     )
-    .orderBy(desc(products.createdAt))
+    .orderBy(...collectionOrder)
     .limit(limit);
 
   return {
@@ -249,12 +259,13 @@ export async function getProducts(
     conditions.push(lte(products.basePrice, filters.maxPrice));
   }
 
-  const orderBy =
+  const byPrice =
     filters.sort === "price_asc"
       ? asc(products.basePrice)
       : filters.sort === "price_desc"
       ? desc(products.basePrice)
-      : desc(products.createdAt);
+      : null;
+  const orderBy = byPrice ? [byPrice, ...newestFirst] : newestFirst;
 
   const whereClause = and(...conditions);
 
@@ -278,7 +289,9 @@ export async function getProducts(
         .where(
           and(whereClause, eq(collectionProducts.collectionId, col[0].id)),
         )
-        .orderBy(orderBy)
+        // "Newest" is what a page sends when no sort was picked, so a collection
+        // answers it with the order the admin arranged.
+        .orderBy(...(byPrice ? orderBy : collectionOrder))
         .limit(pageSize)
         .offset(offset);
 
@@ -302,7 +315,7 @@ export async function getProducts(
     }
   }
 
-  const items = await query.orderBy(orderBy).limit(pageSize).offset(offset);
+  const items = await query.orderBy(...orderBy).limit(pageSize).offset(offset);
 
   const totalRows = await db
     .select({ count: sql<number>`count(*)::int` })
@@ -437,7 +450,7 @@ export async function getNewArrivals(
     .select()
     .from(products)
     .where(and(...conditions))
-    .orderBy(desc(products.createdAt))
+    .orderBy(...newestFirst)
     .limit(limit);
   return attachCardImages(items);
 }
@@ -465,7 +478,7 @@ export async function getRelatedProducts(
         ne(products.id, productId),
       ),
     )
-    .orderBy(desc(products.createdAt))
+    .orderBy(...newestFirst)
     .limit(limit);
   return attachCardImages(items);
 }

@@ -77,8 +77,8 @@ export function ReturnRejectPicker({
               Reject this request
             </h2>
             <p className="mt-1 text-xs leading-5 text-charcoal/60">
-              The customer sees the reason on their account. They can reply and
-              re-submit with better evidence.
+              The customer sees the reason on their account and on WhatsApp.
+              This is final: they can&apos;t raise another request for this item.
             </p>
           </div>
         </div>
@@ -127,7 +127,7 @@ export function ReturnRejectPicker({
                 rows={3}
                 maxLength={400}
                 className="mt-2 block w-full resize-none rounded-xl border border-cocoa/20 bg-cream px-4 py-3 text-base leading-6 text-charcoal outline-none transition duration-500 placeholder:text-charcoal/40 focus:border-cocoa"
-                placeholder="Explain why so the customer can respond or re-submit."
+                placeholder="Explain why, so the customer isn't left guessing."
               />
             </div>
           ) : null}

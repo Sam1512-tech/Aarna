@@ -1,9 +1,11 @@
 import type { Metadata } from "next";
-import { redirect } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { CartCountSync } from "@/components/storefront/cart-count-sync";
 import { OrderConfirmationView } from "@/components/storefront/order-confirmation-view";
 import { getMyOrderDetail } from "@/lib/actions/account";
+import { getCurrentCustomer } from "@/lib/actions/auth";
 import { getCart } from "@/lib/actions/cart";
+import { mayStillBePaid } from "@/lib/checkout/abandoned-checkouts";
 import type { AddressInput } from "@/lib/types";
 
 export const metadata: Metadata = {
@@ -18,21 +20,30 @@ export default async function OrderConfirmationPage({
 }) {
   const { orderNumber } = await params;
 
-  // Try to load full order detail. Requires auth (the action throws otherwise);
-  // guest checkouts will land in the catch and see the minimal confirmation —
-  // their full details arrive by email regardless.
-  let order: Awaited<ReturnType<typeof getMyOrderDetail>> | null = null;
-  try {
-    order = await getMyOrderDetail(orderNumber);
-  } catch {
-    order = null;
+  // Every order belongs to an account, so only its owner has anything to see.
+  const customer = await getCurrentCustomer().catch(() => undefined);
+  if (customer === null) {
+    redirect(`/login?next=${encodeURIComponent(`/order-confirmation/${orderNumber}`)}`);
   }
 
-  // If the order exists and payment definitively failed, route to the failure
-  // page. Pending is treated as success here — we just landed from Razorpay
-  // returning OK, and the webhook will flip it within a few seconds.
-  if (order && order.paymentStatus === "failed") {
-    redirect(`/payment-failed?order=${encodeURIComponent(orderNumber)}`);
+  // `null` = this customer has no such order; `undefined` = couldn't be loaded
+  // just now, which must not read as either "placed" or "not found".
+  const order = await getMyOrderDetail(orderNumber).catch((err) => {
+    console.error(`[order-confirmation] couldn't load ${orderNumber}:`, err);
+    return undefined;
+  });
+  if (order === null) notFound();
+
+  // Our own status can say "failed" while the money is on its way: the hold ran
+  // out during a slow payment and the confirmation hasn't reached us yet. Ask
+  // Razorpay before telling someone who has just paid that they haven't.
+  let paymentStatus = order?.paymentStatus ?? null;
+  if (paymentStatus === "failed") {
+    if (order?.razorpayOrderId && (await mayStillBePaid(order.razorpayOrderId))) {
+      paymentStatus = "pending";
+    } else {
+      redirect(`/payment-failed?order=${encodeURIComponent(orderNumber)}`);
+    }
   }
 
   const shipping = (order?.shippingAddress as AddressInput | undefined) ?? null;
@@ -49,7 +60,7 @@ export default async function OrderConfirmationPage({
         orderNumber={orderNumber}
         shipping={shipping}
         hasDetail={Boolean(order)}
-        paymentStatus={order?.paymentStatus ?? null}
+        paymentStatus={paymentStatus}
         paymentMethod={order?.paymentMethod ?? null}
         codFee={order?.codFee}
       />

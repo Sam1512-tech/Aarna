@@ -15,9 +15,13 @@ import {
 } from "react";
 import { sendEmailOtp, verifyEmailOtp } from "@/lib/actions/auth";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
+import { useCartCount } from "@/store/cart-count";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const OTP_LENGTH = 6;
+const EMPTY_CODE = () => Array<string>(OTP_LENGTH).fill("");
+/** Supabase mails one address at most once a minute, so an earlier resend sends nothing. */
+const RESEND_SECONDS = 60;
 
 type Step = "email" | "otp";
 
@@ -34,13 +38,13 @@ export function LoginOtpView({ nextPath, initialEmail }: LoginOtpViewProps) {
   const router = useRouter();
   const [step, setStep] = useState<Step>(initialEmail ? "otp" : "email");
   const [email, setEmail] = useState(initialEmail ?? "");
-  const [otp, setOtp] = useState<string[]>(Array(OTP_LENGTH).fill(""));
+  const [otp, setOtp] = useState<string[]>(EMPTY_CODE);
   const [error, setError] = useState<string | null>(null);
   // The email has no account — offer "Create an account" (this page only signs in).
   const [noAccount, setNoAccount] = useState(false);
   const [pending, setPending] = useState(false);
   const [resending, setResending] = useState(false);
-  const [resendCountdown, setResendCountdown] = useState(initialEmail ? 30 : 0);
+  const [resendCountdown, setResendCountdown] = useState(initialEmail ? RESEND_SECONDS : 0);
 
   const emailIsValid = EMAIL_REGEX.test(email);
   const otpJoined = otp.join("");
@@ -71,8 +75,9 @@ export function LoginOtpView({ nextPath, initialEmail }: LoginOtpViewProps) {
         if (result.code === "no_account") setNoAccount(true);
         return;
       }
+      setOtp(EMPTY_CODE());
       setStep("otp");
-      setResendCountdown(30);
+      setResendCountdown(RESEND_SECONDS);
     } catch {
       setError("Couldn't send code. Please try again.");
     } finally {
@@ -82,17 +87,19 @@ export function LoginOtpView({ nextPath, initialEmail }: LoginOtpViewProps) {
 
   async function handleVerifyOtp(e: React.FormEvent) {
     e.preventDefault();
-    if (!otpIsValid) return;
+    if (!otpIsValid || pending) return;
     setError(null);
     setPending(true);
     try {
       const result = await verifyEmailOtp({ email, code: otpJoined });
       if (!result.ok) {
         setError(result.message ?? "That code didn't work. Please try again.");
+        setOtp(EMPTY_CODE());
         setPending(false);
         return;
       }
       // Preserve cart and continue directly to checkout (or wherever ?next=).
+      useCartCount.getState().invalidate();
       router.push(nextPath);
     } catch {
       setError("That code didn't work. Please try again.");
@@ -116,7 +123,10 @@ export function LoginOtpView({ nextPath, initialEmail }: LoginOtpViewProps) {
         setError(result.message ?? "Couldn't send code. Please try again.");
         return;
       }
-      setResendCountdown(30);
+      setOtp(EMPTY_CODE());
+      setResendCountdown(RESEND_SECONDS);
+    } catch {
+      setError("Couldn't send code. Please try again.");
     } finally {
       setPending(false);
       setResending(false);
@@ -125,7 +135,7 @@ export function LoginOtpView({ nextPath, initialEmail }: LoginOtpViewProps) {
 
   function changeEmail() {
     setStep("email");
-    setOtp(Array(OTP_LENGTH).fill(""));
+    setOtp(EMPTY_CODE());
     setError(null);
   }
 
@@ -271,12 +281,14 @@ export function LoginOtpView({ nextPath, initialEmail }: LoginOtpViewProps) {
                 value={otp}
                 onChange={setOtp}
                 onComplete={() => {
-                  // Auto-submit when the user pastes/types all 6 digits.
-                  if (!pending) {
-                    document
-                      .getElementById("otp-form-submit")
-                      ?.click();
-                  }
+                  // Auto-submit when all 6 digits are in — but only after React
+                  // has re-rendered with the last one. Clicking straight away
+                  // submitted the digits from BEFORE this change: correcting one
+                  // digit of a wrong code sent the wrong code again. (While a
+                  // request is in flight the button is disabled and ignores it.)
+                  window.setTimeout(() => {
+                    document.getElementById("otp-form-submit")?.click();
+                  }, 0);
                 }}
               />
             </div>
@@ -387,6 +399,30 @@ interface OtpInputProps {
 export function OtpInput({ value, onChange, onComplete }: OtpInputProps) {
   const refs = useRef<Array<HTMLInputElement | null>>([]);
 
+  // Whenever the code is cleared (a wrong one, a resend) start again from the
+  // first box; the cursor used to stay in the last.
+  const isEmpty = value.every((d) => d === "");
+  useEffect(() => {
+    if (isEmpty) refs.current[0]?.focus();
+  }, [isEmpty]);
+
+  /** Puts a whole code (or the start of one) into the boxes, from the first. */
+  function fill(digits: string) {
+    const next = EMPTY_CODE().map((_, i) => digits[i] ?? "");
+    onChange(next);
+    refs.current[Math.min(digits.length, OTP_LENGTH - 1)]?.focus();
+    if (digits.length === OTP_LENGTH) onComplete?.();
+  }
+
+  function handleInput(raw: string, i: number) {
+    const digits = raw.replace(/\D/g, "");
+    // A phone's "fill in the code" suggestion puts all six digits into one box.
+    if (digits.length > 2) return fill(digits.slice(-OTP_LENGTH));
+    // Typed over a box that already had a digit: keep the new one, whichever
+    // side of the old one the cursor was on.
+    setDigit(i, digits.length === 2 && digits[1] === value[i] ? digits[0] : digits.slice(-1));
+  }
+
   function setDigit(i: number, digit: string) {
     const next = [...value];
     next[i] = digit;
@@ -416,12 +452,7 @@ export function OtpInput({ value, onChange, onComplete }: OtpInputProps) {
       .slice(0, OTP_LENGTH);
     if (!pasted) return;
     e.preventDefault();
-    const next = Array(OTP_LENGTH).fill("");
-    for (let i = 0; i < pasted.length; i++) next[i] = pasted[i];
-    onChange(next);
-    const focusIdx = Math.min(pasted.length, OTP_LENGTH - 1);
-    refs.current[focusIdx]?.focus();
-    if (pasted.length === OTP_LENGTH) onComplete?.();
+    fill(pasted);
   }
 
   return (
@@ -433,12 +464,9 @@ export function OtpInput({ value, onChange, onComplete }: OtpInputProps) {
             refs.current[i] = el;
           }}
           value={digit}
-          onChange={(e) => {
-            const v = e.target.value.replace(/\D/g, "").slice(-1);
-            setDigit(i, v);
-          }}
+          onChange={(e) => handleInput(e.target.value, i)}
           onKeyDown={(e) => handleKey(e, i)}
-          onPaste={i === 0 ? handlePaste : undefined}
+          onPaste={handlePaste}
           autoFocus={i === 0}
         />
       ))}
@@ -463,7 +491,6 @@ const OtpBox = forwardRef<HTMLInputElement, OtpBoxProps>(function OtpBox(
       type="text"
       inputMode="numeric"
       autoComplete="one-time-code"
-      maxLength={1}
       value={value}
       onChange={onChange}
       onKeyDown={onKeyDown}

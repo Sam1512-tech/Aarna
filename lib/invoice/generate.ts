@@ -5,14 +5,18 @@ import { InvoiceBatchDocument, InvoiceDocument, type InvoiceData } from "./templ
 
 export type { InvoiceData, InvoiceLineItem } from "./template";
 
+/** India is always 5½ hours ahead of UTC (no daylight saving). */
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+
 /**
  * Returns the current Indian financial year string, e.g. "26-27".
- * Financial year runs April–March.
+ * Financial year runs April–March, by the date in India — the server's clock
+ * runs on UTC, which stays on 31 March until 5:30 AM on 1 April here.
  */
-export function currentFinancialYear(): string {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = now.getMonth() + 1; // 1-based
+export function currentFinancialYear(now: Date = new Date()): string {
+  const india = new Date(now.getTime() + IST_OFFSET_MS);
+  const year = india.getUTCFullYear();
+  const month = india.getUTCMonth() + 1; // 1-based
   const startYear = month >= 4 ? year : year - 1;
   return `${String(startYear).slice(2)}-${String(startYear + 1).slice(2)}`;
 }

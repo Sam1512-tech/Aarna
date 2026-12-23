@@ -25,10 +25,13 @@ export interface RateLimitResult {
 export const RATE_LIMITS = {
   // Two limits stack on login/OTP: by-email (stops someone hammering one
   // victim's account) and by-IP (stops one attacker spraying many emails).
+  // The by-IP numbers here are roomy on purpose: Indian mobile networks put
+  // many customers behind one address, so a tight one locks out strangers who
+  // share it. The per-email and per-number limits do the real guarding.
   loginByEmail: { maxAttempts: 10, windowSeconds: 15 * 60, alertLabel: "Repeated failed logins for one account" },
-  loginByIp: { maxAttempts: 20, windowSeconds: 15 * 60, alertLabel: "Repeated login attempts from one connection" },
+  loginByIp: { maxAttempts: 40, windowSeconds: 15 * 60, alertLabel: "Repeated login attempts from one connection" },
   otpByEmail: { maxAttempts: 5, windowSeconds: 15 * 60, alertLabel: "Repeated OTP requests for one email" },
-  otpByIp: { maxAttempts: 10, windowSeconds: 15 * 60, alertLabel: "Repeated OTP requests from one connection" },
+  otpByIp: { maxAttempts: 30, windowSeconds: 15 * 60, alertLabel: "Repeated OTP requests from one connection" },
   // Separate from otpByEmail/otpByIp above: those throttle *requesting* a
   // new code, this throttles *guessing* the code once one's outstanding —
   // without this, an attacker who knows a target's email could brute-force
@@ -36,7 +39,7 @@ export const RATE_LIMITS = {
   // all, since sendEmailOtp's own limit only bounds how often a fresh code
   // can be requested.
   otpVerifyByEmail: { maxAttempts: 10, windowSeconds: 15 * 60, alertLabel: "Repeated OTP verification failures for one account" },
-  otpVerifyByIp: { maxAttempts: 20, windowSeconds: 15 * 60, alertLabel: "Repeated OTP verification attempts from one connection" },
+  otpVerifyByIp: { maxAttempts: 40, windowSeconds: 15 * 60, alertLabel: "Repeated OTP verification attempts from one connection" },
   // Raised 5 → 30 (2026-07-29): 5/hour genuinely blocked real customers —
   // Indian mobile carriers commonly put many distinct subscribers behind one
   // shared/CGNAT public IP, so "5 signups from one IP in an hour" is a normal
@@ -51,10 +54,11 @@ export const RATE_LIMITS = {
   // (the other "make the server send an email" actions). No alertLabel —
   // same lower-stakes reasoning as signupByIp: annoying, not account-takeover.
   resetRequestByEmail: { maxAttempts: 5, windowSeconds: 15 * 60 },
-  resetRequestByIp: { maxAttempts: 10, windowSeconds: 15 * 60 },
+  resetRequestByIp: { maxAttempts: 30, windowSeconds: 15 * 60 },
   confirmResendByEmail: { maxAttempts: 5, windowSeconds: 15 * 60 },
-  confirmResendByIp: { maxAttempts: 10, windowSeconds: 15 * 60 },
-  couponApplyByIp: { maxAttempts: 20, windowSeconds: 10 * 60 },
+  confirmResendByIp: { maxAttempts: 30, windowSeconds: 15 * 60 },
+  couponApplyByIp: { maxAttempts: 40, windowSeconds: 10 * 60 },
+  couponCheckoutByCustomer: { maxAttempts: 20, windowSeconds: 10 * 60 },
   // Mobile-number (SMS OTP) login. Every send costs real money and every
   // verify is a guess at someone's account, so these are tighter than the
   // email equivalents: per number (stops one victim being SMS-bombed or
@@ -67,10 +71,10 @@ export const RATE_LIMITS = {
   // abuse rather than something customers run into.
   phoneOtpSendByPhone: { maxAttempts: 5, windowSeconds: 15 * 60, alertLabel: "Repeated mobile-login code requests for one number" },
   phoneOtpSendByPhoneDaily: { maxAttempts: 10, windowSeconds: 24 * 60 * 60 },
-  phoneOtpSendByIp: { maxAttempts: 15, windowSeconds: 15 * 60, alertLabel: "Repeated mobile-login code requests from one connection" },
-  phoneOtpSendByIpDaily: { maxAttempts: 40, windowSeconds: 24 * 60 * 60 },
+  phoneOtpSendByIp: { maxAttempts: 30, windowSeconds: 15 * 60, alertLabel: "Repeated mobile-login code requests from one connection" },
+  phoneOtpSendByIpDaily: { maxAttempts: 100, windowSeconds: 24 * 60 * 60 },
   phoneOtpVerifyByPhone: { maxAttempts: 10, windowSeconds: 15 * 60, alertLabel: "Repeated mobile-login code failures for one number" },
-  phoneOtpVerifyByIp: { maxAttempts: 30, windowSeconds: 15 * 60, alertLabel: "Repeated mobile-login code attempts from one connection" },
+  phoneOtpVerifyByIp: { maxAttempts: 60, windowSeconds: 15 * 60, alertLabel: "Repeated mobile-login code attempts from one connection" },
   // Every mobile-login SMS the whole site sends in a day. Hitting this means
   // something is wrong (or being abused), so it stops sending and emails the
   // admins once; customers fall back to email or Google until the day rolls.

@@ -1,6 +1,5 @@
 "use client";
 
-import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 import { markOrderShippedManually } from "@/lib/actions/admin/orders";
 import { actionErrorMessage } from "@/lib/action-error";
@@ -13,9 +12,19 @@ import { actionErrorMessage } from "@/lib/action-error";
  * booking. Mirrors ShipExchangeManuallyTrigger's exact shape; unlike that
  * one, this doesn't touch stock — a forward order's stock was already
  * decremented at checkout, not at shipment time.
+ *
+ * The page it sits on keeps its own copy of the order, so it's told what was
+ * saved (`onRecorded`), or that its copy may be out of date (`onRefused`).
  */
-export function ShipOrderManuallyTrigger({ orderId }: { orderId: string }) {
-  const router = useRouter();
+export function ShipOrderManuallyTrigger({
+  orderId,
+  onRecorded,
+  onRefused,
+}: {
+  orderId: string;
+  onRecorded: (order: Awaited<ReturnType<typeof markOrderShippedManually>>) => void;
+  onRefused: () => void;
+}) {
   const [open, setOpen] = useState(false);
   const [carrier, setCarrier] = useState("");
   const [trackingReference, setTrackingReference] = useState("");
@@ -27,13 +36,15 @@ export function ShipOrderManuallyTrigger({ orderId }: { orderId: string }) {
     setError(null);
     startTransition(async () => {
       try {
-        await markOrderShippedManually(orderId, {
+        const updated = await markOrderShippedManually(orderId, {
           carrier,
           trackingReference: trackingReference.trim() || undefined,
         });
-        router.refresh();
+        onRecorded(updated);
       } catch (err) {
-        setError(actionErrorMessage(err, "Couldn't record the shipment"));
+        const reason = actionErrorMessage(err, "");
+        setError(reason || "Couldn't record the shipment");
+        if (reason) onRefused();
       }
     });
   }

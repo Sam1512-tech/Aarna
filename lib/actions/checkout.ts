@@ -2,32 +2,44 @@
 
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
-import { createRazorpayOrder } from "@/lib/razorpay";
+import { createRazorpayOrder, razorpayApiErrorDetail } from "@/lib/razorpay";
 import { checkServiceability } from "@/lib/delhivery";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-import { getCart, applyCoupon } from "@/lib/actions/cart";
+import { getCart } from "@/lib/actions/cart";
+import { priceCoupon } from "@/lib/cart/coupon";
+import { checkRateLimit, RATE_LIMITS } from "@/lib/security/rate-limit";
 import {
   buildInvoiceData,
   ensureInvoiceSequence,
   getOrderById,
   releaseExpiredCheckoutHolds,
+  releaseOrderHold,
 } from "@/lib/db/queries/orders";
 import {
   currentFinancialYear,
   generateInvoicePdf,
   invoiceSequenceName,
 } from "@/lib/invoice/generate";
+import { inLockOrder } from "@/lib/db/queries/inventory";
+import { saveWhatsAppChoice } from "@/lib/db/queries/whatsapp-preference";
 import { sendEmail } from "@/lib/resend";
 import { notifyWhatsApp, firstNameFromAddress, rupees } from "@/lib/whatsapp/notify";
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
 import type { AddressInput, CheckoutSummary } from "@/lib/types";
 import { ActionError } from "@/lib/action-error";
+import { findCustomerForAuthUser } from "@/lib/db/queries/customer-lookup";
 import { isValidGstin, normalizeGstin } from "@/lib/gst";
-import { shippingAddressSchema } from "@/lib/checkout/address-schema";
+import { shippingAddressSchema, withNormalizedPhone } from "@/lib/checkout/address-schema";
 import { COD_CONVENIENCE_FEE_PAISE } from "@/lib/checkout/cod";
 import { fetchIndiaPostal } from "@/lib/checkout/india-postal";
+import { releaseAbandonedCheckouts } from "@/lib/checkout/abandoned-checkouts";
+import { maybeHeldForYou, PAYMENT_MAY_STILL_ARRIVE } from "@/lib/checkout/messages";
 
-const { customers, orders, orderItems, productVariants, inventoryMovements, carts, cartItems } = schema;
+const { orders, orderItems, products, productVariants, inventoryMovements, carts, cartItems } =
+  schema;
+
+const BAG_CHANGED =
+  "Your bag, a price or your coupon changed while you were checking out. Please check the new total and try again.";
 
 export interface CheckoutInitInput {
   email: string;
@@ -39,6 +51,10 @@ export interface CheckoutInitInput {
   /** Buyer's GSTIN, optional — only set for a business/GST invoice. */
   gstNumber?: string;
   paymentMethod: "prepaid" | "cod";
+  /** The total (in paise) on the button the customer pressed. */
+  expectedTotal?: number;
+  /** They were told an earlier payment may still go through, and went on. */
+  orderAnyway?: boolean;
 }
 
 export interface RazorpayOrderHandle {
@@ -74,12 +90,10 @@ async function requireCheckoutCustomer(): Promise<{
   const supabase = await createSupabaseServerClient();
   const { data } = await supabase.auth.getUser();
   if (data.user) {
-    const c = await db
-      .select({ id: customers.id, email: customers.email })
-      .from(customers)
-      .where(eq(customers.id, data.user.id))
-      .limit(1);
-    if (c[0]) return c[0];
+    // Same lookup as getCurrentCustomer — by id, or by the same confirmed
+    // email for a row whose id was never this auth user's.
+    const c = await findCustomerForAuthUser(data.user);
+    if (c) return { id: c.id, email: c.email };
   }
   throw new ActionError("Please sign in to place your order");
 }
@@ -90,12 +104,19 @@ export async function initCheckout(
   input: CheckoutInitInput,
 ): Promise<CheckoutInitResult> {
   // 0. Release any expired checkout holds first, so their stock is available
-  // again before this checkout's own stock check/reservation below (see
-  // releaseExpiredCheckoutHolds — this is what stands in for a frequent
-  // cron, which Vercel's Hobby plan doesn't allow).
-  await releaseExpiredCheckoutHolds();
+  // again before this checkout's own stock check/reservation below. Someone
+  // else's abandoned order must never stop this person from ordering.
+  await releaseExpiredCheckoutHolds().catch((err) => {
+    console.error("[checkout] releasing expired holds failed:", err);
+  });
 
-  // 1. Get and validate cart
+  // 1. Must be signed in; the order is always tied to the account so it shows up
+  // in the dashboard (returns/exchanges).
+  const customer = await requireCheckoutCustomer();
+  const customerId = customer.id;
+  const orderEmail = customer.email || input.email;
+
+  // 1a. Get and validate cart
   const cart = await getCart();
   if (cart.lines.length === 0) throw new ActionError("Cart is empty");
 
@@ -131,7 +152,8 @@ export async function initCheckout(
   // API must never block a real checkout. "not_found" (the API positively
   // confirms the pincode doesn't exist) does still block, same as the
   // client's own hard-block for that case.
-  let shippingAddress = input.shippingAddress;
+  // The phone is stored as the bare 10 digits however the customer typed it.
+  let shippingAddress = withNormalizedPhone(input.shippingAddress);
   const postal = await fetchIndiaPostal(shippingAddress.pincode);
   if (postal.status === "not_found") {
     throw new ActionError("That pincode doesn't appear to be valid — please check your address");
@@ -157,10 +179,25 @@ export async function initCheckout(
   let discount = 0;
   let couponCode: string | null = null;
   if (input.couponCode) {
-    const result = await applyCoupon(input.couponCode);
-    if (!result.ok) throw new ActionError(result.message);
-    discount = result.discount;
-    couponCode = input.couponCode.trim().toUpperCase();
+    // Limited per account, not per connection: this is someone placing an order.
+    const { allowed } = await checkRateLimit(
+      `coupon-checkout:customer:${customerId}`,
+      RATE_LIMITS.couponCheckoutByCustomer,
+    );
+    if (!allowed) {
+      throw new ActionError(
+        "Too many attempts with a coupon — please wait a few minutes and try again.",
+      );
+    }
+    // Priced on the bag read above, which is the one that gets sold.
+    const priced = await priceCoupon({
+      code: input.couponCode,
+      subtotal: cart.subtotal,
+      customerId,
+    });
+    if (!priced.ok) throw new ActionError(priced.message);
+    discount = priced.discount;
+    couponCode = priced.code;
   }
 
   // 2b. GST number — optional, but if provided it must be a real GSTIN.
@@ -184,11 +221,21 @@ export async function initCheckout(
 
   if (total <= 0) throw new ActionError("Invalid order total");
 
-  // 4. Resolve customer — must be signed in; the order is always tied to the
-  // account email so it shows up in the dashboard (returns/exchanges).
-  const customer = await requireCheckoutCustomer();
-  const customerId = customer.id;
-  const orderEmail = customer.email || input.email;
+  // Never sell at a total the customer didn't see. A Cash on Delivery order is
+  // placed the moment the button is pressed, so without this a bag changed in
+  // another tab, or a price edited since the page loaded, went through unseen.
+  // (Not sent by a page opened before this existed — hence the undefined check.)
+  if (input.expectedTotal !== undefined && input.expectedTotal !== total) {
+    throw new ActionError(BAG_CHANGED);
+  }
+
+  // 4. Trying again after closing the payment window (or the whole tab): the
+  // pieces the first try set aside are theirs to buy — without this, the last
+  // piece in stock would read "sold out" to the very person holding it.
+  // Unless that first payment may still go through: then they'd be paying twice,
+  // so they're told once and decide.
+  const { paymentUnderWay, stillHolding } = await releaseAbandonedCheckouts(customerId);
+  if (paymentUnderWay && !input.orderAnyway) throw new ActionError(PAYMENT_MAY_STILL_ARRIVE);
 
   // 5. Generate order number. Postgres sequences are never transactional —
   // a nextval() is never rolled back even if the reservation below fails —
@@ -217,8 +264,8 @@ export async function initCheckout(
   // checkouts for the last unit of a variant could both pass a plain
   // read-only check (the old behavior) and both go on to pay for the same
   // physical item. If this order never completes payment, the reservation
-  // is released by markOrderPaymentFailed (declined payment) or
-  // releaseExpiredCheckoutHolds (abandoned checkout, no webhook at all).
+  // is released by releaseMyCheckoutHold (payment window closed),
+  // releaseAbandonedCheckouts (trying again) or releaseExpiredCheckoutHolds.
   const orderId = await db.transaction(async (tx) => {
     // COD-only: close the double-submit race a prepaid checkout doesn't
     // have. A duplicate prepaid submit only ever produces a second harmless
@@ -246,34 +293,59 @@ export async function initCheckout(
         .from(carts)
         .where(eq(carts.customerId, customerId))
         .limit(1);
-      const freshCount = freshCart
+      const freshItems = freshCart
         ? await tx
-            .select({ id: cartItems.id })
+            .select({ variantId: cartItems.variantId, quantity: cartItems.quantity })
             .from(cartItems)
             .where(eq(cartItems.cartId, freshCart.id))
-            .limit(1)
         : [];
-      if (freshCount.length === 0) {
+      if (freshItems.length === 0) {
         throw new ActionError("Cart is empty");
+      }
+      const wanted = new Map(cart.lines.map((line) => [line.variantId, line.quantity]));
+      if (
+        freshItems.length !== wanted.size ||
+        freshItems.some((item) => wanted.get(item.variantId) !== item.quantity)
+      ) {
+        throw new ActionError(BAG_CHANGED);
+      }
+
+      // The coupon's limits, asked again now that no other COD order using it
+      // can be placed until this one is finished.
+      if (couponCode) {
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext(${`coupon:${couponCode}`}))`,
+        );
+        const again = await priceCoupon(
+          { code: couponCode, subtotal: cart.subtotal, customerId },
+          tx,
+        );
+        if (!again.ok) throw new ActionError(again.message);
+        if (again.discount !== discount) throw new ActionError(BAG_CHANGED);
       }
     }
 
     const skuByVariantId = new Map<string, string>();
 
-    for (const line of cart.lines) {
+    for (const line of inLockOrder(cart.lines)) {
       const [variant] = await tx
         .select({
           sku: productVariants.sku,
           stock: productVariants.stock,
           isActive: productVariants.isActive,
+          productStatus: products.status,
         })
         .from(productVariants)
+        .innerJoin(products, eq(products.id, productVariants.productId))
         .where(eq(productVariants.id, line.variantId))
-        .for("update");
+        .for("update", { of: productVariants });
 
       if (!variant) throw new ActionError(`Variant ${line.variantId} not found`);
-      if (!variant.isActive) {
+      if (!variant.isActive || variant.productStatus !== "active") {
         throw new ActionError(`"${line.productTitle}" is no longer available`);
+      }
+      if (variant.stock < line.quantity && stillHolding) {
+        throw new ActionError(maybeHeldForYou(line.productTitle));
       }
       if (variant.stock < line.quantity) {
         // Distinguish "gone entirely" from "not enough for the quantity you
@@ -342,6 +414,9 @@ export async function initCheckout(
       })
       .returning({ id: orders.id });
 
+    // The tick box here and the switch on the profile are the same setting.
+    await saveWhatsAppChoice(tx, customerId, input.whatsappOptIn);
+
     // Snapshot cart items into order_items (SKU pulled from skuByVariantId)
     await tx.insert(orderItems).values(
       cart.lines.map((line) => ({
@@ -404,22 +479,16 @@ export async function initCheckout(
     // Everything below mirrors the payment.captured webhook's own
     // invoice/email/WhatsApp side effects, since nothing else will ever fire
     // them for a COD order (there's no webhook to defer to).
-    const order = await getOrderById(orderId);
-    if (!order || !order.invoiceNumber) {
-      // Should be unreachable — the transaction above always sets both for
-      // a COD order — but if it somehow happens, fail loudly rather than
-      // silently skipping the customer's confirmation.
-      throw new ActionError("Something went wrong placing your order — please contact support");
-    }
-
-    // Cart already cleared inside the stock-reservation transaction above
-    // (deliberately, not via the post-transaction clearPurchasedCartItems
-    // prepaid relies on — see that transaction's own comment for why).
-
-    // Never let a PDF/email hiccup break checkout itself — the order is
-    // already real and paid-for-later at this point, same "alert an admin,
-    // keep going" rule the payment.captured webhook follows for prepaid.
+    //
+    // Nothing below may fail the checkout: the order is real and the bag is
+    // already empty (cleared inside that transaction), so an error here would
+    // tell the customer it wasn't placed, and they'd order it all again. An
+    // admin is told instead, same rule as the webhook.
+    let order: Awaited<ReturnType<typeof getOrderById>> = null;
     try {
+      order = await getOrderById(orderId);
+      if (!order?.invoiceNumber) throw new Error("the order couldn't be read back");
+
       const invoiceData = buildInvoiceData(order, order.invoiceNumber);
       const pdfBuffer = await generateInvoicePdf(invoiceData);
       const pdfFilename = `${order.invoiceNumber.replace(/\//g, "-")}.pdf`;
@@ -435,22 +504,18 @@ export async function initCheckout(
       console.error("[checkout] COD invoice generation/email failed:", err);
       await alertAdminSuspiciousActivity({
         event: "COD order confirmation email failed to send",
-        detail: `Order ${order.orderNumber} (${order.invoiceNumber}) was placed as Cash on Delivery, but the invoice PDF/confirmation email failed: ${err instanceof Error ? err.message : String(err)}. Use "Resend confirmation email" on /studio/orders/${order.orderNumber} once the underlying issue is fixed.`,
+        detail: `Order ${orderNumber} was placed as Cash on Delivery, but the invoice PDF/confirmation email failed: ${err instanceof Error ? err.message : String(err)}. Use "Resend confirmation email" on /studio/orders/${orderNumber} once the underlying issue is fixed.`,
       }).catch((alertErr) => {
         console.error("[checkout] COD failure alert itself failed:", alertErr);
       });
     }
 
     await notifyWhatsApp({
-      orderId: order.id,
-      phone: order.phone,
-      whatsappOptIn: order.whatsappOptIn,
+      orderId,
+      phone: shippingAddress.phone,
+      whatsappOptIn: input.whatsappOptIn,
       templateKey: "order_placed",
-      bodyValues: [
-        firstNameFromAddress(order.shippingAddress),
-        order.orderNumber,
-        rupees(order.total),
-      ],
+      bodyValues: [firstNameFromAddress(shippingAddress), orderNumber, rupees(total)],
     });
 
     return { paymentMethod: "cod", orderNumber, summary };
@@ -465,6 +530,15 @@ export async function initCheckout(
       order_number: orderNumber,
       email: orderEmail,
     },
+  }).catch(async (err) => {
+    // No payment window can open, so don't leave the pieces set aside.
+    console.error("[checkout] couldn't create the Razorpay order:", razorpayApiErrorDetail(err) ?? err);
+    await releaseOrderHold(orderId).catch((releaseErr) => {
+      console.error("[checkout] couldn't release the hold:", releaseErr);
+    });
+    throw new ActionError(
+      "We couldn't open the payment page just now. You haven't been charged — please try again in a minute.",
+    );
   });
 
   // 8. Save razorpay_order_id on internal order
@@ -482,6 +556,26 @@ export async function initCheckout(
   };
 
   return { paymentMethod: "prepaid", razorpay, orderNumber, summary };
+}
+
+/**
+ * The customer closed the payment window: put that order's pieces back on sale
+ * now instead of in CHECKOUT_HOLD_MINUTES. Only ever touches the signed-in
+ * customer's own unpaid order, and leaves it alone if a payment is still under
+ * way, which it reports so the page doesn't call it cancelled. Best-effort: it
+ * never throws, since the page has nothing to do about it.
+ */
+export async function releaseMyCheckoutHold(
+  orderNumber: string,
+): Promise<{ paymentUnderWay: boolean }> {
+  try {
+    const customer = await requireCheckoutCustomer();
+    const { paymentUnderWay } = await releaseAbandonedCheckouts(customer.id, String(orderNumber));
+    return { paymentUnderWay };
+  } catch (err) {
+    console.error("[checkout] releasing the hold failed:", err);
+    return { paymentUnderWay: false };
+  }
 }
 
 // Bengaluru (560xxx) ships noticeably faster than the rest of India — the

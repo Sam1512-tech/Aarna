@@ -9,10 +9,8 @@ import {
   getReturnShippingFeeForRefund,
   incrementCouponUsage,
   markOrderPaid,
-  markOrderPaymentFailed,
   recordRefund,
 } from "@/lib/db/queries/orders";
-import { applyStockMovement } from "@/lib/db/queries/inventory";
 import { sendEmail } from "@/lib/resend";
 import { notifyWhatsApp, firstNameFromAddress, rupees } from "@/lib/whatsapp/notify";
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
@@ -49,26 +47,10 @@ export async function POST(req: Request) {
       // UPDATE below; only its winner runs the paid-order side effects.
       if (order.paymentStatus === "paid") break;
 
-      // Stock for this order was already reserved atomically at checkout
-      // (see initCheckout) — normally there's nothing left to do here. Two
-      // cases still need a decrement now:
-      //  - stockReserved is false: this order predates the reservation
-      //    logic entirely (created right around deploy, under the old
-      //    checkout that only checked stock without reserving it) — nothing
-      //    was ever decremented for it, regardless of paymentStatus.
-      //  - the reservation existed but was already given back — this
-      //    capture arrived so late that releaseExpiredCheckoutHolds or an
-      //    earlier payment.failed already released it (paymentStatus was
-      //    "failed" right before this transitioned to "paid").
-      // This decision is made INSIDE markOrderPaid's own locked transaction,
-      // not from `order` read above — that read can be stale by the time
-      // markOrderPaid actually runs (a release can land in between), and a
-      // decision made from a stale snapshot could conclude stock is still
-      // reserved when it was just given back, silently overselling a unit
-      // with nothing to catch it. See markOrderPaid's own comment.
+      // Also takes the pieces out of stock again if their hold had ended.
       const paidResult = await markOrderPaid(order.id, payment.id);
       if (!paidResult.won) break;
-      const { invoiceNumber, needsStockDecrement: needsStockDecrementNow } = paidResult;
+      const { invoiceNumber, missingPieces } = paidResult;
 
       // Coupon usage is spent here — at confirmed payment, not order
       // creation — and atomically bounded by its own usage limit. Never
@@ -99,7 +81,7 @@ export async function POST(req: Request) {
           console.error("[razorpay webhook] coupon usage increment failed:", err);
         }
 
-        // Per-customer limit: applyCoupon's own pre-payment check only sees
+        // Per-customer limit: priceCoupon's pre-payment check only sees
         // ALREADY-PAID redemptions, so it's TOCTOU-racy against two
         // concurrent checkouts by the same customer — both can pass before
         // either finishes paying. Detected here, after the fact, same
@@ -129,20 +111,24 @@ export async function POST(req: Request) {
         }
       }
 
-      if (needsStockDecrementNow) {
-        await applyStockMovement(
-          order.orderItems.map((item) => ({
-            variantId: item.variantId,
-            quantity: item.quantity,
-          })),
-          -1,
-          "sale",
-          order.orderNumber,
-        ).catch((err) => {
-          console.error(
-            "[razorpay webhook] late-capture stock re-decrement failed:",
-            err,
-          );
+      // Someone else's order has taken the pieces in between. The payment stands
+      // either way, so a person has to sort it out: say so instead of letting
+      // two orders quietly share one piece.
+      if (missingPieces > 0) {
+        await alertAdminSuspiciousActivity({
+          event: "Paid order is short of stock",
+          detail: `Order ${order.orderNumber} was paid after its stock hold had ended, and ${missingPieces} piece${missingPieces === 1 ? "" : "s"} of it had gone to someone else's order by then. Look at /studio/inventory: if a piece is free again (the other customer may not have paid), take one off there and send this order (if you cancel it after that, add the piece back there too). Otherwise restock, or cancel and refund it: /studio/orders/${order.orderNumber}.`,
+        }).catch((err) => {
+          console.error("[razorpay webhook] stock alert failed:", err);
+        });
+      }
+
+      if (paidResult.wasCancelled) {
+        await alertAdminSuspiciousActivity({
+          event: "Payment received for a cancelled order",
+          detail: `Order ${order.orderNumber} was cancelled before it was paid, and the customer's payment has now come through. It is open again and the customer has been sent a confirmation. Either send it, or cancel it again and refund it in Razorpay: /studio/orders/${order.orderNumber}.`,
+        }).catch((err) => {
+          console.error("[razorpay webhook] cancelled-order alert failed:", err);
         });
       }
 
@@ -161,7 +147,8 @@ export async function POST(req: Request) {
       // confirmation with no automatic recovery — catch it, alert an admin
       // with a concrete recovery path, and keep the webhook response 200.
       try {
-        const invoiceData = buildInvoiceData(order, invoiceNumber);
+        // `order` was read before it was marked paid — print what is true now.
+        const invoiceData = buildInvoiceData({ ...order, paymentStatus: "paid" }, invoiceNumber);
         const pdfBuffer = await generateInvoicePdf(invoiceData);
         const pdfFilename = `${invoiceNumber.replace(/\//g, "-")}.pdf`;
 
@@ -219,16 +206,13 @@ export async function POST(req: Request) {
         payment.error_description,
       );
 
-      // Mark the order failed (no-op if it was already captured). We do NOT
-      // email the customer — Razorpay Checkout already surfaces the failure in
-      // real time, and payment-failed isn't one of Aarna's customer emails.
-      const marked = await markOrderPaymentFailed(payment.order_id);
-      if (!marked) {
-        console.warn(
-          "[razorpay webhook] payment.failed ignored (order not pending):",
-          payment.order_id,
-        );
-      }
+      // Nothing else on purpose: one declined try isn't the end of a checkout.
+      // Razorpay lets the customer try again in the same window, and giving up
+      // the order here put their piece back on sale while they were retrying —
+      // someone else could buy it and both would have paid for it. The hold ends
+      // when they close the window (releaseMyCheckoutHold), start again
+      // (initCheckout), or CHECKOUT_HOLD_MINUTES pass. No email either: the
+      // payment window has already told them.
       break;
     }
 
@@ -240,6 +224,7 @@ export async function POST(req: Request) {
         razorpayPaymentId: refund.payment_id,
         razorpayRefundId: refund.id,
         amountRefundedPaise: refund.amount,
+        returnId: refund.notes?.returnId,
       });
 
       if (!result) {

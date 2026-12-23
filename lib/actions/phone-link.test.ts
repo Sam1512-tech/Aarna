@@ -36,7 +36,7 @@ const h = vi.hoisted(() => {
     /** The signed-in Supabase user (null = signed out). */
     user: null as null | Record<string, unknown>,
     /** What getCurrentCustomer returns. */
-    customer: null as null | { id: string },
+    customer: null as null | { id: string; email?: string },
     admins: new Set<string>(),
     /** phone → the customer that has VERIFIED it. */
     verified: {} as Record<string, string>,
@@ -57,6 +57,8 @@ const h = vi.hoisted(() => {
       rateKeys: [] as string[],
       saved: [] as Array<{ customerId: string; phone: string }>,
       removed: [] as string[],
+      /** Every call to notifyPhoneMoved — `previous` is who the number was taken from (null = nobody). */
+      notified: [] as Array<{ previous: unknown; phone: string }>,
     },
   };
 });
@@ -99,18 +101,30 @@ vi.mock("@/lib/actions/auth", () => ({
   getCurrentCustomer: async () => h.state.customer,
 }));
 
+vi.mock("@/lib/auth/phone-moved", () => ({
+  notifyPhoneMoved: (previous: unknown, phone: string) => void h.calls.notified.push({ previous, phone }),
+}));
+
 vi.mock("@/lib/db/queries/phone-login", () => ({
   isAdminAccount: async (id: string) => h.state.admins.has(id),
-  saveVerifiedPhone: async (customerId: string, phone: string) => {
-    h.calls.order.push("save");
+  // Same contract as the real transaction: the code is used up and the number
+  // saved together, or neither. The number moves to the proving account, and an
+  // account holds one number.
+  redeemCodeAndSavePhone: async (codeId: string, customerId: string, phone: string) => {
+    h.calls.order.push("redeem");
+    const c = h.state.codes.find((x) => x.id === codeId);
+    if (!c || c.consumed || h.state.consumeRace) return "used" as const;
     if (h.state.dbError) throw h.state.dbError;
-    // Same contract as the real query: the number moves to the proving account,
-    // and an account holds one number.
+    c.consumed = true;
+    const before = h.state.verified[phone];
     for (const [p, owner] of Object.entries(h.state.verified)) {
       if (owner === customerId) delete h.state.verified[p];
     }
     h.state.verified[phone] = customerId;
     h.calls.saved.push({ customerId, phone });
+    return {
+      previous: before && before !== customerId ? { email: `${before}@example.com`, fullName: null } : null,
+    };
   },
   removeVerifiedPhone: async (customerId: string) => {
     h.calls.removed.push(customerId);
@@ -135,14 +149,6 @@ vi.mock("@/lib/db/queries/phone-login", () => ({
     if (!newest || newest.attempts >= h.state.maxAttempts) return null;
     newest.attempts += 1;
     return { id: newest.id, codeHash: newest.hash };
-  },
-  consumeLoginCode: async (id: string) => {
-    h.calls.order.push("consume");
-    if (h.state.consumeRace) return false;
-    const c = h.state.codes.find((x) => x.id === id);
-    if (!c || c.consumed) return false;
-    c.consumed = true;
-    return true;
   },
 }));
 
@@ -178,6 +184,7 @@ beforeEach(() => {
   h.calls.rateKeys = [];
   h.calls.saved = [];
   h.calls.removed = [];
+  h.calls.notified = [];
   errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
 });
 
@@ -237,6 +244,30 @@ describe("sendPhoneLinkOtp", () => {
 
   it("a session whose customer row doesn't match the auth user is treated as signed out", async () => {
     h.state.customer = { id: OTHER };
+    const r = await sendPhoneLinkOtp(PHONE);
+    expect(r).toMatchObject({ ok: false, code: "not_signed_in" });
+    expect(h.calls.sms).toEqual([]);
+  });
+
+  it("a row with a DIFFERENT id but the SAME confirmed email (an account whose record id was never its sign-in id) is signed in, but can't use mobile sign-in: told so plainly, no SMS sent, nothing saved", async () => {
+    h.state.customer = { id: OTHER, email: EMAIL };
+    const r = await sendPhoneLinkOtp(PHONE);
+    expect(r).toMatchObject({ ok: false, code: "unavailable", message: "Mobile sign-in isn't available for this account." });
+    expect(h.calls.sms).toEqual([]);
+    expect(h.calls.saved).toEqual([]);
+    expect(h.calls.order).not.toContain("issue");
+  });
+
+  it("…the same refusal applies to confirming a code and to removing a number", async () => {
+    h.state.customer = { id: OTHER, email: EMAIL };
+    expect(await verifyPhoneLinkOtp({ phone: PHONE, code: "123456" })).toMatchObject({ ok: false, code: "unavailable" });
+    expect(await removeLinkedPhone()).toMatchObject({ ok: false, code: "unavailable" });
+    expect(h.calls.saved).toEqual([]);
+    expect(h.calls.removed).toEqual([]);
+  });
+
+  it("…but a row with a different id AND a different email is someone else's: signed out", async () => {
+    h.state.customer = { id: OTHER, email: "someone.else@example.com" };
     const r = await sendPhoneLinkOtp(PHONE);
     expect(r).toMatchObject({ ok: false, code: "not_signed_in" });
     expect(h.calls.sms).toEqual([]);
@@ -451,6 +482,17 @@ describe("verifyPhoneLinkOtp", () => {
     expect(r).toMatchObject({ ok: true });
     expect(h.state.verified[PHONE]).toBe(ME);
     expect(h.calls.saved).toEqual([{ customerId: ME, phone: PHONE }]);
+    // ...and that account's owner is told.
+    expect(h.calls.notified).toEqual([{ previous: { email: `${OTHER}@example.com`, fullName: null }, phone: PHONE }]);
+  });
+
+  it("a wrong code moves nothing and emails nobody", async () => {
+    const code = await sendAndGetCode();
+    h.state.verified[PHONE] = OTHER;
+    const wrong = code === "000000" ? "111111" : "000000";
+    expect(await verifyPhoneLinkOtp({ phone: PHONE, code: wrong })).toMatchObject({ ok: false, code: "bad_code" });
+    expect(h.state.verified[PHONE]).toBe(OTHER);
+    expect(h.calls.notified).toEqual([]);
   });
 
   it("a database failure is logged WITHOUT the number it was carrying", async () => {
@@ -459,6 +501,15 @@ describe("verifyPhoneLinkOtp", () => {
     const r = await verifyPhoneLinkOtp({ phone: PHONE, code });
     expect(r).toMatchObject({ ok: false, code: "error" });
     expect(JSON.stringify(errorLog.mock.calls)).not.toContain(PHONE);
+  });
+
+  it("if saving fails, the same code still works on the next try", async () => {
+    const code = await sendAndGetCode();
+    h.state.dbError = new Error("connection dropped");
+    expect((await verifyPhoneLinkOtp({ phone: PHONE, code })).ok).toBe(false);
+    h.state.dbError = null;
+    expect((await verifyPhoneLinkOtp({ phone: PHONE, code })).ok).toBe(true);
+    expect(h.calls.saved).toEqual([{ customerId: ME, phone: PHONE }]);
   });
 });
 

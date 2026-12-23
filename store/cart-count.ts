@@ -17,6 +17,12 @@ interface CartCountState {
   hydrated: boolean;
   set: (count: number) => void;
   reset: () => void;
+  /**
+   * Forget the count, so the header asks the server again when it next appears.
+   * Call right after signing in: the guest bag has just been merged with the
+   * account's, and the number from before sign-in is no longer right.
+   */
+  invalidate: () => void;
 }
 
 export const useCartCount = create<CartCountState>((set) => ({
@@ -24,4 +30,5 @@ export const useCartCount = create<CartCountState>((set) => ({
   hydrated: false,
   set: (count) => set({ count: Math.max(0, count), hydrated: true }),
   reset: () => set({ count: 0, hydrated: true }),
+  invalidate: () => set({ hydrated: false }),
 }));

@@ -7,6 +7,7 @@ import {
   ReturnExchangeModal,
   type SubmittedRow,
 } from "@/components/storefront/return-exchange-modal";
+import { rejectionReasonText } from "@/lib/returns/messages";
 import { formatINR } from "@/lib/utils";
 
 export interface ReturnRow {
@@ -33,6 +34,12 @@ export interface ReturnRow {
   paymentMethod?: "prepaid" | "cod";
   /** Where a pending COD refund is headed — only set for a COD return. */
   refundUpiId?: string | null;
+  /** The next three explain a request that was turned down. Not needed on a
+   *  freshly submitted row. */
+  qcOutcome?: "pass" | "fail" | null;
+  rejectionReason?: string | null;
+  /** Only ever set when it was written for the customer (getMyReturns). */
+  adminNote?: string | null;
 }
 
 export interface EligibleItem {
@@ -43,13 +50,15 @@ export interface EligibleItem {
   productTitle: string;
   variantLabel: string | null;
   quantity: number;
-  lineTotal: number;
+  paidAmount: number;
   paymentMethod: "prepaid" | "cod";
 }
 
 interface AccountReturnsViewProps {
   returns: ReturnRow[];
   eligibleItems: EligibleItem[];
+  /** The list couldn't be read: say so rather than "No requests yet". */
+  loadFailed?: boolean;
 }
 
 type Tab = "all" | "returns" | "exchanges";
@@ -96,6 +105,13 @@ const RETURN_STEPS_COD = [
   "refund_pending",
   "refunded",
 ] as const satisfies readonly Step[];
+// A request that failed inspection with nothing to refund goes no further.
+const FAILED_STEPS = [
+  "requested",
+  "approved",
+  "picked",
+  "received",
+] as const satisfies readonly Step[];
 const EXCHANGE_STEPS = [
   "requested",
   "approved",
@@ -106,8 +122,16 @@ const EXCHANGE_STEPS = [
   "exchange_delivered",
 ] as const satisfies readonly Step[];
 
-function stepsFor(type: Type, paymentMethod?: "prepaid" | "cod"): readonly Step[] {
-  if (type === "exchange") return EXCHANGE_STEPS;
+function stepsFor(
+  type: Type,
+  paymentMethod: "prepaid" | "cod" | undefined,
+  failed: boolean,
+  refunding: boolean,
+): readonly Step[] {
+  if (failed && !refunding) return FAILED_STEPS;
+  // A failed exchange sends no replacement, so any money back follows the
+  // return's steps.
+  if (type === "exchange" && !failed) return EXCHANGE_STEPS;
   return paymentMethod === "cod" ? RETURN_STEPS_COD : RETURN_STEPS_PREPAID;
 }
 
@@ -138,12 +162,14 @@ function fmtDate(d: Date | string) {
     day: "numeric",
     month: "short",
     year: "numeric",
+    timeZone: "Asia/Kolkata",
   });
 }
 
 export function AccountReturnsView({
   returns: initialReturns,
   eligibleItems,
+  loadFailed = false,
 }: AccountReturnsViewProps) {
   const searchParams = useSearchParams();
   const router = useRouter();
@@ -221,7 +247,7 @@ export function AccountReturnsView({
       <div
         role="tablist"
         aria-label="Filter"
-        className="mt-5 flex gap-2 border-b border-cocoa/12"
+        className="mt-5 flex border-b border-cocoa/12 sm:gap-2"
       >
         <TabButton
           active={tab === "all"}
@@ -244,7 +270,11 @@ export function AccountReturnsView({
       </div>
 
       {filtered.length === 0 ? (
-        <EmptyState tab={tab} hasEligible={eligibleItems.length > 0} />
+        <EmptyState
+          tab={tab}
+          hasEligible={eligibleItems.length > 0}
+          loadFailed={loadFailed}
+        />
       ) : (
         <ul className="mt-6 space-y-4">
           {filtered.map((r) => (
@@ -263,16 +293,27 @@ export function AccountReturnsView({
   );
 }
 
-function EmptyState({ tab, hasEligible }: { tab: Tab; hasEligible: boolean }) {
-  const copy =
-    tab === "exchanges"
+function EmptyState({
+  tab,
+  hasEligible,
+  loadFailed,
+}: {
+  tab: Tab;
+  hasEligible: boolean;
+  loadFailed: boolean;
+}) {
+  const copy = loadFailed
+    ? "Your requests didn't load"
+    : tab === "exchanges"
       ? "No exchange requests yet"
       : tab === "returns"
         ? "No returns yet"
         : "No requests yet";
-  const sub = hasEligible
-    ? "Raise a request within 3 days of delivery."
-    : "Nothing eligible right now — requests are open for 3 days after delivery.";
+  const sub = loadFailed
+    ? "Something went wrong on our side. Your requests are safe — please refresh the page."
+    : hasEligible
+      ? "Raise a request within 3 days of delivery."
+      : "Nothing eligible right now — requests are open for 3 days after delivery.";
   return (
     <div className="mt-6 flex flex-col items-center rounded-2xl border border-cocoa/12 bg-cream/70 py-14 text-center">
       <span className="inline-flex h-14 w-14 items-center justify-center rounded-full border border-cocoa/20 text-cocoa">
@@ -303,7 +344,7 @@ function TabButton({
       role="tab"
       aria-selected={active}
       onClick={onClick}
-      className={`relative -mb-px flex items-center gap-2 px-4 py-3 text-[11px] font-medium uppercase tracking-[0.18em] transition duration-300 ${
+      className={`relative -mb-px flex items-center gap-2 px-2 py-3 text-[11px] font-medium uppercase tracking-[0.12em] transition sm:px-4 sm:tracking-[0.18em] duration-300 ${
         active
           ? "text-maroon"
           : "text-charcoal/50 hover:text-charcoal/80"
@@ -311,7 +352,8 @@ function TabButton({
     >
       {label}
       <span
-        className={`rounded-full px-1.5 py-0.5 text-[9px] tabular-nums ${
+        // No room for the three counts on a phone.
+        className={`hidden rounded-full px-1.5 py-0.5 text-[9px] tabular-nums sm:inline ${
           active ? "bg-maroon/12 text-maroon" : "bg-cocoa/8 text-charcoal/55"
         }`}
       >
@@ -320,7 +362,7 @@ function TabButton({
       {active ? (
         <span
           aria-hidden="true"
-          className="absolute inset-x-3 -bottom-px h-0.5 rounded-full bg-maroon"
+          className="absolute inset-x-2 -bottom-px h-0.5 sm:inset-x-3 rounded-full bg-maroon"
         />
       ) : null}
     </button>
@@ -335,8 +377,15 @@ function RequestCard({
   type: Type;
 }) {
   const isRejected = row.status === "rejected";
-  const steps = stepsFor(type, row.paymentMethod);
-  const currentIdx = steps.findIndex((s) => s === row.status);
+  // Both a passed and a failed inspection leave the status at "refunded".
+  const failed = row.qcOutcome === "fail";
+  // On an exchange that hasn't failed, refundAmount is only the most that could
+  // be refunded. A rejected request refunds nothing.
+  const refund = !isRejected && (type === "return" || failed) ? row.refundAmount : null;
+  const steps = stepsFor(type, row.paymentMethod, failed, !!refund);
+  const statusIdx = steps.findIndex((s) => s === row.status);
+  const currentIdx = failed && statusIdx < 0 ? steps.length : statusIdx;
+  const rejectionText = rejectionReasonText(row.rejectionReason);
   const displayReason = row.reason;
 
   return (
@@ -371,11 +420,11 @@ function RequestCard({
           <p className="text-[10px] uppercase tracking-[0.16em] text-charcoal/50">
             raised {fmtDate(row.createdAt)}
           </p>
-          {type === "return" && row.refundAmount ? (
+          {refund ? (
             <p className="mt-1 text-sm">
               <span className="text-charcoal/55">Refund </span>
               <span className="font-medium text-cocoa">
-                {formatINR(row.refundAmount)}
+                {formatINR(refund)}
               </span>
               {row.returnShippingFee > 0 ? (
                 <span className="block text-[11px] text-charcoal/50">
@@ -401,15 +450,51 @@ function RequestCard({
           <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-burnt-red">
             not approved
           </p>
+          {rejectionText ? (
+            <p className="mt-1 text-sm font-medium leading-6 text-charcoal/85">
+              {rejectionText}
+            </p>
+          ) : null}
+          {row.adminNote ? (
+            <p className="mt-1 whitespace-pre-wrap text-sm leading-6 text-charcoal/75">
+              {row.adminNote}
+            </p>
+          ) : null}
           <p className="mt-1 text-sm leading-6 text-charcoal/75">
-            Our team wasn&apos;t able to process this request. Reach out to
-            hello@shopaarna.in with more details and we&apos;ll take another
-            look.
+            {rejectionText || row.adminNote
+              ? null
+              : "Our team wasn't able to process this request. "}
+            Reach out to hello@shopaarna.in with more details and we&apos;ll
+            take another look.
           </p>
         </div>
       ) : (
-        <Timeline currentIdx={currentIdx} type={type} steps={steps} />
+        <Timeline currentIdx={currentIdx} type={failed ? "return" : type} steps={steps} />
       )}
+
+      {/* An older return can be "failed" only because its refund was corrected by
+          hand; it comes without a note (noteForCustomer), and the refund above
+          says enough. */}
+      {failed && (type === "exchange" || !refund || row.adminNote) ? (
+        <div className="mt-4 rounded-xl border border-burnt-red/25 bg-burnt-red/6 px-4 py-3">
+          <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-burnt-red">
+            didn&apos;t pass our quality check
+          </p>
+          {row.adminNote ? (
+            <p className="mt-1 whitespace-pre-wrap text-sm leading-6 text-charcoal/75">
+              {row.adminNote}
+            </p>
+          ) : null}
+          <p className="mt-1 text-sm leading-6 text-charcoal/75">
+            {type === "exchange"
+              ? "We're unable to go ahead with the exchange for this item."
+              : refund
+                ? null
+                : "No refund could be issued for this item."}{" "}
+            Questions? Write to hello@shopaarna.in.
+          </p>
+        </div>
+      ) : null}
 
       {row.reversePickupAwb && (row.status === "approved" || row.status === "picked") ? (
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-cocoa/10 bg-cocoa/4 px-4 py-3">
@@ -427,22 +512,22 @@ function RequestCard({
         </div>
       ) : null}
 
-      {type === "return" && row.status === "refund_pending" && row.refundAmount ? (
+      {row.status === "refund_pending" && refund ? (
         <p className="mt-4 text-xs leading-6 text-charcoal/55">
-          Your {formatINR(row.refundAmount)} refund will be sent via UPI
+          Your {formatINR(refund)} refund will be sent via UPI
           {row.refundUpiId ? ` to ${row.refundUpiId}` : ""} shortly.
         </p>
       ) : null}
 
-      {type === "return" && row.status === "refunded" && row.refundAmount ? (
+      {row.status === "refunded" && refund ? (
         <p className="mt-4 text-xs leading-6 text-charcoal/55">
           {row.paymentMethod === "cod"
-            ? `${formatINR(row.refundAmount)} refunded via UPI.`
-            : `${formatINR(row.refundAmount)} refunded to your original payment method — allow 5–7 business days for it to show up.`}
+            ? `${formatINR(refund)} refunded via UPI.`
+            : `${formatINR(refund)} refunded to your original payment method — allow 5–7 business days for it to show up.`}
         </p>
       ) : null}
 
-      {type === "exchange" && row.status === "refunded" ? (
+      {type === "exchange" && row.status === "refunded" && !failed ? (
         <p className="mt-4 text-xs leading-6 text-charcoal/55">
           Your replacement is being prepared — you&apos;ll see tracking here
           once it ships.

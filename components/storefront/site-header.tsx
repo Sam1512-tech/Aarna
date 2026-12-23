@@ -67,7 +67,7 @@ export function SiteHeader({ categories }: SiteHeaderProps) {
     if (useCartCount.getState().hydrated) return;
     getCart()
       .then((cart) => useCartCount.getState().set(cart.itemCount))
-      .catch(() => useCartCount.getState().set(0));
+      .catch(() => {}); // unknown isn't zero: leave the badge as it is
   }, []);
   const cartCount = useCartCount((s) => s.count);
 

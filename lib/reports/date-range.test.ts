@@ -45,3 +45,38 @@ describe("assertReportRangeWithinCap", () => {
     }
   });
 });
+
+describe("this_quarter", () => {
+  const quarterOn = (iso: string) => {
+    const { from, to, label } = resolveReportDateRange(
+      "this_quarter",
+      undefined,
+      undefined,
+      new Date(iso),
+    );
+    return [from.toISOString(), to.toISOString(), label];
+  };
+  // Midnight IST is 18:30 UTC the day before.
+  const janToMar = [
+    "2026-12-31T18:30:00.000Z",
+    "2027-03-31T18:30:00.000Z",
+    "January 2027 – March 2027",
+  ];
+
+  it("is January to March of the same year in January, February and March", () => {
+    expect(quarterOn("2027-01-15T06:00:00.000Z")).toEqual(janToMar);
+    expect(quarterOn("2027-02-10T06:00:00.000Z")).toEqual(janToMar);
+    expect(quarterOn("2027-03-31T18:29:59.999Z")).toEqual(janToMar);
+  });
+
+  it("moves to the new quarter at midnight in India", () => {
+    expect(quarterOn("2026-12-31T18:29:59.999Z")[2]).toBe("October 2026 – December 2026");
+    expect(quarterOn("2026-12-31T18:30:00.000Z")).toEqual(janToMar);
+  });
+
+  it("gives the other three quarters", () => {
+    expect(quarterOn("2026-05-10T06:00:00.000Z")[2]).toBe("April 2026 – June 2026");
+    expect(quarterOn("2026-09-30T06:00:00.000Z")[2]).toBe("July 2026 – September 2026");
+    expect(quarterOn("2026-12-23T06:00:00.000Z")[2]).toBe("October 2026 – December 2026");
+  });
+});

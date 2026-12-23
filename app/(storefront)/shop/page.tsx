@@ -80,7 +80,7 @@ export default async function ShopPage({
       title="Every piece, made slowly."
       intro="A small, considered collection. Browse all current pieces by sort and refine as you go."
       products={list.items.map((p) =>
-        toProductCardData(p, undefined, defaultVariants.get(p.id) ?? null),
+        toProductCardData(p, undefined, defaultVariants.get(p.id)?.id ?? null),
       )}
       total={list.total}
       page={list.page}

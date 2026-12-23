@@ -1,10 +1,14 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { unstable_rethrow } from "next/navigation";
 import { ArrowRight, PackageOpen } from "lucide-react";
 import { RateProductButton } from "@/components/storefront/rate-product-button";
 import { ReturnExchangeItemButton } from "@/components/storefront/return-exchange-item-button";
 import { getMyOrders, getMyReturns } from "@/lib/actions/account";
 import { getReviewableItems } from "@/lib/actions/reviews";
+import { isCourierName } from "@/lib/orders/shipping-rules";
+import { isManualShipmentRef, MANUAL_SHIPMENT_PREFIX } from "@/lib/returns/manual-shipment";
+import { paidPerItem } from "@/lib/returns/paid-amount";
 import { formatINR } from "@/lib/utils";
 
 const RETURN_WINDOW_DAYS = 3;
@@ -27,6 +31,7 @@ const FULFILLMENT_LABEL: Record<string, string> = {
   pending: "Preparing",
   processing: "Processing",
   shipped: "Shipped",
+  out_for_delivery: "Out for delivery",
   delivered: "Delivered",
   cancelled: "Cancelled",
   returned: "Returned",
@@ -39,20 +44,41 @@ function fmtDate(d: Date | string | null) {
     day: "numeric",
     month: "short",
     year: "numeric",
+    timeZone: "Asia/Kolkata",
   });
 }
 
 export default async function AccountOrdersPage() {
   const [orders, reviewableItems, existingReturns] = await Promise.all([
-    getMyOrders().catch(() => []),
+    getMyOrders().catch((err) => {
+      unstable_rethrow(err); // Next's own signals pass through
+      console.error("[account orders] load failed:", err);
+      return null;
+    }),
     getReviewableItems().catch(() => []),
     getMyReturns().catch(() => []),
   ]);
 
+  if (orders === null) {
+    return (
+      <OrdersMessage
+        title="Your orders didn't load"
+        text="Something went wrong on our side. Your orders are safe — please try again."
+        action={{ href: "/account/orders", label: "Try again" }}
+      />
+    );
+  }
   if (orders.length === 0) {
-    return <OrdersEmpty />;
+    return (
+      <OrdersMessage
+        title="No orders yet"
+        text="Pieces you order will live here — with tracking, invoices, and returns."
+        action={{ href: "/shop", label: "Enter the wardrobe" }}
+      />
+    );
   }
 
+  const paid = await paidPerItem(orders);
   const reviewableByItemId = new Map(
     reviewableItems.map((r) => [r.orderItemId, r]),
   );
@@ -176,7 +202,7 @@ export default async function AccountOrdersPage() {
                               productTitle: it.productTitleSnapshot,
                               variantLabel: it.variantLabelSnapshot,
                               quantity: it.quantity,
-                              lineTotal: it.lineTotal,
+                              paidAmount: paid.get(it.id) ?? it.lineTotal,
                               paymentMethod: order.paymentMethod,
                             }}
                           />
@@ -205,9 +231,9 @@ export default async function AccountOrdersPage() {
                   </span>
                 </div>
                 {order.awbNumber && order.awbNumber !== "PENDING" ? (
-                  order.awbNumber.startsWith("MANUAL:") ? (
+                  isManualShipmentRef(order.awbNumber) || isCourierName(order.awbNumber) ? (
                     <span className="text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/55">
-                      Shipped · {order.awbNumber.slice("MANUAL:".length)}
+                      Shipped · {order.awbNumber.replace(MANUAL_SHIPMENT_PREFIX, "")}
                     </span>
                   ) : (
                     <Link
@@ -219,7 +245,7 @@ export default async function AccountOrdersPage() {
                       Track shipment
                     </Link>
                   )
-                ) : (
+                ) : order.fulfillmentStatus === "cancelled" ? null : (
                   <span className="text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/40">
                     Tracking soon
                   </span>
@@ -255,23 +281,32 @@ function StatusPill({
   );
 }
 
-function OrdersEmpty() {
+/** Shown in place of the list: no orders yet, or they couldn't be loaded. */
+function OrdersMessage({
+  title,
+  text,
+  action,
+}: {
+  title: string;
+  text: string;
+  action: { href: string; label: string };
+}) {
   return (
     <div className="flex flex-col items-center px-4 py-14 text-center">
       <span className="inline-flex h-16 w-16 items-center justify-center rounded-full border border-cocoa/20 text-cocoa">
         <PackageOpen className="h-6 w-6" aria-hidden="true" />
       </span>
       <h2 className="mt-6 font-display text-[32px] leading-[1.1] text-maroon md:text-4xl">
-        No orders yet
+        {title}
       </h2>
       <p className="mt-3 max-w-sm text-sm leading-7 text-charcoal/60">
-        Pieces you order will live here — with tracking, invoices, and returns.
+        {text}
       </p>
       <Link
-        href="/shop"
+        href={action.href}
         className="mt-7 inline-flex items-center gap-2 border border-cocoa/24 bg-cream px-7 py-3 text-[11px] font-bold uppercase tracking-[0.24em] text-cocoa shadow-[0_14px_34px_rgba(140,106,90,0.14)] transition duration-1000 hover:bg-cocoa/12"
       >
-        Enter the wardrobe
+        {action.label}
         <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
       </Link>
     </div>

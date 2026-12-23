@@ -6,6 +6,9 @@ import { db, schema } from "@/lib/db";
 import { requireAdmin } from "@/lib/actions/auth";
 import { ActionError } from "@/lib/action-error";
 import { logAdminAction } from "@/lib/audit/log-admin-action";
+import { couponEnd, couponStart } from "@/lib/coupons/dates";
+import { PERCENT_ERROR } from "@/lib/coupons/value";
+import { istDay, istDayStart } from "@/lib/ist";
 
 const { coupons, orders } = schema;
 
@@ -30,37 +33,14 @@ function validateCode(input: string): string {
 }
 
 function validateValue(type: CouponType, value: number): number {
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new ActionError("Coupon value must be a positive integer");
+  if (type === "percent" && (!Number.isInteger(value) || value < 1 || value > 100)) {
+    throw new ActionError(PERCENT_ERROR);
   }
-  if (type === "percent" && value > 100) {
-    throw new ActionError("Percent coupon cannot exceed 100");
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new ActionError("Coupon amount must be more than ₹0");
   }
   // For "flat", value is in paise — no upper bound enforced server-side
   return value;
-}
-
-const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
-
-// "Today" for the no-past-start-date guard is defined in IST — this
-// project's operating timezone (see lib/reports/date-range.ts for the same
-// fixed-offset pattern) — not server-local time, since Vercel functions run
-// in UTC regardless of region. India has one fixed offset (+05:30, no DST),
-// so a plain offset calculation is exact — no timezone-database lookup
-// needed.
-function startOfTodayIST(): Date {
-  const now = new Date();
-  const istNow = new Date(now.getTime() + IST_OFFSET_MS);
-  return new Date(
-    Date.UTC(
-      istNow.getUTCFullYear(),
-      istNow.getUTCMonth(),
-      istNow.getUTCDate(),
-      0,
-      0,
-      0,
-    ) - IST_OFFSET_MS,
-  );
 }
 
 /**
@@ -77,19 +57,42 @@ function startOfTodayIST(): Date {
  * is deliberate, per the feature spec: editing a live coupon shouldn't be
  * blocked by its own already-set start date, but setting a fresh past date
  * should be.
+ *
+ * Dates are compared through couponStart/couponEnd, so re-saving a coupon with
+ * an older day-only date counts as unchanged, and a coupon may start and end
+ * on the same day.
  */
 function validateDateRange(
   startsAt: Date | null | undefined,
   expiresAt: Date | null | undefined,
   previousStartsAt?: Date | null,
 ): void {
-  const changed = (startsAt?.getTime() ?? null) !== (previousStartsAt?.getTime() ?? null);
-  if (startsAt && changed && startsAt.getTime() < startOfTodayIST().getTime()) {
+  const start = couponStart(startsAt);
+  const end = couponEnd(expiresAt);
+  const changed = start?.getTime() !== couponStart(previousStartsAt)?.getTime();
+  if (start && changed && start < istDayStart(istDay(new Date()))) {
     throw new ActionError("Start date can't be in the past");
   }
-  if (startsAt && expiresAt && expiresAt.getTime() <= startsAt.getTime()) {
-    throw new ActionError("Expiry date must be after the start date");
+  if (start && end && end < start) {
+    throw new ActionError("Expiry date must be on or after the start date");
   }
+}
+
+/** couponEnd() in SQL, for the "expired only" filter. Keep the two in step. */
+const effectiveExpiry = sql`CASE
+  WHEN (${coupons.expiresAt} AT TIME ZONE 'UTC')::time = '00:00'
+  THEN ${coupons.expiresAt} + interval '18 hours 29 minutes 59.999 seconds'
+  ELSE ${coupons.expiresAt}
+END`;
+
+/** True when a placed or half-finished order carries this code. */
+async function isCodeOnAnyOrder(code: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: orders.id })
+    .from(orders)
+    .where(eq(orders.couponCode, code))
+    .limit(1);
+  return Boolean(row);
 }
 
 // ── Read ─────────────────────────────────────────────────────────────────────
@@ -115,7 +118,7 @@ export async function getAdminCoupons(filters: AdminCouponFilters = {}) {
   }
   if (filters.onlyActive) conditions.push(eq(coupons.isActive, true));
   if (filters.onlyExpired) {
-    conditions.push(sql`${coupons.expiresAt} IS NOT NULL AND ${coupons.expiresAt} < now()`);
+    conditions.push(sql`${coupons.expiresAt} IS NOT NULL AND ${effectiveExpiry} < now()`);
   }
 
   const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
@@ -180,8 +183,9 @@ export async function createCoupon(input: CreateCouponInput) {
     throw new ActionError("Per-customer limit must be at least 1");
   }
 
-  if (input.expiresAt && input.expiresAt.getTime() <= Date.now()) {
-    throw new ActionError("Expiry date must be in the future");
+  const end = couponEnd(input.expiresAt);
+  if (end && end.getTime() <= Date.now()) {
+    throw new ActionError("Expiry date can't be in the past");
   }
   validateDateRange(input.startsAt, input.expiresAt);
 
@@ -241,6 +245,13 @@ export async function updateCoupon(id: string, input: UpdateCouponInput) {
   if (input.code !== undefined) {
     const newCode = validateCode(input.code);
     if (newCode !== existing[0].code) {
+      // Orders keep the code as text, and the per-customer limit counts them by
+      // that text. Renaming a used code would let the same people use it again.
+      if (existing[0].usedCount > 0 || (await isCodeOnAnyOrder(existing[0].code))) {
+        throw new ActionError(
+          `"${existing[0].code}" is already on an order, so its code can't change. Switch it off and create a new coupon instead.`,
+        );
+      }
       const collision = await db
         .select({ id: coupons.id })
         .from(coupons)
@@ -342,12 +353,7 @@ export async function deleteCoupon(id: string): Promise<{ ok: true }> {
   // foreign key) but would orphan the reference — nothing could look the code
   // back up. Check for any referencing order directly instead of trusting
   // usedCount to have caught it.
-  const [referencingOrder] = await db
-    .select({ id: orders.id })
-    .from(orders)
-    .where(eq(orders.couponCode, existing[0].code))
-    .limit(1);
-  if (referencingOrder) {
+  if (await isCodeOnAnyOrder(existing[0].code)) {
     throw new ActionError(
       `Cannot delete "${existing[0].code}" — an order already references it. Deactivate it instead.`,
     );

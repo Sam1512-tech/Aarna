@@ -3,6 +3,7 @@ import Link from "next/link";
 import {
   AdminCard,
   AdminEmpty,
+  AdminLoadError,
   AdminPageHeader,
 } from "@/components/admin/admin-primitives";
 import { AutoSubmitForm } from "@/components/admin/auto-submit-form";
@@ -18,6 +19,7 @@ import { isManualShipmentRef } from "@/lib/returns/manual-shipment";
 import { RecordCodRefundTrigger } from "@/components/admin/record-cod-refund-trigger";
 import { REJECT_REASONS } from "@/lib/returns/reject-reasons";
 import { getAdminReturns } from "@/lib/actions/admin/returns";
+import { loadFailed } from "@/lib/admin/load";
 import { formatINR } from "@/lib/utils";
 import { returnShippingFeeKept } from "@/lib/returns/shipping-fee";
 
@@ -99,11 +101,12 @@ export default async function AdminReturnsPage({
   // pooler is prone to timing out extra queries; splitting counts into
   // separate calls silently showed "0" on a transient failure instead of
   // real data). Fine at launch scale (pageSize covers the full queue).
-  const result = await getAdminReturns({
+  const loaded = await getAdminReturns({
     status,
     page,
     pageSize: 60,
-  }).catch(() => ({ items: [], total: 0, page: 1, pageSize: 60 }));
+  }).catch(loadFailed("returns"));
+  const result = loaded ?? { items: [], total: 0, page: 1, pageSize: 60 };
 
   // Paginated by status only (see the comment above) — a type filter narrows
   // what's shown per page without changing the page boundaries themselves,
@@ -196,10 +199,18 @@ export default async function AdminReturnsPage({
             Clear
           </Link>
         ) : null}
+        <button
+          type="submit"
+          className="rounded-full bg-cocoa px-4 py-2 text-[11px] font-medium uppercase tracking-[0.16em] text-cream transition duration-500 hover:bg-cocoa/90"
+        >
+          filter
+        </button>
       </AutoSubmitForm>
 
       <div className="mt-6">
-        {filtered.length === 0 ? (
+        {loaded === null ? (
+          <AdminLoadError what="returns" />
+        ) : filtered.length === 0 ? (
           <AdminEmpty
             title="No requests match"
             description="The queue is clear for this filter."
@@ -217,7 +228,13 @@ export default async function AdminReturnsPage({
                 qcOutcome: r.qcOutcome as "pass" | "fail" | null,
                 refundAmount: r.refundAmount,
                 lineTotal: r.lineTotal,
+                paidAmount: r.paidAmount,
               });
+              // Both a passed and a failed inspection leave the status at
+              // "refunded"; only a pass has a replacement to send.
+              const failedQc = r.qcOutcome === "fail";
+              const awaitingReplacement =
+                r.type === "exchange" && r.status === "refunded" && r.qcOutcome === "pass";
               return (
                 <li key={r.id}>
                 <AdminCard>
@@ -274,14 +291,20 @@ export default async function AdminReturnsPage({
                               {" — "}
                               <span
                                 className={
-                                  (r.desiredStock ?? 0) <= 0
+                                  !r.replacementReserved &&
+                                  (r.desiredStock ?? 0) < r.quantity
                                     ? "font-medium text-burnt-red"
                                     : "text-charcoal/65"
                                 }
                               >
-                                {(r.desiredStock ?? 0) <= 0
-                                  ? "Out of stock"
-                                  : `${r.desiredStock} in stock`}
+                                {r.replacementReserved
+                                  ? "put aside for this exchange"
+                                  : (r.desiredStock ?? 0) <= 0
+                                    ? "Out of stock"
+                                    : `${r.desiredStock} in stock`}
+                                {!r.replacementReserved && r.quantity > 1
+                                  ? ` (needs ${r.quantity})`
+                                  : ""}
                               </span>
                             </>
                           ) : (
@@ -295,8 +318,15 @@ export default async function AdminReturnsPage({
                       <ReturnStatusSelect
                         returnId={r.id}
                         status={r.status as ReturnStatus}
+                        settledLabel={
+                          failedQc
+                            ? "failed inspection"
+                            : r.type === "exchange"
+                              ? "swap approved"
+                              : undefined
+                        }
                       />
-                      {r.refundAmount ? (
+                      {r.refundAmount && r.status !== "rejected" ? (
                         <p className="text-right text-sm">
                           <span className="text-charcoal/55">Refund </span>
                           <span className="font-medium text-cocoa">
@@ -305,7 +335,8 @@ export default async function AdminReturnsPage({
                           {/* Why the refund is below the item price. */}
                           {shippingFee > 0 ? (
                             <span className="block text-[11px] text-charcoal/50">
-                              {formatINR(r.lineTotal)} item −{" "}
+                              {formatINR(r.refundAmount + shippingFee)}{" "}
+                              {r.discount > 0 ? "item after coupon" : "item"} −{" "}
                               {formatINR(shippingFee)} return shipping
                             </span>
                           ) : null}
@@ -346,18 +377,86 @@ export default async function AdminReturnsPage({
                     </div>
                   ) : null}
 
+                  {failedQc ? (
+                    <div className="mt-4 rounded-xl border border-burnt-red/20 bg-burnt-red/4 px-4 py-3">
+                      <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-burnt-red">
+                        Failed inspection
+                        {r.type === "exchange" ? " · no replacement to send" : ""}
+                      </p>
+                      {r.adminNote ? (
+                        <p className="mt-1.5 whitespace-pre-wrap text-sm leading-6 text-charcoal/70">
+                          {r.adminNote}
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {r.reversePickupAwb && (r.status === "approved" || r.status === "picked") ? (
+                    <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-cocoa/12 bg-cocoa/4 px-4 py-3">
+                      <div>
+                        <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-charcoal/55">
+                          Pickup booked
+                        </p>
+                        <p className="mt-1 font-mono text-xs tabular-nums text-charcoal/70">
+                          AWB {r.reversePickupAwb}
+                        </p>
+                        <p className="mt-1 text-xs leading-5 text-charcoal/55">
+                          If Delhivery cancels it, book the next one in their panel.
+                          Approving again won&apos;t.
+                        </p>
+                      </div>
+                      <Link
+                        href={`https://www.delhivery.com/track-v2/package/${encodeURIComponent(r.reversePickupAwb)}`}
+                        target="_blank"
+                        rel="noopener"
+                        className="soft-link text-[11px] font-bold uppercase tracking-[0.18em] text-cocoa"
+                      >
+                        Track pickup
+                      </Link>
+                    </div>
+                  ) : null}
+
+                  {r.status === "approved" && !r.reversePickupAwb ? (
+                    <div className="mt-4 rounded-xl border border-burnt-red/20 bg-burnt-red/4 px-4 py-3">
+                      <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-burnt-red">
+                        Pickup not booked
+                      </p>
+                      <p className="mt-1.5 text-sm leading-6 text-charcoal/70">
+                        We have no pickup number for this. Look for{" "}
+                        {r.orderNumber}-RVP in Delhivery&apos;s panel first: if a pickup
+                        is there, the courier is coming and there&apos;s nothing to do. If
+                        not, arrange one yourself, or set the status back to requested
+                        and approve it once more (the customer gets the approval message
+                        again).
+                      </p>
+                    </div>
+                  ) : null}
+
                   {r.status === "received" ? (
                     <>
+                      {r.razorpayRefundId ? (
+                        <div className="mt-4 rounded-xl border border-burnt-red/20 bg-burnt-red/4 px-4 py-3">
+                          <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-burnt-red">
+                            Already refunded, inspection not saved
+                          </p>
+                          <p className="mt-1.5 text-sm leading-6 text-charcoal/70">
+                            Razorpay has paid this refund ({r.razorpayRefundId}). Enter
+                            the inspection result again below. It won&apos;t be sent twice.
+                          </p>
+                        </div>
+                      ) : null}
                       <ReturnQcTrigger
                         returnId={r.id}
-                        refundAmount={r.refundAmount ?? r.lineTotal}
+                        refundAmount={r.refundAmount ?? r.paidAmount}
                         returnShippingFee={shippingFee}
                         type={r.type as "return" | "exchange"}
                       />
-                      {r.type === "return" ? (
+                      {/* COD has no Razorpay refund; its UPI refund is
+                          confirmed after the inspection, below. */}
+                      {r.type === "return" && r.paymentMethod !== "cod" && !r.razorpayRefundId ? (
                         <RecordExternalRefundTrigger
                           returnId={r.id}
-                          refundAmount={r.refundAmount ?? r.lineTotal}
+                          refundAmount={r.refundAmount ?? r.paidAmount}
                         />
                       ) : null}
                     </>
@@ -367,11 +466,24 @@ export default async function AdminReturnsPage({
                     <RecordCodRefundTrigger returnId={r.id} refundUpiId={r.refundUpiId} />
                   ) : null}
 
-                  {r.type === "exchange" && r.status === "refunded" ? (
+                  {awaitingReplacement && !r.outboundAwb ? (
                     <>
                       <ShipExchangeTrigger returnId={r.id} />
                       <ShipExchangeManuallyTrigger returnId={r.id} />
                     </>
+                  ) : null}
+
+                  {awaitingReplacement && r.outboundAwb === "PENDING" ? (
+                    <div className="mt-4 rounded-xl border border-burnt-red/20 bg-burnt-red/4 px-4 py-3">
+                      <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-burnt-red">
+                        Shipment not saved
+                      </p>
+                      <p className="mt-1.5 text-sm leading-6 text-charcoal/70">
+                        Booking this replacement was started but never finished saving.
+                        If this stays after a refresh, look for {r.orderNumber}-EXC in
+                        Delhivery&apos;s panel. Don&apos;t send a second parcel.
+                      </p>
+                    </div>
                   ) : null}
 
                   {r.outboundAwb && r.outboundAwb !== "PENDING" ? (

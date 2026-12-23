@@ -36,7 +36,7 @@ export function ShipExchangeTrigger({ returnId }: { returnId: string }) {
       </p>
       <p className="mt-1 text-xs leading-5 text-charcoal/60">
         Book the outbound shipment for the replacement — this books a real
-        Delhivery pickup and decrements its stock.
+        Delhivery pickup.
       </p>
       <button
         type="button"

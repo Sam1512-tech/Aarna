@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { unstable_rethrow } from "next/navigation";
 import { ArrowRight, Heart, MapPin, RotateCcw, ShoppingBag } from "lucide-react";
 import { getCurrentCustomer } from "@/lib/actions/auth";
 import { getMyOrders, getMyAddresses, getWishlist, getMyReturns } from "@/lib/actions/account";
@@ -13,11 +14,22 @@ export default async function AccountDashboardPage() {
   // Layout redirects if not logged in, but keep the null-check for the type.
   if (!customer) return null;
 
+  // null when it couldn't be loaded, so a customer with orders is never told
+  // they have none.
+  const count = (list: Promise<unknown[]>) =>
+    list.then(
+      (items) => items.length,
+      (err) => {
+        unstable_rethrow(err); // Next's own signals pass through
+        console.error("[account] load failed:", err);
+        return null;
+      },
+    );
   const [orders, addresses, wishlist, returns] = await Promise.all([
-    getMyOrders().catch(() => []),
-    getMyAddresses().catch(() => []),
-    getWishlist().catch(() => []),
-    getMyReturns().catch(() => []),
+    count(getMyOrders()),
+    count(getMyAddresses()),
+    count(getWishlist()),
+    count(getMyReturns()),
   ]);
 
   const tiles = [
@@ -25,28 +37,28 @@ export default async function AccountDashboardPage() {
       href: "/account/orders",
       label: "Orders",
       Icon: ShoppingBag,
-      count: orders.length,
+      count: orders,
       empty: "Nothing carried yet",
     },
     {
       href: "/account/wishlist",
       label: "Wishlist",
       Icon: Heart,
-      count: wishlist.length,
+      count: wishlist,
       empty: "No pieces saved yet",
     },
     {
       href: "/account/addresses",
       label: "Addresses",
       Icon: MapPin,
-      count: addresses.length,
+      count: addresses,
       empty: "Add your first address",
     },
     {
       href: "/account/returns",
       label: "Returns",
       Icon: RotateCcw,
-      count: returns.length,
+      count: returns,
       empty: "No returns raised",
     },
   ];
@@ -78,9 +90,11 @@ export default async function AccountDashboardPage() {
                 {t.label}
               </p>
               <p className="mt-0.5 text-sm text-charcoal/85">
-                {t.count > 0
-                  ? `${t.count} ${t.count === 1 ? "item" : "items"}`
-                  : t.empty}
+                {t.count === null
+                  ? "Couldn't load just now"
+                  : t.count > 0
+                    ? `${t.count} ${t.count === 1 ? "item" : "items"}`
+                    : t.empty}
               </p>
             </div>
             <ArrowRight

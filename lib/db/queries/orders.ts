@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, lt, ne, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, lt, ne, notLike, or, sql, type SQL } from "drizzle-orm";
 import { after } from "next/server";
 import { db, schema } from "@/lib/db";
 import type { GstLineResult, GstRateBreakdown, InvoiceData } from "@/lib/invoice/generate";
@@ -10,10 +10,13 @@ import {
   isInterStateOrder,
 } from "@/lib/invoice/generate";
 import { applyStockMovement } from "@/lib/db/queries/inventory";
+import { MANUAL_SHIPMENT_LIKE } from "@/lib/returns/manual-shipment";
+import { getPaidPerItem, inShareOrder } from "@/lib/returns/paid-amount";
 import { orderRefundStatus, returnShippingFeeKept } from "@/lib/returns/shipping-fee";
 import { fetchRazorpayOrderStatus } from "@/lib/razorpay";
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
 import { mapDelhiveryStatus, trackShipment } from "@/lib/delhivery";
+import { refundNote } from "@/lib/orders/called-off";
 import { canTransitionFulfillment } from "@/lib/orders/fulfillment-transitions";
 import { notifyWhatsApp, firstNameFromAddress } from "@/lib/whatsapp/notify";
 import { notifyIfFourthOrder } from "@/lib/loyalty/notify";
@@ -33,6 +36,8 @@ const {
 /** How long a checkout attempt holds its reserved stock before it's treated
  * as abandoned and released back — see releaseExpiredCheckoutHolds. */
 export const CHECKOUT_HOLD_MINUTES = 20;
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 export type OrderRow = typeof orders.$inferSelect;
 export type OrderItemRow = typeof orderItems.$inferSelect;
@@ -83,8 +88,16 @@ export async function getOrderById(orderId: string): Promise<OrderWithItems | nu
 }
 
 export type MarkOrderPaidResult =
-  | { won: true; invoiceNumber: string; needsStockDecrement: boolean }
-  | { won: false; invoiceNumber: null; needsStockDecrement: false };
+  | {
+      won: true;
+      invoiceNumber: string;
+      /** Pieces that had gone to someone else after this order's hold ended, so
+       *  it was paid for but can't be sent. 0 normally. */
+      missingPieces: number;
+      /** An admin had cancelled it before the money came. It is open again now. */
+      wasCancelled: boolean;
+    }
+  | { won: false; invoiceNumber: null };
 
 /**
  * Creates the per-financial-year invoice sequence the first time it's
@@ -222,38 +235,40 @@ export async function markOrderPaid(
   await ensureInvoiceSequence(sequenceName, invoicePrefix);
 
   return db.transaction(async (tx) => {
-    // Lock the row and read its CURRENT paymentStatus/stockReserved before
-    // deciding anything — this must not be a value the caller read earlier
-    // and handed in, or read-then-write races against
-    // releaseExpiredCheckoutHolds (which flips a stale order to "failed"
-    // and restocks +1, but never touches stockReserved itself). A caller
-    // that computed "does this order still need its stock decremented"
-    // from a snapshot taken before this transaction started could compute
-    // the wrong answer if a release lands in between: the webhook would
-    // then believe stock is still reserved when it's actually just been
-    // given back, and the +1 restock is never taken back — a real,
-    // undetected oversold unit. Locking here and re-deriving the decision
-    // from the locked read closes that: any concurrent
-    // releaseExpiredCheckoutHolds on this exact order either already
-    // committed (so this read sees its result) or blocks until this
-    // transaction is done (so it can't land in the middle).
+    // Lock the row and read it now, never a copy the caller read earlier: a
+    // hold can be released in between (releaseOrderHold sets "failed" and puts
+    // the pieces back, but leaves stockReserved as it was). Believing the older
+    // copy would sell a piece that had just gone back on sale. With the lock, a
+    // release has either already committed or waits until this is done.
     const [current] = await tx
       .select({
         paymentStatus: orders.paymentStatus,
+        fulfillmentStatus: orders.fulfillmentStatus,
         stockReserved: orders.stockReserved,
+        orderNumber: orders.orderNumber,
       })
       .from(orders)
       .where(eq(orders.id, orderId))
       .for("update");
 
     if (!current || !["pending", "failed"].includes(current.paymentStatus)) {
-      return { won: false, invoiceNumber: null, needsStockDecrement: false };
+      return { won: false, invoiceNumber: null };
     }
 
-    // Same logic the caller used to compute inline, now derived from the
-    // locked, guaranteed-current read instead of a pre-transaction snapshot.
-    const needsStockDecrement =
-      !current.stockReserved || current.paymentStatus === "failed";
+    // The pieces were set aside at checkout, unless that hold has ended
+    // ("failed") or the order is older than holds. Then they're taken now, in
+    // this same transaction: a crash in between would leave a sold piece on
+    // sale, and a repeated webhook stops at "paid" and would never fix it.
+    // Before the invoice number is drawn, so failing here can't leave a gap.
+    let missingPieces = 0;
+    if (!current.stockReserved || current.paymentStatus === "failed") {
+      const items = await tx
+        .select({ variantId: orderItems.variantId, quantity: orderItems.quantity })
+        .from(orderItems)
+        .where(eq(orderItems.orderId, orderId));
+      const { missing } = await applyStockMovement(items, -1, "sale", current.orderNumber, tx);
+      missingPieces = missing;
+    }
 
     const updated = await tx
       .update(orders)
@@ -268,13 +283,16 @@ export async function markOrderPaid(
       .where(and(eq(orders.id, orderId), inArray(orders.paymentStatus, ["pending", "failed"])))
       .returning({ id: orders.id, invoiceNumber: orders.invoiceNumber });
 
+    // Can't happen while the row is locked. Thrown rather than returned, so the
+    // stock taken above goes back with it.
     if (updated.length === 0 || !updated[0].invoiceNumber) {
-      return { won: false, invoiceNumber: null, needsStockDecrement: false };
+      throw new Error(`Order ${current.orderNumber} couldn't be marked paid`);
     }
     return {
       won: true,
       invoiceNumber: updated[0].invoiceNumber,
-      needsStockDecrement,
+      missingPieces,
+      wasCancelled: current.fulfillmentStatus === "cancelled",
     };
   });
 }
@@ -291,8 +309,8 @@ export async function markOrderPaid(
  *
  * Returns false if the limit was already reached by other concurrent paid
  * orders. That race is real and not narrow: because the counter is no
- * longer touched at order-creation time, `applyCoupon`'s own limit check
- * (lib/actions/cart.ts) stays "not yet reached" for every order created
+ * longer touched at order-creation time, `priceCoupon`'s own limit check
+ * (lib/cart/coupon.ts) stays "not yet reached" for every order created
  * before ANY of them finishes paying — a window that spans the whole
  * checkout-to-payment-capture latency, up to CHECKOUT_HOLD_MINUTES for an
  * order that sits pending the whole time. For a heavily-publicized
@@ -322,9 +340,9 @@ export async function incrementCouponUsage(couponCode: string): Promise<boolean>
 
 /**
  * Detects (after the fact — never blocks) whether a customer's paid orders
- * against one coupon now exceed its perCustomerLimit. applyCoupon's own
- * pre-payment check (lib/actions/cart.ts) only sees redemptions that have
- * ALREADY landed as paid, so it closes the sequential-reuse case (apply,
+ * against one coupon now exceed its perCustomerLimit. priceCoupon's own
+ * pre-payment check (lib/cart/coupon.ts) only sees online redemptions that
+ * have ALREADY landed as paid, so it closes the sequential-reuse case (apply,
  * pay, try again later) but is genuinely TOCTOU-racy against two
  * concurrent checkouts for the same customer+coupon: both can see 0 prior
  * paid redemptions and both go on to pay, exactly mirroring the same class
@@ -413,74 +431,94 @@ export async function clearPurchasedCartItems(order: OrderWithItems) {
 }
 
 /**
- * Marks a still-pending order as failed and releases the stock initCheckout
- * reserved for it. No-op if the order was already paid (a late
- * payment.failed event must never override a successful capture) or already
- * failed (e.g. released earlier by releaseExpiredCheckoutHolds — the WHERE
- * clause only ever matches a row still "pending", so this can never
- * double-restore stock for the same order). Returns true if a row was
- * actually updated.
+ * Marks a still-pending order as failed and puts back the stock initCheckout
+ * reserved for it. Does nothing (and returns false) unless the order is still
+ * "pending", so it can't undo a payment that landed first and can't restock the
+ * same order twice.
  *
  * Only restores stock when stock_reserved is true — an order created before
- * this column existed never actually had its stock decremented at checkout
- * (the old logic only checked stock, never reserved it), so "restoring" it
- * would incorrectly inflate that variant's real stock count.
+ * that column existed never had its stock taken, so "restoring" it would invent
+ * pieces.
+ *
+ * The status and the stock move in one transaction: this only ever runs once
+ * per order, so if the status were saved and the restock then failed, those
+ * pieces would be missing from stock for good.
  */
-export async function markOrderPaymentFailed(
-  razorpayOrderId: string,
-): Promise<boolean> {
-  const updated = await db
-    .update(orders)
-    .set({ paymentStatus: "failed", updatedAt: new Date() })
-    .where(
-      and(
-        eq(orders.razorpayOrderId, razorpayOrderId),
-        eq(orders.paymentStatus, "pending"),
-      ),
-    )
-    .returning({
-      id: orders.id,
-      orderNumber: orders.orderNumber,
-      stockReserved: orders.stockReserved,
-    });
+async function failPendingOrder(match: SQL | undefined, tx?: Tx): Promise<boolean> {
+  const run = async (tx: Tx) => {
+    const [failed] = await tx
+      .update(orders)
+      .set({ paymentStatus: "failed", updatedAt: new Date() })
+      .where(and(match, eq(orders.paymentStatus, "pending")))
+      .returning({
+        id: orders.id,
+        orderNumber: orders.orderNumber,
+        stockReserved: orders.stockReserved,
+      });
+    if (!failed) return false;
 
-  if (updated.length === 0) return false;
-
-  const { id, orderNumber, stockReserved } = updated[0];
-  if (stockReserved) {
-    const items = await db
-      .select({ variantId: orderItems.variantId, quantity: orderItems.quantity })
-      .from(orderItems)
-      .where(eq(orderItems.orderId, id));
-    await applyStockMovement(items, 1, "return", orderNumber);
-  }
-
-  return true;
+    if (failed.stockReserved) {
+      const items = await tx
+        .select({ variantId: orderItems.variantId, quantity: orderItems.quantity })
+        .from(orderItems)
+        .where(eq(orderItems.orderId, failed.id));
+      await applyStockMovement(items, 1, "return", failed.orderNumber, tx);
+    }
+    return true;
+  };
+  return tx ? run(tx) : db.transaction(run);
 }
 
 /**
- * Releases stock held by checkout attempts that started but never completed
- * payment within CHECKOUT_HOLD_MINUTES — closes the gap between "stock is
- * reserved the instant checkout begins" (see initCheckout) and "the customer
- * actually pays." A genuine decline is released immediately by
- * markOrderPaymentFailed via the payment.failed webhook; this is the
- * backstop for checkouts that got no webhook at all (closed tab before ever
- * submitting payment). Called opportunistically at the start of every
- * checkout attempt, plus as a daily backstop in the cleanup-orders cron —
- * deliberately NOT a dedicated frequent cron, since Vercel's Hobby plan cron
- * jobs run at most once a day.
+ * Gives up one unpaid order and puts its pieces back on sale. False if it wasn't
+ * waiting for payment any more (paid, or already given up) — nothing changed.
+ */
+export async function releaseOrderHold(orderId: string, tx?: Tx): Promise<boolean> {
+  return failPendingOrder(eq(orders.id, orderId), tx);
+}
+
+/** Long enough for any payment started before its order was given up to finish. */
+const STILL_PAYABLE_MS = 60 * 60 * 1000;
+
+/**
+ * This customer's checkouts that haven't been paid (yet): the ones holding stock
+ * ("pending"), and the last hour's given-up ones ("failed"), because a payment
+ * started just before the hold ended can still go through.
+ */
+export async function getUnpaidOnlineOrders(customerId: string) {
+  return db
+    .select({
+      id: orders.id,
+      orderNumber: orders.orderNumber,
+      razorpayOrderId: orders.razorpayOrderId,
+      createdAt: orders.createdAt,
+      paymentStatus: orders.paymentStatus,
+    })
+    .from(orders)
+    .where(
+      and(
+        eq(orders.customerId, customerId),
+        or(
+          eq(orders.paymentStatus, "pending"),
+          and(
+            eq(orders.paymentStatus, "failed"),
+            gt(orders.createdAt, new Date(Date.now() - STILL_PAYABLE_MS)),
+          ),
+        ),
+      ),
+    );
+}
+
+/**
+ * Puts back on sale the pieces of every checkout that started but wasn't paid
+ * within CHECKOUT_HOLD_MINUTES (stock is reserved the instant checkout begins —
+ * see initCheckout). This is the backstop; most abandoned checkouts end sooner,
+ * when the customer closes the payment window or tries again
+ * (lib/checkout/abandoned-checkouts.ts). Runs every few minutes
+ * (sync-delivery-status cron), and at the start of every checkout.
  *
- * The UPDATE ... WHERE payment_status = 'pending' ... RETURNING atomically
- * claims each row (Postgres row-level locking), so two concurrent callers
- * (a real checkout's opportunistic call racing the daily cron) can never
- * both "win" the same order and double-restore its stock.
- *
- * Only restores stock for rows with stock_reserved = true. An order created
- * before that column existed never actually had its stock decremented at
- * checkout (the old logic only checked stock, never reserved it) — this was
- * caught live: an early version of this function restored stock for
- * pre-existing pending test orders and inflated real variant stock counts
- * in the dev DB, since those orders had nothing to give back.
+ * Two runs at once can't restock the same order twice: only the one whose
+ * UPDATE still finds it "pending" goes on (see failPendingOrder).
  */
 export async function releaseExpiredCheckoutHolds(
   holdMinutes = CHECKOUT_HOLD_MINUTES,
@@ -488,39 +526,21 @@ export async function releaseExpiredCheckoutHolds(
   const cutoff = new Date(Date.now() - holdMinutes * 60 * 1000);
 
   const expired = await db
-    .update(orders)
-    .set({ paymentStatus: "failed", updatedAt: new Date() })
-    .where(and(eq(orders.paymentStatus, "pending"), lt(orders.createdAt, cutoff)))
-    .returning({
-      id: orders.id,
-      orderNumber: orders.orderNumber,
-      stockReserved: orders.stockReserved,
-    });
+    .select({ id: orders.id, orderNumber: orders.orderNumber })
+    .from(orders)
+    .where(and(eq(orders.paymentStatus, "pending"), lt(orders.createdAt, cutoff)));
 
-  if (expired.length === 0) return 0;
-
-  const reservedOrders = expired.filter((o) => o.stockReserved);
-  if (reservedOrders.length > 0) {
-    const items = await db
-      .select({
-        orderId: orderItems.orderId,
-        variantId: orderItems.variantId,
-        quantity: orderItems.quantity,
-      })
-      .from(orderItems)
-      .where(inArray(orderItems.orderId, reservedOrders.map((o) => o.id)));
-
-    for (const order of reservedOrders) {
-      const lines = items
-        .filter((i) => i.orderId === order.id)
-        .map((i) => ({ variantId: i.variantId, quantity: i.quantity }));
-      if (lines.length > 0) {
-        await applyStockMovement(lines, 1, "return", order.orderNumber);
-      }
+  // One at a time, each its own transaction: a hiccup on one order leaves it
+  // for the next run instead of stopping the rest (or the caller's checkout).
+  let released = 0;
+  for (const order of expired) {
+    try {
+      if (await releaseOrderHold(order.id)) released += 1;
+    } catch (err) {
+      console.error(`[orders] couldn't release the hold on ${order.orderNumber}:`, err);
     }
   }
-
-  return expired.length;
+  return released;
 }
 
 /**
@@ -618,30 +638,30 @@ async function ensureOrderRefundEventsTable(): Promise<void> {
 
 /**
  * Return-shipping fees kept back from this order's already-refunded returns —
- * the part of an item's price that a QC-passed return deliberately did NOT
+ * the part of what was paid that a QC-passed return deliberately did NOT
  * refund (see lib/returns/shipping-fee.ts). Added to the refunded total before
  * deciding "refunded" vs "partially_refunded", so a fully returned order isn't
  * stuck at "partially_refunded" forever just because of the fee.
  *
  * Derived, not stored: a pass refunds exactly the return's stored
- * refundAmount, so the fee is the gap between the item's line total and that
- * amount. Only plain returns that passed QC AND are already marked refunded
- * count — a pass still parked at refund_pending (COD, money not sent yet) must
- * not look settled, and a QC fail with a hand-picked partial amount is the
- * admin's own decision to keep money, which has always meant
- * "partially_refunded". A return requested before the fee existed has
- * refundAmount equal to its line total, so it contributes 0.
- *
- * Must run inside the same transaction, after the return's own status write,
- * as the refunded-total sum it is added to.
+ * refundAmount, so the fee is the gap between what the customer paid for the
+ * item (after any coupon) and that amount. Only plain returns that passed QC
+ * AND are already marked refunded count — a pass still parked at refund_pending
+ * (COD, money not sent yet) must not look settled, and a QC fail with a
+ * hand-picked partial amount is the admin's own decision to keep money, which
+ * has always meant "partially_refunded". An older request that refunded all
+ * that was paid, or more, contributes 0.
  */
-export async function sumRetainedReturnFees(
-  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+async function sumRetainedReturnFees(
+  tx: Tx,
   orderId: string,
+  paid: Map<string, number>,
 ): Promise<number> {
-  const [{ total }] = await tx
+  const rows = await tx
     .select({
-      total: sql<number>`coalesce(sum(${orderItems.lineTotal} - ${returns.refundAmount}), 0)::int`,
+      orderItemId: returns.orderItemId,
+      refundAmount: returns.refundAmount,
+      lineTotal: orderItems.lineTotal,
     })
     .from(returns)
     .innerJoin(orderItems, eq(orderItems.id, returns.orderItemId))
@@ -652,10 +672,61 @@ export async function sumRetainedReturnFees(
         eq(returns.status, "refunded"),
         eq(returns.qcOutcome, "pass"),
         isNotNull(returns.refundAmount),
-        sql`${returns.refundAmount} < ${orderItems.lineTotal}`,
       ),
     );
-  return total;
+  return rows.reduce(
+    (sum, r) =>
+      sum + Math.max(0, (paid.get(r.orderItemId) ?? r.lineTotal) - (r.refundAmount ?? 0)),
+    0,
+  );
+}
+
+/**
+ * Works out "refunded" vs "partially_refunded" from everything recorded for the
+ * order so far, and saves it. The one place that decides this, for a Razorpay
+ * refund (recordRefund), a COD refund (recordCodRefundSent) and a refund that
+ * was already on the books when its return was settled (markReturnQc,
+ * recordReturnRefundedExternally).
+ *
+ * Call it with the order row locked, after the return's own write. Returns null
+ * and changes nothing when no refund has been recorded yet: Razorpay's webhook
+ * is still to come and will call this itself.
+ */
+export async function updateOrderRefundStatus(
+  tx: Tx,
+  order: { id: string; discount: number },
+): Promise<OrderRow | null> {
+  const [{ total: cumulativeRefunded }] = await tx
+    .select({
+      total: sql<number>`coalesce(sum(${orderRefundEvents.amountPaise}), 0)::int`,
+    })
+    .from(orderRefundEvents)
+    .where(eq(orderRefundEvents.orderId, order.id));
+  if (cumulativeRefunded <= 0) return null;
+
+  // Compared against what was paid for the items (their prices less the
+  // coupon), NOT order.total: order.total also holds shipping and the COD fee,
+  // which a return never gives back, so an order could never reach it.
+  const [{ total: itemsTotal }] = await tx
+    .select({
+      total: sql<number>`coalesce(sum(${orderItems.lineTotal}), 0)::int`,
+    })
+    .from(orderItems)
+    .where(eq(orderItems.orderId, order.id));
+
+  const paid = await getPaidPerItem([order], tx);
+  const nextStatus = orderRefundStatus({
+    cumulativeRefunded,
+    retainedReturnFees: await sumRetainedReturnFees(tx, order.id, paid),
+    refundableTotal: Math.max(0, itemsTotal - order.discount),
+  });
+
+  const [updated] = await tx
+    .update(orders)
+    .set({ paymentStatus: nextStatus, updatedAt: new Date() })
+    .where(eq(orders.id, order.id))
+    .returning();
+  return updated ?? null;
 }
 
 /**
@@ -672,19 +743,33 @@ export async function getReturnShippingFeeForRefund(
       type: returns.type,
       qcOutcome: returns.qcOutcome,
       refundAmount: returns.refundAmount,
+      orderItemId: returns.orderItemId,
       lineTotal: orderItems.lineTotal,
+      orderId: orders.id,
+      discount: orders.discount,
     })
     .from(returns)
     .innerJoin(orderItems, eq(orderItems.id, returns.orderItemId))
+    .innerJoin(orders, eq(orders.id, orderItems.orderId))
     .where(eq(returns.razorpayRefundId, razorpayRefundId))
     .limit(1);
-  return row ? returnShippingFeeKept(row) : 0;
+  // Without a saved result the refund may be a part of the amount, and the gap
+  // isn't a fee.
+  if (!row?.qcOutcome) return 0;
+  const paid = await getPaidPerItem([{ id: row.orderId, discount: row.discount }]);
+  return returnShippingFeeKept({
+    ...row,
+    paidAmount: paid.get(row.orderItemId) ?? row.lineTotal,
+  });
 }
 
 export async function recordRefund(params: {
   razorpayPaymentId: string;
   razorpayRefundId: string;
   amountRefundedPaise: number;
+  /** The return this refund was issued for, from the notes markReturnQc puts on
+   *  it. Absent on a refund made in the Razorpay dashboard. */
+  returnId?: string;
 }): Promise<{ order: OrderRow; isDuplicate: boolean } | null> {
   await ensureOrderRefundEventsTable();
 
@@ -727,54 +812,10 @@ export async function recordRefund(params: {
       return { order, isDuplicate: true };
     }
 
-    const [{ total: cumulativeRefunded }] = await tx
-      .select({
-        total: sql<number>`coalesce(sum(${orderRefundEvents.amountPaise}), 0)::int`,
-      })
-      .from(orderRefundEvents)
-      .where(eq(orderRefundEvents.orderId, order.id));
-
-    // The comparison basis is deliberately the sum of order_items.lineTotal
-    // (the raw, undiscounted unitPrice * quantity snapshotted at checkout),
-    // NOT order.total. order.total = subtotal - discount + shippingFee, but
-    // markReturnQc — the only real producer of a refund event in this
-    // codebase — always computes each refund from the returned item's own
-    // lineTotal alone: shipping is never refunded by anything, and the
-    // coupon discount is never subtracted from any individual item's
-    // refund. Comparing against order.total therefore gets both directions
-    // wrong: an order under the free-shipping threshold can never reach
-    // order.total via item refunds alone (permanently stuck at
-    // "partially_refunded" even once every item is refunded — the exact bug
-    // this function exists to fix), and a discounted order can cross
-    // order.total before every item is actually refunded (a premature
-    // "refunded" flip while a real item was never returned). Summing the
-    // items' own lineTotal is the true ceiling every real refund event is
-    // drawn from, so it's the only basis that can't be wrong in either
-    // direction regardless of shipping or discount.
-    const [{ total: refundableTotal }] = await tx
-      .select({
-        total: sql<number>`coalesce(sum(${orderItems.lineTotal}), 0)::int`,
-      })
-      .from(orderItems)
-      .where(eq(orderItems.orderId, order.id));
-
-    // Return-shipping fees deliberately kept back count as settled — see
-    // sumRetainedReturnFees. Read AFTER the lock on `orders` above, which is
-    // what guarantees markReturnQc's own write of this return (status
-    // "refunded", qcOutcome "pass", the net refundAmount) has committed.
-    const retainedReturnFees = await sumRetainedReturnFees(tx, order.id);
-
-    const nextStatus = orderRefundStatus({
-      cumulativeRefunded,
-      retainedReturnFees,
-      refundableTotal,
-    });
-
-    const [updatedOrder] = await tx
-      .update(orders)
-      .set({ paymentStatus: nextStatus, updatedAt: new Date() })
-      .where(eq(orders.id, order.id))
-      .returning();
+    // After the lock on `orders` above, which is what guarantees markReturnQc's
+    // own write of this return (status "refunded", qcOutcome "pass", the net
+    // refundAmount) has committed.
+    const updatedOrder = await updateOrderRefundStatus(tx, order);
 
     // Resolve the return that triggered this refund (idempotent — a return
     // row can only reach "refunded" once, guarded elsewhere by markReturnQc's
@@ -789,6 +830,33 @@ export async function recordRefund(params: {
           ne(returns.status, "refunded"),
         ),
       );
+
+    // The refund went through but the inspection it belonged to was never saved
+    // (the save failed right after Razorpay accepted it). Note the refund on the
+    // return so its credit note names the right item, but leave the return open:
+    // the admin still has to finish the inspection, which restocks the piece and
+    // tells the customer. markReturnQc finds this refund and won't send another.
+    if (params.returnId) {
+      // Matched here, not in the WHERE: a refund's notes can be typed by hand in
+      // the Razorpay dashboard, and text that isn't an id would fail the query.
+      const onOrder = await tx
+        .select({ id: returns.id })
+        .from(returns)
+        .innerJoin(orderItems, eq(orderItems.id, returns.orderItemId))
+        .where(eq(orderItems.orderId, order.id));
+      if (onOrder.some((r) => r.id === params.returnId)) {
+        await tx
+          .update(returns)
+          .set({ razorpayRefundId: params.razorpayRefundId })
+          .where(
+            and(
+              eq(returns.id, params.returnId),
+              eq(returns.status, "received"),
+              isNull(returns.razorpayRefundId),
+            ),
+          );
+      }
+    }
 
     return { order: updatedOrder ?? order, isDuplicate: false };
   });
@@ -850,12 +918,10 @@ export async function recordRefund(params: {
  *   line, never a fresh GST calculation on the raw refunded amount at
  *   discount=0 (that undercounted the discount and overstated the credit
  *   note's tax whenever the order had a coupon — see PR review history).
- *   markReturnQc refunds the item's raw, pre-discount lineTotal (its own
- *   comment: "the coupon discount is never subtracted from any individual
- *   item's refund"), which can exceed what that item's discounted,
- *   actually-invoiced share was taxed on — a credit note can never reverse
- *   more GST than was charged, so the item's real tax split is scaled by
- *   the refund's fraction of the item's raw price, capped at 1.
+ *   The item's real tax split is scaled by the refund's fraction of what was
+ *   paid for it (its discounted line), capped at 1: a credit note can never
+ *   reverse more GST than was charged, and an older request on a coupon order
+ *   can still refund more than the item cost.
  * - Fallback: no return row to resolve the specific item from (a
  *   manual/dashboard refund — see AARNA-001067/AARNA-001138 in CLAUDE.md).
  *   Allocates proportionally across the order's own rateBreakdown, flagged
@@ -875,7 +941,7 @@ export async function recordRefund(params: {
  * path and insertCodRefundCreditNote's manual-COD-refund path below — same
  * math either way, only how the refund itself was actually sent differs.
  * See ensureCreditNoteForRefund's own docstring for the full reasoning
- * (why this scales the item's raw refund by its discounted share, why
+ * (why the refund is measured against the item's discounted share, why
  * rounding drift is absorbed into the taxable value, why the ideal total is
  * capped at the item's real discounted value).
  */
@@ -890,8 +956,8 @@ function scaleGstForRefundedItem(
   rateBreakdown: GstRateBreakdown[];
 } {
   const itemFraction =
-    matchedLine.lineTotal > 0
-      ? Math.min(1, amountRefundedPaise / matchedLine.lineTotal)
+    matchedLine.discountedLineTotal > 0
+      ? Math.min(1, amountRefundedPaise / matchedLine.discountedLineTotal)
       : 0;
 
   const scaledTaxable = Math.round(matchedLine.taxableAmount * itemFraction);
@@ -958,15 +1024,17 @@ async function ensureCreditNoteForRefund(
       (order.shippingAddress as { state?: string })?.state ?? "",
     );
 
-    const allItems = await tx
-      .select({
-        id: orderItems.id,
-        unitPrice: orderItems.unitPriceSnapshot,
-        quantity: orderItems.quantity,
-        lineTotal: orderItems.lineTotal,
-      })
-      .from(orderItems)
-      .where(eq(orderItems.orderId, order.id));
+    const allItems = inShareOrder(
+      await tx
+        .select({
+          id: orderItems.id,
+          unitPrice: orderItems.unitPriceSnapshot,
+          quantity: orderItems.quantity,
+          lineTotal: orderItems.lineTotal,
+        })
+        .from(orderItems)
+        .where(eq(orderItems.orderId, order.id)),
+    );
 
     // Real, discount-adjusted GST for every line on this order — the same
     // calculation buildInvoiceData used to generate the original tax
@@ -1123,15 +1191,17 @@ export async function insertCodRefundCreditNote(params: {
     (order.shippingAddress as { state?: string })?.state ?? "",
   );
 
-  const allItems = await db
-    .select({
-      id: orderItems.id,
-      unitPrice: orderItems.unitPriceSnapshot,
-      quantity: orderItems.quantity,
-      lineTotal: orderItems.lineTotal,
-    })
-    .from(orderItems)
-    .where(eq(orderItems.orderId, order.id));
+  const allItems = inShareOrder(
+    await db
+      .select({
+        id: orderItems.id,
+        unitPrice: orderItems.unitPriceSnapshot,
+        quantity: orderItems.quantity,
+        lineTotal: orderItems.lineTotal,
+      })
+      .from(orderItems)
+      .where(eq(orderItems.orderId, order.id)),
+  );
 
   const gst = calculateOrderGst(
     allItems.map((i) => ({
@@ -1445,59 +1515,89 @@ export async function applyDelhiveryStatus(
   const next = mapDelhiveryStatus(statusLabel, statusType);
   if (!next) return { matched: false, applied: false, newlyDelivered: false };
 
-  const [order] = await db
-    .select()
-    .from(orders)
-    .where(eq(orders.awbNumber, awb))
-    .limit(1);
-  if (!order) return { matched: false, applied: false, newlyDelivered: false };
+  const { found, changes } = await db.transaction(async (tx) => {
+    // Locked before deciding anything: the webhook, the sync cron and an admin
+    // can all move the same order at once. Each waits its turn and decides from
+    // what the one before it left, so a delivery is announced once and an older
+    // scan can't overwrite it. An AWB belongs to one order (attachAwbNumber
+    // refuses a second), but an older duplicate must not leave one of them stuck.
+    const found = await tx
+      .select()
+      .from(orders)
+      .where(eq(orders.awbNumber, awb))
+      .orderBy(orders.id)
+      .for("update");
 
-  if (!canTransitionFulfillment(order.fulfillmentStatus, next)) {
-    return { matched: true, applied: false, newlyDelivered: false, orderNumber: order.orderNumber };
-  }
+    const changes: DeliveryChange[] = [];
+    for (const order of found) {
+      if (!canTransitionFulfillment(order.fulfillmentStatus, next)) continue;
+      const isNew = order.fulfillmentStatus !== next;
 
-  const newlyDelivered = next === "delivered" && order.fulfillmentStatus !== "delivered";
-  const newlyReturned = next === "returned" && order.fulfillmentStatus !== "returned";
-
-  // Whether THIS call is the one that flips a COD order's cash-collected
-  // status — a courier "Delivered" scan is our proxy for "cash was
-  // collected" (see lib/checkout/cod.ts's design notes), the same way a
-  // Razorpay capture is trusted as "paid" without waiting for bank
-  // settlement. Computed from a guarded conditional UPDATE inside the same
-  // transaction as the fulfillment write below, not from the `order`
-  // snapshot read above — that snapshot can be stale under concurrency
-  // (the real-time webhook and the 5-minute sync cron can both observe the
-  // same delivery near-simultaneously), and a stale-snapshot decision here
-  // is exactly the class of bug markOrderPaid's own comment warns about:
-  // it would risk both calls believing they need to run the paid-order side
-  // effects (coupon usage) and double-counting a redemption.
-  let codJustCollected = false;
-
-  await db.transaction(async (tx) => {
-    await tx
-      .update(orders)
-      .set({
-        fulfillmentStatus: next,
-        updatedAt: new Date(),
-        // coalesce, not an unconditional set — Delhivery can push "delivered"
-        // more than once (retries), and a repeat push must not push the
-        // return window's start date forward.
-        ...(next === "delivered"
-          ? { deliveredAt: sql`coalesce(${orders.deliveredAt}, now())` }
-          : {}),
-      })
-      .where(eq(orders.awbNumber, awb));
-
-    if (newlyDelivered && order.paymentMethod === "cod") {
-      const flipped = await tx
+      await tx
         .update(orders)
-        .set({ paymentStatus: "paid" })
-        .where(and(eq(orders.awbNumber, awb), eq(orders.paymentStatus, "cod_pending")))
-        .returning({ id: orders.id });
-      codJustCollected = flipped.length > 0;
+        .set({
+          fulfillmentStatus: next,
+          updatedAt: new Date(),
+          // coalesce, not an unconditional set — Delhivery can push "delivered"
+          // more than once (retries), and a repeat push must not push the
+          // return window's start date forward.
+          ...(next === "delivered"
+            ? { deliveredAt: sql`coalesce(${orders.deliveredAt}, now())` }
+            : {}),
+        })
+        .where(eq(orders.id, order.id));
+
+      // Whether THIS call is the one that flips a COD order's cash-collected
+      // status — a courier "Delivered" scan is our proxy for "cash was
+      // collected" (see lib/checkout/cod.ts's design notes), the same way a
+      // Razorpay capture is trusted as "paid" without waiting for bank
+      // settlement. The paid-order side effects (coupon usage) hang on it, so
+      // it comes from the row this UPDATE really changed.
+      let codJustCollected = false;
+      if (isNew && next === "delivered" && order.paymentMethod === "cod") {
+        const flipped = await tx
+          .update(orders)
+          .set({ paymentStatus: "paid" })
+          .where(and(eq(orders.id, order.id), eq(orders.paymentStatus, "cod_pending")))
+          .returning({ id: orders.id });
+        codJustCollected = flipped.length > 0;
+      }
+
+      changes.push({
+        order,
+        newlyDelivered: isNew && next === "delivered",
+        newlyReturned: isNew && next === "returned",
+        codJustCollected,
+      });
     }
+    return { found, changes };
   });
 
+  if (found.length === 0) return { matched: false, applied: false, newlyDelivered: false };
+
+  for (const change of changes) announceDeliveryChange(change, awb);
+
+  return {
+    matched: true,
+    applied: changes.length > 0,
+    newlyDelivered: changes.some((c) => c.newlyDelivered),
+    orderNumber: found[0].orderNumber,
+  };
+}
+
+interface DeliveryChange {
+  /** The order as it was just before this change. */
+  order: OrderRow;
+  newlyDelivered: boolean;
+  newlyReturned: boolean;
+  codJustCollected: boolean;
+}
+
+/** The messages and coupon counting that follow a delivery status change. */
+function announceDeliveryChange(
+  { order, newlyDelivered, newlyReturned, codJustCollected }: DeliveryChange,
+  awb: string,
+): void {
   if (newlyDelivered) {
     after(() =>
       notifyWhatsApp({
@@ -1579,14 +1679,12 @@ export async function applyDelhiveryStatus(
     after(() =>
       alertAdminSuspiciousActivity({
         event: "Shipment returned to origin — needs inspection before restocking",
-        detail: `Order ${order.orderNumber} (AWB ${awb}) was returned to origin by Delhivery. Stock was NOT automatically restocked — inspect the parcel for transit damage or tampering first, then add it back via /studio/inventory if it's sellable.`,
+        detail: `Order ${order.orderNumber} (AWB ${awb}) was returned to origin by Delhivery. Stock was NOT automatically restocked — inspect the parcel for transit damage or tampering first, then add it back via /studio/inventory if it's sellable. ${refundNote(order).text}`,
       }).catch((err) => {
         console.error("[delhivery status sync] RTO alert failed:", awb, err);
       }),
     );
   }
-
-  return { matched: true, applied: true, newlyDelivered, orderNumber: order.orderNumber };
 }
 
 /**
@@ -1623,13 +1721,12 @@ export async function syncInFlightShipmentStatuses(): Promise<{
       and(
         inArray(orders.fulfillmentStatus, ["shipped", "out_for_delivery"]),
         isNotNull(orders.awbNumber),
-        // A manually-recorded shipment (markOrderShippedManually — e.g.
-        // handed to Porter, or hand-delivered) has no real Delhivery
-        // waybill to poll. Without this, every one of those would sit
-        // "shipped" forever and this loop would call trackShipment() on a
-        // fake AWB every 5 minutes indefinitely, erroring every single
-        // time — Delhivery will never recognize it.
-        sql`${orders.awbNumber} NOT LIKE 'MANUAL:%'`,
+        // Neither of these is a waybill, so Delhivery has nothing to say about
+        // them: a shipment sent some other way (markOrderShippedManually), and
+        // the claim left on an order whose AWB wasn't saved
+        // (createDelhiveryShipment).
+        notLike(orders.awbNumber, MANUAL_SHIPMENT_LIKE),
+        ne(orders.awbNumber, "PENDING"),
       ),
     );
 
@@ -1692,8 +1789,11 @@ export function buildInvoiceData(
     interState,
   );
 
+  // The date in India: servers run on UTC, which put yesterday's date on
+  // everything ordered between midnight and 5:30 AM.
   const fmt = (d: Date) =>
     d.toLocaleDateString("en-IN", {
+      timeZone: "Asia/Kolkata",
       day: "2-digit",
       month: "2-digit",
       year: "numeric",

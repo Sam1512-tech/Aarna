@@ -1,10 +1,14 @@
 "use client";
 
+import Image from "next/image";
 import Link from "next/link";
 import { Heart, ShoppingBag, X } from "lucide-react";
-import { useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 import { addToCart } from "@/lib/actions/cart";
-import { removeFromWishlist } from "@/lib/actions/account";
+import { getWishlist, removeFromWishlist } from "@/lib/actions/account";
+import { actionErrorMessage } from "@/lib/action-error";
+import { optimizedImageUrl } from "@/lib/media";
+import { toWishlistRow, type WishlistRow } from "@/lib/wishlist";
 import { useCartCount } from "@/store/cart-count";
 import { formatINR } from "@/lib/utils";
 
@@ -12,31 +16,45 @@ import { formatINR } from "@/lib/utils";
 // cart-view.tsx) — same honest silent/low/out convention everywhere.
 const LOW_STOCK_THRESHOLD = 3;
 
-export interface WishlistRow {
-  variantId: string;
-  productSlug: string;
-  productTitle: string;
-  variantLabel: string | null;
-  imageUrl: string | null;
-  unitPrice: number;
-  /** Real, live stock (0 if deactivated) — not just a boolean, so this page
-   *  can say the same honest thing cart/PDP already say. */
-  stock: number;
-}
-
 interface AccountWishlistViewProps {
   items: WishlistRow[];
 }
 
 export function AccountWishlistView({ items: initial }: AccountWishlistViewProps) {
   const [items, setItems] = useState<WishlistRow[]>(initial);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  // Pieces with a request running, and pieces just moved that are fading out.
+  // Sets, because a second piece can be tapped while the first is still going.
+  const [busyIds, setBusyIds] = useState<Set<string>>(new Set());
+  const [movedIds, setMovedIds] = useState<Set<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
-  const [movedId, setMovedId] = useState<string | null>(null);
   const [, startTransition] = useTransition();
 
+  // Goes up each time the shopper changes the list, so a re-read that started
+  // before the change can't bring a removed piece back.
+  const changes = useRef(0);
+
+  // Re-read the list whenever this page appears: pressing Back brings it back
+  // exactly as it was first loaded, moved and removed pieces included.
+  useEffect(() => {
+    const startedAt = changes.current;
+    getWishlist().then(
+      (rows) => {
+        if (changes.current === startedAt) setItems(rows.map(toWishlistRow));
+      },
+      () => {}, // offline or signed out: keep what's on screen
+    );
+    return () => {
+      changes.current += 1;
+    };
+  }, []);
+
+  function setBusy(variantId: string, busy: boolean) {
+    setBusyIds((ids) => withId(ids, variantId, busy));
+  }
+
   function remove(variantId: string) {
-    setBusyId(variantId);
+    changes.current += 1;
+    setBusy(variantId, true);
     setError(null);
     startTransition(async () => {
       try {
@@ -45,29 +63,36 @@ export function AccountWishlistView({ items: initial }: AccountWishlistViewProps
       } catch {
         setError("Couldn't remove item");
       } finally {
-        setBusyId(null);
+        setBusy(variantId, false);
       }
     });
   }
 
   function moveToBag(row: WishlistRow) {
     if (row.stock <= 0) return;
-    setBusyId(row.variantId);
+    changes.current += 1;
+    setBusy(row.variantId, true);
     setError(null);
     startTransition(async () => {
+      let inBag = false;
       try {
         const next = await addToCart(row.variantId, 1);
+        inBag = true;
         useCartCount.getState().set(next.itemCount);
         await removeFromWishlist(row.variantId);
-        setMovedId(row.variantId);
+        setMovedIds((ids) => withId(ids, row.variantId, true));
         window.setTimeout(() => {
           setItems((rows) => rows.filter((r) => r.variantId !== row.variantId));
-          setMovedId(null);
+          setMovedIds((ids) => withId(ids, row.variantId, false));
         }, 900);
-      } catch {
-        setError("Couldn't move to bag");
+      } catch (err) {
+        setError(
+          inBag
+            ? "Added to your bag, but it's still on your wishlist"
+            : actionErrorMessage(err, "Couldn't move to bag"),
+        );
       } finally {
-        setBusyId(null);
+        setBusy(row.variantId, false);
       }
     });
   }
@@ -86,8 +111,9 @@ export function AccountWishlistView({ items: initial }: AccountWishlistViewProps
       ) : null}
       <ul className="mt-5 grid gap-4 sm:grid-cols-2">
         {items.map((row) => {
-          const busy = busyId === row.variantId;
-          const moving = movedId === row.variantId;
+          const moving = movedIds.has(row.variantId);
+          // Still locked while it fades out, or a second tap adds it twice.
+          const busy = moving || busyIds.has(row.variantId);
           return (
             <li
               key={row.variantId}
@@ -101,11 +127,12 @@ export function AccountWishlistView({ items: initial }: AccountWishlistViewProps
                 aria-label={row.productTitle}
               >
                 {row.imageUrl ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
-                    src={row.imageUrl}
+                  <Image
+                    src={optimizedImageUrl(row.imageUrl)}
                     alt={row.productTitle}
-                    className="h-full w-full object-cover"
+                    fill
+                    sizes="86px"
+                    className="object-cover"
                   />
                 ) : (
                   <div className="cloth-window h-full w-full" />
@@ -172,6 +199,13 @@ export function AccountWishlistView({ items: initial }: AccountWishlistViewProps
       </ul>
     </div>
   );
+}
+
+function withId(ids: Set<string>, id: string, present: boolean): Set<string> {
+  const next = new Set(ids);
+  if (present) next.add(id);
+  else next.delete(id);
+  return next;
 }
 
 function WishlistEmpty() {

@@ -2,6 +2,9 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { LegalPage } from "@/components/storefront/legal-page";
 import { FaqItem, FaqList } from "@/components/storefront/faq-list";
+import { COD_CONVENIENCE_FEE_PAISE } from "@/lib/checkout/cod";
+import { DELIVERY_TIME_MESSAGE } from "@/lib/shipping";
+import { formatINR } from "@/lib/utils";
 
 export const metadata: Metadata = {
   title: "Frequently asked questions",
@@ -39,9 +42,8 @@ export default function FaqPage() {
 
         <FaqItem question="How do I care for my Aarna pieces?">
           <p>
-            Care instructions live on every product page and on the hang tag
-            you receive with your order. As a rule: gentle washes, dry in
-            shade, iron on low. Our{" "}
+            Care instructions live on every product page. As a rule: gentle
+            washes, dry in shade, iron on low. Our{" "}
             <Link href="/fabric-care" className="soft-link text-cocoa">
               Fabric care guide
             </Link>{" "}
@@ -52,27 +54,25 @@ export default function FaqPage() {
         <FaqItem question="Where do you ship?">
           <p>
             We currently ship across India only. International shipping is on
-            our list, but not open yet — subscribe to the newsletter to be
-            told first.
+            our list, but not open yet.
           </p>
         </FaqItem>
 
         <FaqItem question="How long does delivery take?">
           <p>
             Orders are dispatched from our Bengaluru studio within 2 business
-            days. Delhivery, our courier partner, then delivers within{" "}
-            <span className="font-medium text-maroon">4–7 business days</span>{" "}
-            depending on your pincode. Metro pincodes are faster; remote
-            pincodes may take a few days longer.
+            days and delivered by Delhivery, our courier partner.{" "}
+            {DELIVERY_TIME_MESSAGE}
           </p>
         </FaqItem>
 
         <FaqItem question="What payment methods do you accept?">
           <p>
             All Indian cards, UPI, netbanking, and popular wallets — processed
-            securely through Razorpay. We do{" "}
-            <span className="font-medium text-maroon">not</span> offer cash on
-            delivery at this time.
+            securely through Razorpay. We also offer{" "}
+            <span className="font-medium text-maroon">Cash on Delivery</span>{" "}
+            wherever our courier supports it for your pincode, for{" "}
+            {formatINR(COD_CONVENIENCE_FEE_PAISE)} extra.
           </p>
         </FaqItem>
 

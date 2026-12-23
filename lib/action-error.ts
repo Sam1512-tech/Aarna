@@ -40,3 +40,12 @@ export function actionErrorMessage(err: unknown, fallback: string): string {
   }
   return fallback;
 }
+
+/**
+ * True only when a server action refused because nobody is signed in. Use it to
+ * decide whether to send the person to the sign-in page: treating ANY failure as
+ * "not signed in" sent signed-in customers there over a passing network error.
+ */
+export function isSignInRequired(err: unknown): boolean {
+  return actionErrorMessage(err, "").startsWith("Unauthorized — please sign in");
+}

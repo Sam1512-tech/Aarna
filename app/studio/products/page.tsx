@@ -2,6 +2,7 @@ import Link from "next/link";
 import type { Metadata } from "next";
 import {
   AdminEmpty,
+  AdminLoadError,
   AdminPageHeader,
   StatusPill,
   tableClasses,
@@ -10,6 +11,7 @@ import { AutoSubmitForm } from "@/components/admin/auto-submit-form";
 import { DeleteButton } from "@/components/admin/delete-button";
 import { Pagination } from "@/components/admin/pagination";
 import { deleteProduct, getAdminProducts } from "@/lib/actions/admin/products";
+import { loadFailed } from "@/lib/admin/load";
 import { formatINR } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Admin · products" };
@@ -33,15 +35,12 @@ export default async function AdminProductsPage({
     : undefined;
   const search = params.search?.trim() || undefined;
 
-  const result = await getAdminProducts({ status, search, page, pageSize: 20 }).catch(() => ({
-    items: [],
-    total: 0,
-    page: 1,
-    pageSize: 20,
-  }));
+  const result = await getAdminProducts({ status, search, page, pageSize: 20 }).catch(
+    loadFailed("products"),
+  );
 
   const t = tableClasses();
-  const totalPages = Math.max(1, Math.ceil(result.total / result.pageSize));
+  const totalPages = result ? Math.max(1, Math.ceil(result.total / result.pageSize)) : 1;
 
   return (
     <div>
@@ -90,7 +89,9 @@ export default async function AdminProductsPage({
       </AutoSubmitForm>
 
       <div className="mt-6">
-        {result.items.length === 0 ? (
+        {result === null ? (
+          <AdminLoadError what="products" />
+        ) : result.items.length === 0 ? (
           <AdminEmpty
             title="No products yet"
             description="Pieces you add will appear here. Drafts start hidden from the storefront until you set them to active."

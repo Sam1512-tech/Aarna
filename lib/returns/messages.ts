@@ -15,6 +15,7 @@
  */
 
 import type { WhatsappTemplateKey } from "@/lib/whatsapp";
+import { REJECT_REASONS } from "@/lib/returns/reject-reasons";
 
 export type ReturnKind = "return" | "exchange";
 
@@ -55,6 +56,55 @@ export function receivedMessage(
 export function cleanTemplateVariable(text: string, maxLength = 120): string {
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length > maxLength ? `${flat.slice(0, maxLength - 1).trimEnd()}…` : flat;
+}
+
+/** Long enough for the longest note the admin forms accept (400) plus a reason. */
+export const NOTE_VARIABLE_MAX = 450;
+
+/**
+ * How markReturnQc starts its refusal when Razorpay shows a refund it can't tie
+ * to any request. The inspection panel recognises it: the admin has now been
+ * told, so pressing Confirm again is their answer.
+ */
+export const UNLINKED_REFUND_FOUND =
+  "Razorpay already shows a refund on this order that isn't linked to any request";
+
+/** The reason a request was turned down, in words for the customer. Null for
+ *  "other" (the admin's note is the reason) and for a code we don't know. */
+export function rejectionReasonText(reason: string | null | undefined): string | null {
+  if (!reason || reason === "other") return null;
+  return REJECT_REASONS.find((r) => r.value === reason)?.label ?? null;
+}
+
+/** The reason line of the `return_rejected` WhatsApp: the reason, plus any note. */
+export function rejectionMessageText(
+  reason: string | null | undefined,
+  note: string | null | undefined,
+): string {
+  const text = [rejectionReasonText(reason), note?.trim()].filter(Boolean).join(" — ");
+  return cleanTemplateVariable(text || "Not eligible for return", NOTE_VARIABLE_MAX);
+}
+
+// For requests raised before this, no page showed a customer these notes, and
+// they were written that way: "failed" was how an amount got corrected
+// ("customer had used a coupon"). Goes by when the request was raised, which
+// never changes, not by when it was settled: a COD refund settles days after the
+// inspection the note is about.
+const NOTES_SHOWN_FROM = new Date("2026-12-26T00:00:00+05:30");
+
+/**
+ * The admin's note, but only where it was written for the customer: a rejected
+ * request, or one that failed inspection. On anything else it's an internal
+ * remark ("refunded from the Razorpay dashboard…") and must not leave the admin.
+ */
+export function noteForCustomer(r: {
+  status: string;
+  qcOutcome: "pass" | "fail" | null;
+  adminNote: string | null;
+  createdAt: Date;
+}): string | null {
+  if (r.status !== "rejected" && r.qcOutcome !== "fail") return null;
+  return r.createdAt >= NOTES_SHOWN_FROM ? r.adminNote : null;
 }
 
 /**
@@ -103,7 +153,10 @@ export function exchangeShippedMessage(v: {
  * symbol), and `refundPaise` is the same amount in paise — only used to decide
  * whether any money is moving at all.
  *
- *  - A return keeps its existing wording exactly.
+ *  - A return paid online says the refund went to the original payment method.
+ *  - A Cash on Delivery return can't say that: nothing has been sent yet. The
+ *    admin still has to pay it by UPI, and `refund_processed` follows once they
+ *    confirm they have.
  *  - An exchange never talks about a refund unless one is genuinely being
  *    issued (the admin chose a partial refund when failing it). The customer
  *    asked for a replacement, so "no refund could be issued" would be a
@@ -115,6 +168,7 @@ export function qcFailedOutcomeLine(
   type: ReturnKind,
   refundPaise: number,
   rupeesText: string,
+  paymentMethod: "prepaid" | "cod",
 ): string {
   const refunding = refundPaise > 0;
   if (type === "exchange") {
@@ -122,7 +176,8 @@ export function qcFailedOutcomeLine(
       ? `We're unable to go ahead with the exchange for this item, so a refund of ₹${rupeesText} is on its way to you.`
       : "We're unable to go ahead with the exchange for this item.";
   }
-  return refunding
-    ? `A refund of ₹${rupeesText} has been processed to your original payment method.`
-    : "No refund could be issued for this item.";
+  if (!refunding) return "No refund could be issued for this item.";
+  return paymentMethod === "cod"
+    ? `A refund of ₹${rupeesText} will be sent to you by UPI.`
+    : `A refund of ₹${rupeesText} has been processed to your original payment method.`;
 }

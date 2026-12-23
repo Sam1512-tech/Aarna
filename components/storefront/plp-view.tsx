@@ -14,6 +14,7 @@ import {
   removeFromWishlist,
 } from "@/lib/actions/account";
 import { useModalLock } from "@/hooks/use-modal-lock";
+import { isSignInRequired } from "@/lib/action-error";
 
 export type SortOption = "newest" | "price_asc" | "price_desc";
 
@@ -43,6 +44,9 @@ interface PlpViewProps {
   categories: PlpCategory[];
   /** When set, the matching sidebar category is highlighted */
   activeCategorySlug?: string | null;
+  /** What the order is called when no sort is picked. Collections come in the
+   *  order the admin arranged, so "Newest" would be wrong there. */
+  defaultSortLabel?: string;
 }
 
 const SORT_LABELS: Record<SortOption, string> = {
@@ -62,6 +66,7 @@ export function PlpView({
   basePath,
   categories,
   activeCategorySlug = null,
+  defaultSortLabel = SORT_LABELS.newest,
 }: PlpViewProps) {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -91,18 +96,18 @@ export function PlpView({
       return next;
     });
     (wasWished ? removeFromWishlist(variantId) : addToWishlist(variantId)).catch(
-      () => {
-        // Most likely not signed in — revert and send them to sign in,
-        // same pattern PDP/search/cart already use for this exact failure.
+      (err) => {
+        // Put the heart back. Only a "please sign in" refusal goes to the
+        // sign-in page — a passing failure must not send a signed-in customer.
         setWished((prev) => {
           const next = new Set(prev);
           if (wasWished) next.add(variantId);
           else next.delete(variantId);
           return next;
         });
-        router.push(
-          `/login/otp?next=${encodeURIComponent(basePath)}`,
-        );
+        if (isSignInRequired(err)) {
+          router.push(`/login?next=${encodeURIComponent(basePath)}`);
+        }
       },
     );
   }
@@ -174,7 +179,11 @@ export function PlpView({
                 <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
                 Filters
               </button>
-              <SortDropdown value={currentSort} onChange={changeSort} />
+              <SortDropdown
+                value={currentSort}
+                onChange={changeSort}
+                defaultLabel={defaultSortLabel}
+              />
             </div>
           </div>
 
@@ -245,9 +254,11 @@ export function PlpView({
 function SortDropdown({
   value,
   onChange,
+  defaultLabel,
 }: {
   value: SortOption;
   onChange: (next: SortOption) => void;
+  defaultLabel: string;
 }) {
   return (
     <label className="flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.18em] text-cocoa">
@@ -259,7 +270,7 @@ function SortDropdown({
       >
         {(Object.keys(SORT_LABELS) as SortOption[]).map((k) => (
           <option key={k} value={k}>
-            {SORT_LABELS[k]}
+            {k === "newest" ? defaultLabel : SORT_LABELS[k]}
           </option>
         ))}
       </select>

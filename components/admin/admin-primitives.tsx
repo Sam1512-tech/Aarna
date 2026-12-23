@@ -128,6 +128,16 @@ export function AdminEmpty({
   );
 }
 
+/** Shown in place of anything that failed to load, so it never looks empty. */
+export function AdminLoadError({ what }: { what: string }) {
+  return (
+    <AdminEmpty
+      title={`Couldn't load ${what}`}
+      description="Something went wrong reading this. Nothing has been lost. Refresh the page to try again."
+    />
+  );
+}
+
 /**
  * Uniform admin table row helper — not a full data-table library, just tokens
  * so every list looks the same. Use with a plain <table> in the page.

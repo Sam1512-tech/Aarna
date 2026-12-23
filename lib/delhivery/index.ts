@@ -10,6 +10,7 @@
 // Override with DELHIVERY_API_BASE_URL.
 
 import { ActionError } from "@/lib/action-error";
+import { UnclearBookingError } from "./unclear-booking";
 
 const DEFAULT_BASE = "https://track.delhivery.com";
 
@@ -37,8 +38,16 @@ class DelhiveryHttpError extends Error {
   }
 }
 
+/**
+ * No call may outlast this. Booking makes two in a row, which must be over
+ * before SHIPMENT_CLAIM_MINUTES, when an admin can say "it isn't there" and book
+ * again (lib/orders/shipping-rules.ts).
+ */
+const ANSWER_WITHIN_MS = 45_000;
+
 async function delhiveryFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${baseUrl()}${path}`, {
+    signal: AbortSignal.timeout(ANSWER_WITHIN_MS),
     ...init,
     headers: {
       Authorization: `Token ${apiToken()}`,
@@ -305,7 +314,13 @@ export async function createShipment(
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: body.toString(),
   }).catch((err) => {
-    throw toAdminFacingError("Delhivery didn't accept the shipment", err);
+    if (err instanceof DelhiveryHttpError && err.status < 500) {
+      throw toAdminFacingError("Delhivery didn't accept the shipment", err);
+    }
+    console.error(`[delhivery] no clear answer for ${input.orderNumber}:`, err);
+    throw new UnclearBookingError(
+      `Delhivery didn't give a clear answer, so this parcel may already be booked. Look for order ${input.orderNumber}${input.waybill ? ` (AWB ${input.waybill})` : ""} in Delhivery's panel. If it's there, use that AWB. If it isn't, the shipment can be created again.`,
+    );
   });
 
   const pkg = result.packages?.[0];

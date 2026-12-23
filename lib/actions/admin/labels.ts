@@ -9,6 +9,15 @@ import { ActionError } from "@/lib/action-error";
 
 const { products, productVariants } = schema;
 
+/**
+ * MRP is optional on the product form (it is only needed to show a discount), but
+ * a tag must always carry one. With none set, the price the size sells at is its
+ * MRP.
+ */
+function tagMrp(mrp: number | null, price: number): number {
+  return mrp ?? price;
+}
+
 // ── Public actions ───────────────────────────────────────────────────────────
 
 /**
@@ -41,7 +50,7 @@ export async function generateHangTagsForProduct(productId: string): Promise<Buf
       size: v.size,
       color: v.color,
       sku: v.sku,
-      mrp: product.mrp,
+      mrp: tagMrp(product.mrp, v.price),
       barcodePng: await generateCode128Png(v.sku),
     })),
   );
@@ -89,6 +98,7 @@ export async function generateHangTagsForVariants(
       productId: products.id,
       productTitle: products.title,
       mrp: products.mrp,
+      price: productVariants.price,
     })
     .from(productVariants)
     .innerJoin(products, eq(products.id, productVariants.productId))
@@ -114,7 +124,7 @@ export async function generateHangTagsForVariants(
         size: v.size,
         color: v.color,
         sku: v.sku,
-        mrp: v.mrp,
+        mrp: tagMrp(v.mrp, v.price),
         barcodePng,
       });
     }

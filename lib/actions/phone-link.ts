@@ -23,7 +23,7 @@
  *     total texts to any one number stay capped however they were requested.
  * A number belongs to whoever proves they hold it NOW: verifying a number that
  * another account had verified moves it (the previous account just loses
- * mobile sign-in and keeps email / Google). The alternative — first claim wins
+ * mobile sign-in and keeps email / Google, and is told so by email). The alternative — first claim wins
  * for ever — would let a recycled number sign its new holder in as the old one.
  * The code is purpose-bound (lib/auth/phone.ts → linkPurpose): a sign-in code
  * can't be typed in here, and a code sent for one account is useless to another.
@@ -52,13 +52,13 @@ import {
   sendFailureTag,
   tail,
 } from "@/lib/auth/phone";
+import { notifyPhoneMoved } from "@/lib/auth/phone-moved";
 import {
   claimLoginCodeAttempt,
-  consumeLoginCode,
   isAdminAccount,
   issueLoginCode,
+  redeemCodeAndSavePhone,
   removeVerifiedPhone,
-  saveVerifiedPhone,
   voidLoginCode,
 } from "@/lib/db/queries/phone-login";
 import { sendOtpSms } from "@/lib/msg91";
@@ -109,7 +109,18 @@ async function resolveCaller(): Promise<Who> {
   // Also makes sure the customers row exists (it self-heals) — the verified
   // number hangs off it.
   const customer = await getCurrentCustomer();
-  if (!customer || customer.id !== user.id) return { kind: "signed_out" };
+  if (!customer) return { kind: "signed_out" };
+  if (customer.id !== user.id) {
+    // getCurrentCustomer may hand back the row for the same confirmed email even
+    // when its id was never this auth user's (lib/db/queries/customer-lookup.ts).
+    // That person is signed in and the row is theirs, but mobile sign-in is keyed
+    // on the sign-in id (the number's row must point at customers.id AND look the
+    // account up by that same id), so it can't work for them: say so, truthfully,
+    // rather than "please sign in" or a "Done" that doesn't work. A row with a
+    // different id AND a different email is someone else's: signed out, as before.
+    const sameEmail = customer.email?.trim().toLowerCase() === user.email.trim().toLowerCase();
+    return { kind: sameEmail ? "not_allowed" : "signed_out" };
+  }
 
   if (await isAdminAccount(user.id, user.email)) return { kind: "not_allowed" };
   return { kind: "ok", customerId: user.id };
@@ -220,12 +231,12 @@ export async function verifyPhoneLinkOtp(input: VerifyPhoneLinkInput): Promise<P
       return fail("bad_code");
     }
 
-    // Single use: if a concurrent request already redeemed this code, stop.
-    if (!(await consumeLoginCode(claimed.id))) return fail("expired");
-
     // Typing the right code proves the person holds this number right now, so
     // it becomes this account's — taking it from any account that had it.
-    await saveVerifiedPhone(who.customerId, phone);
+    // Single use: if a concurrent request already redeemed this code, stop.
+    const saved = await redeemCodeAndSavePhone(claimed.id, who.customerId, phone);
+    if (saved === "used") return fail("expired");
+    notifyPhoneMoved(saved.previous, phone);
 
     return { ok: true, maskedPhone: maskIndianMobile(phone) };
   } catch (err) {

@@ -3,23 +3,37 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Banknote, Check, ChevronDown, Lock, MapPin, Plus, ShieldCheck, Truck } from "lucide-react";
-import { forwardRef, useCallback, useEffect, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useId, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import {
   checkPincodeServiceability,
   initCheckout,
+  releaseMyCheckoutHold,
 } from "@/lib/actions/checkout";
 import { createAddress } from "@/lib/actions/account";
 import { applyCoupon } from "@/lib/actions/cart";
 import { clearStoredCoupon, getStoredCoupon } from "@/lib/cart/coupon-storage";
 import { COD_CONVENIENCE_FEE_PAISE } from "@/lib/checkout/cod";
 import { fetchIndiaPostal } from "@/lib/checkout/india-postal";
+import { PAYMENT_MAY_STILL_ARRIVE } from "@/lib/checkout/messages";
+import { clearCheckoutDraft, openingAddress, readCheckoutDraft, writeCheckoutDraft } from "@/lib/checkout/draft";
 import { INDIA_STATES } from "@/lib/checkout/india-states";
 import type { AddressRow, CartState } from "@/lib/types";
 import { formatINR } from "@/lib/utils";
 import { actionErrorMessage } from "@/lib/action-error";
+import { normalizeIndianMobile } from "@/lib/auth/phone-format";
 
-const FORM_DRAFT_KEY = "aarna-checkout-draft";
+
+/**
+ * A message the form itself decided to show (a pincode it just checked).
+ * onSubmit's catch shows these as written: actionErrorMessage only lets
+ * messages from the server through and replaces everything else with its
+ * generic "Something went wrong", which used to hide all three of them.
+ */
+class FormMessage extends Error {}
+
+/** Longest a placed COD order waits for its address to be saved to the book. */
+const SAVE_ADDRESS_WAIT_MS = 2500;
 
 // Client-side format/typo validation (letters-only names, phone prefix,
 // GSTIN pattern, etc.) was deliberately removed — this form now only checks
@@ -87,23 +101,27 @@ declare global {
 
 interface CheckoutViewProps {
   cart: CartState;
-  prefill: { email: string; phone: string; fullName: string };
+  /** Whose checkout this is — the saved draft belongs to one customer. */
+  customerId: string;
+  prefill: { email: string; phone: string; fullName: string; whatsappOptIn: boolean };
   /** Saved addresses from the account address book — empty if the customer
    *  has none yet. Purely a convenience layer over the same manual form. */
   addresses: AddressRow[];
 }
 
-export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
+export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutViewProps) {
   const router = useRouter();
   // Pre-select the default saved address (or the first one if none is
   // marked default) so the form opens already filled in for a returning
   // customer. `addresses` is server-rendered, not client-fetched, so this
   // is safe to compute once up front rather than in an effect.
-  const initialAddress =
-    addresses.find((a) => a.isDefault) ?? addresses[0] ?? null;
+  const initialAddress = openingAddress(addresses);
   const [selectedAddressId, setSelectedAddressId] = useState<string | null>(
     initialAddress?.id ?? null,
   );
+  // The same value for the draft's auto-save, which runs between renders (picking
+  // an address sets several fields before React has re-rendered).
+  const selectedAddressIdRef = useRef(selectedAddressId);
   const [pincodeStatus, setPincodeStatus] = useState<
     null | {
       serviceable: boolean;
@@ -117,9 +135,14 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
   >(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  // They've read PAYMENT_MAY_STILL_ARRIVE, so the next press is their answer.
+  const toldPaymentMayArrive = useRef(false);
   const [couponCode, setCouponCode] = useState<string | null>(null);
   const [discount, setDiscount] = useState(0);
   const [couponNotice, setCouponNotice] = useState<string | null>(null);
+  // Goes up when the server refuses an order, to check the coupon again.
+  const [refusals, setRefusals] = useState(0);
+  const [phoneError, setPhoneError] = useState<string | null>(null);
   const [paymentMethod, setPaymentMethod] = useState<"prepaid" | "cod">("prepaid");
 
   // COD is only actually selectable once the entered pincode is confirmed
@@ -143,33 +166,45 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
   }, [paymentMethod, codAvailableForPincode]);
 
   // Restore a coupon applied on /cart — re-validate rather than trust the
-  // stored discount, since stock/cart contents may have changed since.
+  // stored discount, since stock/cart contents may have changed since. Runs
+  // again whenever the bag's value changes or the server refused the order.
   useEffect(() => {
     const saved = getStoredCoupon();
     if (!saved) return;
     let cancelled = false;
-    applyCoupon(saved).then((res) => {
-      if (cancelled) return;
-      if (res.ok) {
-        setCouponCode(saved);
-        setDiscount(res.discount);
-      } else {
-        clearStoredCoupon();
-        setCouponNotice(
-          `Your coupon ${saved} is no longer valid and was removed.`,
-        );
-      }
-    });
+    applyCoupon(saved)
+      .catch(() => null)
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.ok) {
+          setCouponCode(saved);
+          setDiscount(res.discount);
+          setCouponNotice(null);
+          return;
+        }
+        setCouponCode(null);
+        setDiscount(0);
+        if (!res || res.tryLater) {
+          // Not a "no" — keep it for next time, and say it isn't in the total.
+          setCouponNotice(
+            `We couldn't check your coupon ${saved} just now, so it isn't applied. Refresh this page in a few minutes to try again.`,
+          );
+        } else {
+          clearStoredCoupon();
+          setCouponNotice(`Your coupon ${saved} was removed: ${res.message}`);
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [cart.subtotal, refusals]);
 
   const {
     register,
     handleSubmit,
     watch,
     setValue,
+    setFocus,
   } = useForm<ShippingForm>({
     defaultValues: {
       // The account's own name/phone are the fallback when there's no saved
@@ -184,7 +219,7 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
       city: initialAddress?.city ?? "",
       state: initialAddress?.state ?? "",
       pincode: initialAddress?.pincode ?? "",
-      whatsappOptIn: true,
+      whatsappOptIn: prefill.whatsappOptIn,
       saveAddress: false,
       gstNumber: "",
     },
@@ -204,7 +239,9 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
   // for future orders" (manual-entry mode only, see below) adds it as a new
   // saved address rather than silently overwriting the one they started from.
   function selectAddress(row: AddressRow | null) {
+    setPhoneError(null);
     setSelectedAddressId(row?.id ?? null);
+    selectedAddressIdRef.current = row?.id ?? null;
     const fields: Array<[keyof ShippingForm, string]> = row
       ? [
           ["fullName", row.fullName],
@@ -229,39 +266,29 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
     }
   }
 
-  // Restore saved draft on mount (auto-save / restore per brief).
+  // Restore this customer's draft on mount. What may come back is decided in
+  // lib/checkout/draft.ts.
   useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(FORM_DRAFT_KEY);
-      if (!raw) return;
-      const draft = JSON.parse(raw) as Partial<ShippingForm>;
-      (Object.keys(draft) as (keyof ShippingForm)[]).forEach((k) => {
-        // email is the signed-in account's email (read-only) — never let a
-        // stale draft from a previous session overwrite it.
-        if (k === "email") return;
-        const v = draft[k];
-        if (v !== undefined && v !== null && v !== "") {
-          setValue(k, v as never, { shouldValidate: false });
-        }
-      });
-    } catch {
-      // ignore corrupt draft
+    const draft = readCheckoutDraft(customerId, addresses);
+    if (!draft) return;
+    selectedAddressIdRef.current = draft.addressId;
+    setSelectedAddressId(draft.addressId);
+    for (const [field, value] of Object.entries(draft.values)) {
+      setValue(field as keyof ShippingForm, value as never, { shouldValidate: false });
     }
-  }, [setValue]);
+    // Once, when the page opens — never again over what's being typed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Auto-save on change. Subscription form instead of `watch()` at render:
   // the render form subscribes the whole component to every field, forcing a
   // full form re-render per keystroke just to write localStorage.
   useEffect(() => {
     const sub = watch((values) => {
-      try {
-        window.localStorage.setItem(FORM_DRAFT_KEY, JSON.stringify(values));
-      } catch {
-        // private mode or quota — fine
-      }
+      writeCheckoutDraft(customerId, addresses, selectedAddressIdRef.current, values);
     });
     return () => sub.unsubscribe();
-  }, [watch]);
+  }, [watch, customerId, addresses]);
 
   // Pincode serviceability — debounced check on change.
   //
@@ -412,6 +439,7 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
     ) => {
       const Razorpay = window.Razorpay;
       if (!Razorpay) {
+        void releaseMyCheckoutHold(razorpay.orderNumber).catch(() => undefined);
         setSubmitError(
           "Payment couldn't open. Please refresh and try again.",
         );
@@ -435,18 +463,23 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
         handler: () => {
           // Server webhook confirms payment + emails invoice asynchronously.
           // Clear the draft and head to the post-payment verification page.
-          try {
-            window.localStorage.removeItem(FORM_DRAFT_KEY);
-          } catch {
-            // ignore
-          }
+          clearCheckoutDraft();
           clearStoredCoupon();
           router.push(`/payment-processing?order=${razorpay.orderNumber}`);
         },
         modal: {
-          ondismiss: () => {
+          ondismiss: async () => {
+            // Put the pieces back on sale now, not in 20 minutes. Unless a
+            // payment started in that window may still go through: calling that
+            // cancelled invites the customer to pay twice.
+            const { paymentUnderWay } = await releaseMyCheckoutHold(
+              razorpay.orderNumber,
+            ).catch(() => ({ paymentUnderWay: false }));
+            toldPaymentMayArrive.current = paymentUnderWay;
             setSubmitError(
-              "Payment was cancelled. Your details are saved — try again whenever you're ready.",
+              paymentUnderWay
+                ? PAYMENT_MAY_STILL_ARRIVE
+                : "Payment was cancelled. Your details are saved — try again whenever you're ready.",
             );
             setSubmitting(false);
           },
@@ -457,6 +490,25 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
     [router],
   );
 
+  /**
+   * initCheckout, plus: when it refuses, whatever this page is showing is out of
+   * date (a price, the stock, the bag, the coupon), so load it again — otherwise
+   * the customer would press the same button and be refused the same way.
+   */
+  async function placeOrder(input: Parameters<typeof initCheckout>[0]) {
+    try {
+      return await initCheckout(input);
+    } catch (err) {
+      // Only for an answer from the server: refreshing over a dropped connection
+      // would swap this page for the browser's "you're offline" one.
+      if (actionErrorMessage(err, "")) {
+        setRefusals((n) => n + 1);
+        router.refresh();
+      }
+      throw err;
+    }
+  }
+
   async function onSubmit(data: ShippingForm) {
     // Belt-and-braces against a double-tap/double-submit racing ahead of
     // the disabled={submitting} button re-render (real on a slow
@@ -466,6 +518,12 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
     // in-flight request.
     if (submitting) return;
     setSubmitError(null);
+    // The server refuses these too; said here, next to the field it's about.
+    if (!normalizeIndianMobile(data.phone)) {
+      setPhoneError("Enter a valid 10-digit Indian mobile number");
+      setFocus("phone");
+      return;
+    }
     setSubmitting(true);
     // Trimmed explicitly — not a format check (nothing here gets rejected
     // for being untrimmed), just avoiding a repeat of the exact whitespace
@@ -494,7 +552,7 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
           postalHint: null,
           reason: "This pincode isn't in the postal database",
         });
-        throw new Error("Please enter a valid Indian pincode.");
+        throw new FormMessage("Please enter a valid Indian pincode.");
       }
       // postal.status === "unknown" (lookup failed) falls through and defers
       // to Delhivery's own serviceability check, same as the debounced check.
@@ -510,7 +568,7 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
           reason: "We don't deliver to this pincode yet",
           codServiceable: gate.codServiceable,
         });
-        throw new Error(
+        throw new FormMessage(
           "Sorry — we don't deliver to that pincode yet.",
         );
       }
@@ -533,7 +591,7 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
           codServiceable: false,
         });
         setPaymentMethod("prepaid");
-        throw new Error(
+        throw new FormMessage(
           "Cash on Delivery isn't available for this pincode — switched you to online payment.",
         );
       }
@@ -548,16 +606,7 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
         pincode: trimmedPincode,
       };
 
-      // Save to the address book if asked — best-effort, fire-and-forget.
-      // Never let this delay or block payment; worst case the customer just
-      // has to retype it next time.
-      if (data.saveAddress) {
-        createAddress(shippingAddress).catch((err) => {
-          console.error("[checkout] save address failed:", err);
-        });
-      }
-
-      const result = await initCheckout({
+      const result = await placeOrder({
         email: data.email,
         shippingAddress,
         billingSameAsShipping: true,
@@ -565,17 +614,43 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
         couponCode: couponCode ?? undefined,
         gstNumber: data.gstNumber || undefined,
         paymentMethod,
+        expectedTotal: previewTotal,
+        orderAnyway: toldPaymentMayArrive.current,
       });
+      toldPaymentMayArrive.current = false;
+
+      // Save to the address book if asked — only now that the server has
+      // accepted the address (a rejected phone, pincode or stock problem used to
+      // be saved anyway, and a retry saved it again), and only for an address
+      // typed here: the "save" tick can still be ON from earlier even though its
+      // checkbox is hidden once a saved address is picked, which would copy that
+      // saved address. Best-effort: never blocks payment; the server won't add a
+      // copy of an address that's already in the book.
+      const saving =
+        selectedAddressId === null && data.saveAddress
+          ? createAddress({
+              ...shippingAddress,
+              phone: normalizeIndianMobile(shippingAddress.phone) ?? shippingAddress.phone,
+            }).catch((err) => {
+              console.error("[checkout] save address failed:", err);
+            })
+          : null;
 
       if (result.paymentMethod === "cod") {
+        // Give the address a moment to finish saving, but never wait on it: the
+        // order is already placed and the bag already emptied, so a save that
+        // hangs must not leave the customer on a stuck "placing order" button,
+        // wondering whether to order again.
+        if (saving) {
+          await Promise.race([
+            saving,
+            new Promise((resolve) => setTimeout(resolve, SAVE_ADDRESS_WAIT_MS)),
+          ]);
+        }
         // Order is already fully placed (cod_pending, invoiced, confirmation
         // email sent) — nothing left to do but land on the confirmation page,
         // same cleanup Razorpay's own success handler does below.
-        try {
-          window.localStorage.removeItem(FORM_DRAFT_KEY);
-        } catch {
-          // ignore
-        }
+        clearCheckoutDraft();
         clearStoredCoupon();
         router.push(`/order-confirmation/${result.orderNumber}`);
         return;
@@ -588,7 +663,10 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
       });
     } catch (err) {
       const message =
-        actionErrorMessage(err, "Something went wrong. Please try again.");
+        err instanceof FormMessage
+          ? err.message
+          : actionErrorMessage(err, "Something went wrong. Please try again.");
+      if (message === PAYMENT_MAY_STILL_ARRIVE) toldPaymentMayArrive.current = true;
       setSubmitError(message);
       setSubmitting(false);
     }
@@ -628,7 +706,8 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
               <Field
                 label="Phone number"
                 hint="10-digit Indian mobile"
-                {...register("phone")}
+                {...register("phone", { onChange: () => setPhoneError(null) })}
+                error={phoneError}
                 type="tel"
                 inputMode="numeric"
                 autoComplete="tel"
@@ -1053,11 +1132,13 @@ function Legend({ children }: { children: React.ReactNode }) {
 interface FieldProps extends React.InputHTMLAttributes<HTMLInputElement> {
   label: string;
   hint?: string;
+  error?: string | null;
 }
 const Field = forwardRef<HTMLInputElement, FieldProps>(function Field(
-  { label, hint, ...rest },
+  { label, hint, error, ...rest },
   ref,
 ) {
+  const errorId = useId();
   return (
     <label className="block">
       <span className="block text-[11px] font-medium uppercase tracking-[0.18em] text-charcoal/65">
@@ -1066,9 +1147,17 @@ const Field = forwardRef<HTMLInputElement, FieldProps>(function Field(
       <input
         ref={ref}
         {...rest}
-        className="mt-2 block w-full rounded-xl border border-cocoa/18 bg-cream px-4 py-3 text-base text-charcoal outline-none transition duration-500 placeholder:text-charcoal/35 focus:border-cocoa"
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? errorId : undefined}
+        className={`mt-2 block w-full rounded-xl border bg-cream px-4 py-3 text-base text-charcoal outline-none transition duration-500 placeholder:text-charcoal/35 focus:border-cocoa ${
+          error ? "border-burnt-red" : "border-cocoa/18"
+        }`}
       />
-      {hint ? (
+      {error ? (
+        <span id={errorId} role="alert" className="mt-1.5 block text-xs text-burnt-red">
+          {error}
+        </span>
+      ) : hint ? (
         <span className="mt-1.5 block text-xs text-charcoal/50">
           {hint}
         </span>

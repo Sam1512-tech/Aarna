@@ -51,6 +51,7 @@ describe("supabase email hook — action-type routing", () => {
     sendEmail.mockClear();
     process.env.SUPABASE_AUTH_HOOK_SECRET = SECRET;
     process.env.NEXT_PUBLIC_SUPABASE_URL = "https://proj.supabase.co";
+    process.env.NEXT_PUBLIC_APP_URL = "https://shopaarna.in";
   });
   afterEach(() => vi.resetModules());
 
@@ -106,6 +107,8 @@ describe("supabase email hook — action-type routing", () => {
     const arg = sendEmail.mock.calls[0][0];
     expect(arg.subject).toBe("Reset your password — Aarna");
     expect(arg.templateKey).toBe("password_reset");
+    // Our own page, which works in any browser — not Supabase's.
+    expect(arg.data.resetUrl).toBe("https://shopaarna.in/auth/confirm?token_hash=hash_xyz&type=recovery");
   });
 
   it("rejects an unsigned request with 401", async () => {
