@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { LegalList, LegalPage } from "@/components/storefront/legal-page";
-import { FREE_SHIPPING_MESSAGE } from "@/lib/shipping";
+import { DELIVERY_TIME_MESSAGE, FREE_SHIPPING_MESSAGE } from "@/lib/shipping";
 
 export const metadata: Metadata = {
   title: "Shipping policy",
@@ -19,7 +19,7 @@ export default function ShippingPolicyPage() {
         items={[
           `${FREE_SHIPPING_MESSAGE} — no minimum order value.`,
           "Orders are processed within 1–2 business days.",
-          "Orders to Bengaluru typically arrive in 2–3 days; delivery elsewhere in India typically takes about 5 days, depending on location.",
+          DELIVERY_TIME_MESSAGE,
           "Customers will receive tracking details via email/SMS once the order is dispatched.",
           "Delays caused by courier partners, natural calamities, or unforeseen circumstances are beyond our control.",
         ]}

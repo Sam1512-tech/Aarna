@@ -139,8 +139,13 @@ function ReviewModal({
 
         <div className="overflow-y-auto p-6 md:p-8">
           <div className="space-y-4">
-            <label className="block">
-              <span className="block text-[11px] font-medium uppercase tracking-[0.18em] text-charcoal/55">
+            {/* Not a <label>: a tap on a label counts as a tap on the first
+                button inside it, so a near miss set the rating to 1. */}
+            <div role="group" aria-labelledby="rate-product-stars">
+              <span
+                id="rate-product-stars"
+                className="block text-[11px] font-medium uppercase tracking-[0.18em] text-charcoal/55"
+              >
                 Your rating
               </span>
               <div className="mt-2 flex gap-1">
@@ -150,6 +155,7 @@ function ReviewModal({
                     type="button"
                     onClick={() => setRating(n)}
                     aria-label={`${n} star${n > 1 ? "s" : ""}`}
+                    aria-pressed={n === rating}
                     className="p-2"
                   >
                     <Star
@@ -163,7 +169,7 @@ function ReviewModal({
                   </button>
                 ))}
               </div>
-            </label>
+            </div>
 
             <label className="block">
               <span className="block text-[11px] font-medium uppercase tracking-[0.18em] text-charcoal/55">
