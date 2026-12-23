@@ -41,7 +41,8 @@ export default async function SearchPage({
         mrp: p.mrp,
         image: p.image,
         fabric: p.fabric,
-        defaultVariantId: defaultVariants.get(p.id) ?? null,
+        defaultVariantId: defaultVariants.get(p.id)?.id ?? null,
+        inStock: defaultVariants.get(p.id)?.inStock ?? false,
         categorySlug: p.categoryId
           ? (categoryIdToSlug.get(p.categoryId) ?? null)
           : null,

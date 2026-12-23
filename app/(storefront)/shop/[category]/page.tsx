@@ -117,7 +117,7 @@ export default async function ShopCategoryPage({
       eyebrow="the wardrobe"
       title={category.name}
       products={list.items.map((p) =>
-        toProductCardData(p, undefined, defaultVariants.get(p.id) ?? null),
+        toProductCardData(p, undefined, defaultVariants.get(p.id)?.id ?? null),
       )}
       total={list.total}
       page={list.page}

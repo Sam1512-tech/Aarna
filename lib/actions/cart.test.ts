@@ -12,6 +12,8 @@ const h = vi.hoisted(() => ({
   rateAllowed: true,
   priced: { ok: true, code: "WELCOME", discount: 100 } as Record<string, unknown>,
   cookieDeleted: false,
+  auth: null as unknown as { data: { user: { id: string; email: string } | null }; error: Error | null },
+  lookupFails: false,
   fake: null as unknown as ReturnType<typeof import("@/lib/test-utils/fake-db").createFakeDb>,
 }));
 
@@ -30,10 +32,15 @@ vi.mock("next/headers", () => ({
 }));
 vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServerClient: async () => ({
-    auth: { getUser: async () => ({ data: { user: { id: "cust-1", email: "asha@example.com" } } }) },
+    auth: { getUser: async () => h.auth },
   }),
 }));
-vi.mock("@/lib/db/queries/customer-lookup", () => ({ findCustomerForAuthUser: async () => ({ id: "cust-1" }) }));
+vi.mock("@/lib/db/queries/customer-lookup", () => ({
+  findCustomerForAuthUser: async () => {
+    if (h.lookupFails) throw new Error("connection dropped");
+    return { id: "cust-1" };
+  },
+}));
 vi.mock("@/lib/security/rate-limit", () => ({
   RATE_LIMITS: { couponApplyByIp: {} },
   getClientIp: async () => "203.0.113.9",
@@ -41,6 +48,7 @@ vi.mock("@/lib/security/rate-limit", () => ({
 }));
 vi.mock("@/lib/cart/coupon", () => ({ priceCoupon: async () => h.priced }));
 
+import { AuthRetryableFetchError, AuthSessionMissingError } from "@supabase/supabase-js";
 import { createFakeDb } from "@/lib/test-utils/fake-db";
 import { addToCart, applyCoupon, getCart, mergeGuestCartOnLogin } from "./cart";
 
@@ -71,6 +79,8 @@ beforeEach(() => {
   h.mergeFails = false;
   h.rateAllowed = true;
   h.cookieDeleted = false;
+  h.auth = { data: { user: { id: "cust-1", email: "asha@example.com" } }, error: null };
+  h.lookupFails = false;
   h.fake = createFakeDb(answer);
 });
 
@@ -105,6 +115,30 @@ describe("getCart", () => {
       { ...line, variantId: "v3", productStatus: "active", isActive: false },
     ];
     expect((await getCart()).lines.map((l) => [l.stock, l.inStock])).toEqual([[5, true], [0, false], [0, false]]);
+  });
+});
+
+describe("whose bag it is", () => {
+  const cartsAsked = () => h.fake.queries.filter((q) => q.table === "carts").map((q) => q.where);
+
+  it("signed out is a guest", async () => {
+    h.auth = { data: { user: null }, error: new AuthSessionMissingError() };
+    await getCart();
+    expect(cartsAsked()).toEqual([expect.stringContaining("guest-token")]);
+  });
+
+  it.each([
+    ["the database didn't answer", () => void (h.lookupFails = true)],
+    [
+      "the sign-in service didn't answer",
+      () => void (h.auth = { data: { user: null }, error: new AuthRetryableFetchError("fetch failed", 0) }),
+    ],
+  ])("%s: fails, and never falls back to a guest's bag", async (_, breakIt) => {
+    breakIt();
+    await expect(getCart()).rejects.toThrow();
+    await expect(addToCart("v1", 1)).rejects.toThrow();
+    expect(cartsAsked()).toEqual([]);
+    expect(added()).toEqual([]);
   });
 });
 

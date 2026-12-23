@@ -191,11 +191,14 @@ export function ProductDetailView({
     // nothing to reset.
     if (!resolvedVariant) return;
     let cancelled = false;
-    getCart().then((cart) => {
-      if (cancelled) return;
-      const line = cart.lines.find((l) => l.variantId === resolvedVariant.id);
-      setCartQty(line?.quantity ?? 0);
-    });
+    getCart().then(
+      (cart) => {
+        if (cancelled) return;
+        const line = cart.lines.find((l) => l.variantId === resolvedVariant.id);
+        setCartQty(line?.quantity ?? 0);
+      },
+      () => {}, // only the "already in your bag" note is missing
+    );
     return () => {
       cancelled = true;
     };

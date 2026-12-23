@@ -124,7 +124,7 @@ export default async function CollectionPage({
       title={collection.name}
       intro={collection.description ?? undefined}
       products={list.items.map((p) =>
-        toProductCardData(p, undefined, defaultVariants.get(p.id) ?? null),
+        toProductCardData(p, undefined, defaultVariants.get(p.id)?.id ?? null),
       )}
       total={list.total}
       page={list.page}

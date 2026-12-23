@@ -35,6 +35,7 @@ interface SearchProduct {
   image: { url: string; altText: string | null } | null;
   fabric: string | null;
   defaultVariantId: string | null;
+  inStock: boolean;
   /** Which category this product actually belongs to — needed so searching
    *  a category NAME can match by real membership, not just by whether that
    *  name happens to appear inside a product's title (see matchedProducts:
@@ -546,8 +547,8 @@ function ProductCard({
         <button
           type="button"
           onClick={handleAdd}
-          disabled={!product.defaultVariantId || adding}
-          aria-label={product.defaultVariantId ? "Add to bag" : "Out of stock"}
+          disabled={!product.inStock || adding}
+          aria-label={product.inStock ? "Add to bag" : "Out of stock"}
           // Tucked away until hover only where hovering exists. On a touch
           // screen it always shows: hidden, it still took taps meant for the
           // photo and added the piece to the bag.
@@ -563,7 +564,7 @@ function ProductCard({
                 <Check className="h-3.5 w-3.5" aria-hidden="true" />
                 Added to bag
               </>
-            ) : !product.defaultVariantId ? (
+            ) : !product.inStock ? (
               "Out of stock"
             ) : (
               <>

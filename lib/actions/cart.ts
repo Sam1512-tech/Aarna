@@ -3,6 +3,7 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { cookies } from "next/headers";
+import { isAuthRetryableFetchError } from "@supabase/supabase-js";
 import { db, schema } from "@/lib/db";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import type { CartLine, CartState } from "@/lib/types";
@@ -26,20 +27,22 @@ const EMPTY_CART: CartState = { lines: [], subtotal: 0, itemCount: 0 };
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
+/**
+ * null means signed out. When we couldn't find out (the auth service or the
+ * database didn't answer) this throws: calling that "signed out" showed a
+ * signed-in shopper an empty bag, and put what they added in a guest one.
+ */
 async function getCurrentCustomerId(): Promise<string | null> {
-  try {
-    const supabase = await createSupabaseServerClient();
-    const { data } = await supabase.auth.getUser();
-    if (!data.user?.email) return null;
-    // Map Supabase auth user → customers.id with the SAME lookup as
-    // getCurrentCustomer / checkout, so the cart can never belong to a different
-    // row than the account page (by id, else by the same confirmed email for an
-    // orphaned row — lib/db/queries/customer-lookup.ts).
-    const customer = await findCustomerForAuthUser(data.user);
-    return customer?.id ?? null;
-  } catch {
-    return null;
-  }
+  const supabase = await createSupabaseServerClient();
+  const { data, error } = await supabase.auth.getUser();
+  if (isAuthRetryableFetchError(error)) throw error;
+  if (!data.user?.email) return null;
+  // Map Supabase auth user → customers.id with the SAME lookup as
+  // getCurrentCustomer / checkout, so the cart can never belong to a different
+  // row than the account page (by id, else by the same confirmed email for an
+  // orphaned row — lib/db/queries/customer-lookup.ts).
+  const customer = await findCustomerForAuthUser(data.user);
+  return customer?.id ?? null;
 }
 
 async function resolveOrCreateCartId(opts: { createIfMissing: boolean }) {

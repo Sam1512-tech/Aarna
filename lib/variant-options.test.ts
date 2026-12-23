@@ -32,6 +32,10 @@ describe("pickOption", () => {
     expect(pickOption(all, { size: "S", color: "Blue" }, "size", "M")).toEqual({ size: "M", color: "Blue" });
   });
 
+  it("doesn't choose a colour for someone who hasn't picked one", () => {
+    expect(pickOption(crossed, { size: null, color: null }, "size", "M")).toEqual({ size: "M", color: null });
+  });
+
   it("reaches every piece in stock from any starting point", () => {
     const starts = crossed.map(({ size, color }) => ({ size, color }));
     for (const start of starts) {
