@@ -161,7 +161,13 @@ export function buildOrganizationLd() {
     "@type": "OnlineStore",
     legalName: "Aarna Label",
     brand: BRAND_LD,
-    paymentAccepted: ["Credit Card", "Debit Card", "UPI", "Net Banking"],
+    paymentAccepted: [
+      "Credit Card",
+      "Debit Card",
+      "UPI",
+      "Net Banking",
+      "Cash on Delivery",
+    ],
     currenciesAccepted: "INR",
     areaServed: {
       "@type": "Country",

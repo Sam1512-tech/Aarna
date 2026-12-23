@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { safeJsonLd } from "./schemas";
+import { buildOrganizationLd, safeJsonLd } from "./schemas";
 
 describe("safeJsonLd", () => {
   it("escapes a </script> breakout attempt so the tag can't be closed early", () => {
@@ -38,5 +38,11 @@ describe("safeJsonLd", () => {
   it("leaves ordinary text completely unchanged in effect", () => {
     const data = { title: "Breezy Burgundy Dress", price: "1,299.00" };
     expect(JSON.parse(safeJsonLd(data))).toEqual(data);
+  });
+});
+
+describe("buildOrganizationLd", () => {
+  it("tells search engines that Cash on Delivery is accepted", () => {
+    expect(buildOrganizationLd().paymentAccepted).toContain("Cash on Delivery");
   });
 });
