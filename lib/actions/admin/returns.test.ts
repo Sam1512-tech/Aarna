@@ -28,7 +28,7 @@ const h = vi.hoisted(() => {
     chain,
     notifyWhatsApp: vi.fn(async (_input: unknown) => {}),
     createRefund: vi.fn(async (..._args: unknown[]) => ({ id: "rfnd_test" })),
-    applyStockMovement: vi.fn(async (..._args: unknown[]) => {}),
+    applyStockMovement: vi.fn(async (..._args: unknown[]) => ({ missing: 0 })),
     fetchWaybill: vi.fn(async () => "WB-REQUESTED"),
     createShipment: vi.fn(async (..._args: unknown[]) => ({ waybill: "AWB-EXC-1" })),
     alertAdmin: vi.fn(async (_input: unknown) => {}),
@@ -109,6 +109,7 @@ vi.mock("@/lib/whatsapp/notify", async (orig) => ({
 vi.mock("@/lib/audit/log-admin-action", () => ({ logAdminAction: vi.fn() }));
 vi.mock("@/lib/security/alert-admin", () => ({ alertAdminSuspiciousActivity: h.alertAdmin }));
 
+import { ActionError } from "@/lib/action-error";
 import {
   createExchangeShipment,
   markExchangeDeliveredManually,
@@ -168,9 +169,9 @@ function givenStatusUpdate(type: Kind, from: string) {
 }
 
 function givenQc(type: Kind, outcome: "pass" | "fail") {
-  // an exchange QC *pass* also re-checks the replacement variant's stock
+  // an exchange QC *pass* also looks for stock already put aside (none yet)
   h.state.txSelectQueue =
-    type === "exchange" && outcome === "pass" ? [[qcRow(type)], [{ stock: 5 }]] : [[qcRow(type)]];
+    type === "exchange" && outcome === "pass" ? [[qcRow(type)], []] : [[qcRow(type)]];
   h.state.txUpdateResult = [{ id: "ret-1" }];
 }
 
@@ -188,6 +189,7 @@ beforeEach(() => {
   h.createShipment.mockClear();
   h.alertAdmin.mockClear();
   h.state.updateQueue = [];
+  h.state.txSelectQueue = [];
   h.state.updateCalls = 0;
   h.state.updateWheres = [];
   h.requireAdmin.mockClear();
@@ -267,7 +269,11 @@ describe("QC passes", () => {
     expect(h.createRefund).not.toHaveBeenCalled();
     expect(sentTemplates()).not.toContain("refund_processed");
     expect(h.notifyWhatsApp).not.toHaveBeenCalled();
-    expect(h.applyStockMovement).toHaveBeenCalledTimes(1);
+    // the replacement out, the returned piece in
+    expect(h.applyStockMovement.mock.calls.map((c) => [c[0], c[1]])).toEqual([
+      [[{ variantId: "variant-2", quantity: 1 }], -1],
+      [[{ variantId: "variant-1", quantity: 1 }], 1],
+    ]);
   });
 
   it("a return passing refunds, and leaves the message to Razorpay's webhook", async () => {
@@ -282,7 +288,9 @@ describe("QC passes", () => {
 // ── the "your replacement is on its way" message ────────────────────────────
 
 const shipRow = (over: Record<string, unknown> = {}) => ({
+  returnId: "ret-1",
   status: "refunded",
+  qcOutcome: "pass",
   type: "exchange",
   outboundAwb: null,
   desiredVariantId: "variant-2",
@@ -298,14 +306,15 @@ const shipRow = (over: Record<string, unknown> = {}) => ({
 
 /** A passed exchange with the replacement in stock, ready to ship. */
 function givenShippableExchange(row = shipRow()) {
-  h.state.selectQueue = [[row], [{ stock: 5, weightGrams: null }]];
+  h.state.selectQueue = [[row], [{ weightGrams: null }]];
+  h.state.txUpdateResult = [{ id: "ret-1" }]; // the claim
 }
 
 describe("booking the replacement through Delhivery", () => {
   it("tells the customer, with the tracking number Delhivery confirmed", async () => {
     givenShippableExchange();
-    // claim succeeds, then the final conditional write returns the saved row
-    h.state.updateQueue = [[{ id: "ret-1" }], [{ id: "ret-1", outboundAwb: "AWB-EXC-1" }]];
+    // the final conditional write returns the saved row
+    h.state.updateQueue = [[{ id: "ret-1", outboundAwb: "AWB-EXC-1" }]];
     await createExchangeShipment("ret-1");
     expect(sentTemplates()).toEqual(["exchange_shipped"]);
     expect(sentWith("exchange_shipped")?.bodyValues).toEqual([
@@ -317,7 +326,7 @@ describe("booking the replacement through Delhivery", () => {
 
   it("uses the waybill Delhivery confirmed, not the one we asked for", async () => {
     givenShippableExchange();
-    h.state.updateQueue = [[{ id: "ret-1" }], [{ id: "ret-1", outboundAwb: "AWB-CONFIRMED" }]];
+    h.state.updateQueue = [[{ id: "ret-1", outboundAwb: "AWB-CONFIRMED" }]];
     h.fetchWaybill.mockResolvedValueOnce("WB-ASKED-FOR");
     h.createShipment.mockResolvedValueOnce({ waybill: "AWB-CONFIRMED" });
     await createExchangeShipment("ret-1");
@@ -329,7 +338,7 @@ describe("booking the replacement through Delhivery", () => {
   it("does NOT announce a shipment that was booked but never recorded", async () => {
     givenShippableExchange();
     // the claim worked, but the return changed state mid-request so the final write matched nothing
-    h.state.updateQueue = [[{ id: "ret-1" }], []];
+    h.state.updateQueue = [[]];
     await expect(createExchangeShipment("ret-1")).rejects.toThrow();
     expect(h.createShipment).toHaveBeenCalledTimes(1);
     expect(h.alertAdmin).toHaveBeenCalledTimes(1);
@@ -338,8 +347,8 @@ describe("booking the replacement through Delhivery", () => {
 
   it("sends nothing when Delhivery rejects the booking", async () => {
     givenShippableExchange();
-    h.state.updateQueue = [[{ id: "ret-1" }], [{ id: "ret-1" }]];
-    h.createShipment.mockRejectedValueOnce(new Error("Delhivery: bad pincode"));
+    h.state.updateQueue = [[{ id: "ret-1" }]];
+    h.createShipment.mockRejectedValueOnce(new ActionError("Delhivery: bad pincode"));
     await expect(createExchangeShipment("ret-1")).rejects.toThrow("bad pincode");
     expect(h.notifyWhatsApp).not.toHaveBeenCalled();
   });
@@ -352,7 +361,7 @@ describe("booking the replacement through Delhivery", () => {
   });
 
   it("sends nothing when QC hasn't passed yet", async () => {
-    givenShippableExchange(shipRow({ status: "received" }));
+    givenShippableExchange(shipRow({ status: "received", qcOutcome: null }));
     await expect(createExchangeShipment("ret-1")).rejects.toThrow(/QC must pass/);
     expect(h.notifyWhatsApp).not.toHaveBeenCalled();
   });
@@ -361,7 +370,7 @@ describe("booking the replacement through Delhivery", () => {
 describe("recording a replacement sent some other way", () => {
   it("tells the customer the carrier and their tracking reference", async () => {
     givenShippableExchange();
-    h.state.updateResult = [{ id: "ret-1", outboundAwb: "MANUAL:Porter · ORD-9921" }];
+    h.state.txUpdateResult = [{ id: "ret-1", outboundAwb: "MANUAL:Porter · ORD-9921" }];
     await markExchangeShippedManually("ret-1", { carrier: "Porter", trackingReference: "ORD-9921" });
     expect(sentWith("exchange_shipped")?.bodyValues).toEqual([
       "Priya",
@@ -374,14 +383,14 @@ describe("recording a replacement sent some other way", () => {
 
   it("tells the customer just the carrier when there is no reference (hand-delivered)", async () => {
     givenShippableExchange();
-    h.state.updateResult = [{ id: "ret-1", outboundAwb: "MANUAL:hand-delivered" }];
+    h.state.txUpdateResult = [{ id: "ret-1", outboundAwb: "MANUAL:hand-delivered" }];
     await markExchangeShippedManually("ret-1", { carrier: "hand-delivered" });
     expect(sentWith("exchange_shipped")?.bodyValues[2]).toBe("hand-delivered");
   });
 
   it("cleans up what the admin typed so WhatsApp accepts it", async () => {
     givenShippableExchange();
-    h.state.updateResult = [{ id: "ret-1", outboundAwb: "MANUAL:x" }];
+    h.state.txUpdateResult = [{ id: "ret-1", outboundAwb: "MANUAL:x" }];
     await markExchangeShippedManually("ret-1", {
       carrier: "Porter\nExpress",
       trackingReference: "AB\t12    34",
@@ -392,7 +401,7 @@ describe("recording a replacement sent some other way", () => {
 
   it("sends nothing when the request lost the race (status changed meanwhile)", async () => {
     givenShippableExchange();
-    h.state.updateResult = []; // the conditional write matched no row
+    h.state.txUpdateResult = []; // the conditional write matched no row
     await expect(markExchangeShippedManually("ret-1", { carrier: "Porter" })).rejects.toThrow(
       /status changed/,
     );

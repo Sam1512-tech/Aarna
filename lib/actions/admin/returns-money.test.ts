@@ -64,7 +64,9 @@ vi.mock("@/lib/security/alert-admin", () => ({
 import { createReturnsShop, item, returnOf, type ShopState } from "@/lib/test-utils/fake-returns-shop";
 import { recordRefund } from "@/lib/db/queries/orders";
 import {
+  createExchangeShipment,
   getAdminReturns,
+  markExchangeShippedManually,
   markReturnQc,
   recordCodRefundSent,
   recordReturnRefundedExternally,
@@ -329,6 +331,144 @@ describe("a Cash on Delivery return", () => {
     ret().status = "refund_pending";
     expect(await message(recordCodRefundSent("ret-a", { reference: "x".repeat(121) }))).toMatch(/120/);
     expect(ret().status).toBe("refund_pending");
+  });
+});
+
+describe("an exchange's replacement stock", () => {
+  const exchange = (over = {}) => returnOf("a", { type: "exchange", desiredVariantId: "want", ...over });
+  const given = (quantity: number, want: number, over = {}) =>
+    open({
+      items: [item("a", 100000, quantity)],
+      returns: [exchange(over)],
+      stock: { "variant-of-a": 0, want },
+    });
+  const PASSED = { status: "refunded", qcOutcome: "pass" as const };
+
+  it("is put aside in full when the inspection passes, and not taken again when it ships", async () => {
+    given(2, 3);
+    await markReturnQc("ret-a", { outcome: "pass" });
+    expect(h.shop.state.stock).toEqual({ "variant-of-a": 2, want: 1 });
+    expect((await getAdminReturns()).items[0].replacementReserved).toBe(true);
+
+    await createExchangeShipment("ret-a");
+    expect(h.shop.state.stock.want).toBe(1);
+    expect(ret()).toMatchObject({ status: "exchange_shipped", outboundAwb: "AWB-1" });
+  });
+
+  it("isn't taken again when it's recorded as sent by hand", async () => {
+    given(1, 1);
+    await markReturnQc("ret-a", { outcome: "pass" });
+    await markExchangeShippedManually("ret-a", { carrier: "Porter" });
+    expect(h.shop.state.stock.want).toBe(0);
+    expect(ret().outboundAwb).toBe("MANUAL:Porter");
+  });
+
+  it("refuses the pass, taking nothing, when there isn't enough for the whole quantity", async () => {
+    given(2, 1);
+    expect(await message(markReturnQc("ret-a", { outcome: "pass" }))).toMatch(/needs 2/);
+    expect(h.shop.state.stock).toEqual({ "variant-of-a": 0, want: 1 });
+    expect(h.shop.state.movements).toEqual([]);
+    expect(ret().status).toBe("received");
+  });
+
+  it("refuses the pass when no replacement was picked", async () => {
+    given(1, 1, { desiredVariantId: null });
+    expect(await message(markReturnQc("ret-a", { outcome: "pass" }))).toMatch(/No replacement/);
+  });
+
+  it("is still taken at shipping for an exchange that passed before stock was put aside", async () => {
+    given(2, 3, PASSED);
+    expect((await getAdminReturns()).items[0].replacementReserved).toBe(false);
+    await createExchangeShipment("ret-a");
+    expect(h.shop.state.stock.want).toBe(1);
+
+    given(2, 3, PASSED);
+    await markExchangeShippedManually("ret-a", { carrier: "Porter" });
+    expect(h.shop.state.stock.want).toBe(1);
+  });
+
+  it("isn't mistaken for the order's own sale of the same piece", async () => {
+    given(1, 3, PASSED);
+    h.shop.state.movements = [
+      { variantId: "want", delta: -1, reason: "sale", referenceId: "AARNA-000123" },
+    ];
+    await createExchangeShipment("ret-a");
+    expect(h.shop.state.stock.want).toBe(2);
+  });
+
+  it("books nothing when an older pass has since sold out", async () => {
+    given(1, 0, PASSED);
+    expect(await message(createExchangeShipment("ret-a"))).toMatch(/enough stock/);
+    expect(h.createShipment).not.toHaveBeenCalled();
+    expect(ret().outboundAwb).toBeNull();
+  });
+
+  it("is taken once across a refused booking and a second try", async () => {
+    given(1, 2, PASSED);
+    h.createShipment.mockRejectedValueOnce(new ActionError("Delhivery: bad pincode"));
+    expect(await message(createExchangeShipment("ret-a"))).toMatch(/bad pincode/);
+    expect(ret().outboundAwb).toBeNull();
+    await createExchangeShipment("ret-a");
+    expect(h.shop.state.stock.want).toBe(1);
+    expect(h.shop.state.movements).toHaveLength(1);
+  });
+});
+
+describe("shipping a replacement", () => {
+  const given = (over = {}) =>
+    open({
+      items: [item("a", 100000)],
+      returns: [
+        returnOf("a", {
+          type: "exchange", desiredVariantId: "want", status: "refunded", qcOutcome: "pass", ...over,
+        }),
+      ],
+      stock: { want: 5 },
+    });
+
+  it("is refused for an exchange that failed inspection, on both buttons", async () => {
+    given({ qcOutcome: "fail" });
+    expect(await message(createExchangeShipment("ret-a"))).toMatch(/failed inspection/);
+    expect(await message(markExchangeShippedManually("ret-a", { carrier: "Porter" }))).toMatch(
+      /failed inspection/,
+    );
+    expect(h.createShipment).not.toHaveBeenCalled();
+    expect(h.shop.state.stock.want).toBe(5);
+  });
+
+  it("books one parcel for two clicks at once", async () => {
+    given();
+    const results = await Promise.allSettled([createExchangeShipment("ret-a"), createExchangeShipment("ret-a")]);
+    expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(h.createShipment).toHaveBeenCalledTimes(1);
+  });
+
+  it("never loses a booked waybill: the admin gets the number and a retry books nothing", async () => {
+    given();
+    loseNextSave({ status: "exchange_shipped" });
+    expect(await message(createExchangeShipment("ret-a"))).toContain("AWB-1");
+    expect(h.alerts).toHaveLength(1);
+    expect(h.alerts[0].detail).toContain("AWB-1");
+    expect(ret().outboundAwb).toBe("PENDING");
+    expect(templates()).toEqual([]);
+
+    expect(await message(createExchangeShipment("ret-a"))).toMatch(/never finished saving/);
+    await message(markExchangeShippedManually("ret-a", { carrier: "Porter" }));
+    expect(h.createShipment).toHaveBeenCalledTimes(1);
+  });
+
+  it("names the waybill to look for when Delhivery gives no clear answer", async () => {
+    given();
+    h.createShipment.mockRejectedValueOnce(new Error("socket hang up"));
+    expect(await message(createExchangeShipment("ret-a"))).toContain("AWB-1");
+    expect(ret().outboundAwb).toBeNull();
+  });
+
+  it("explains a courier and reference that are too long to save", async () => {
+    given();
+    const input = { carrier: "Porter", trackingReference: "9".repeat(50) };
+    expect(await message(markExchangeShippedManually("ret-a", input))).toMatch(/53 characters/);
+    expect(ret().status).toBe("refunded");
   });
 });
 

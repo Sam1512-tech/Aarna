@@ -9,12 +9,15 @@ import { createRefund, razorpayApiErrorDetail } from "@/lib/razorpay";
 import { insertCodRefundCreditNote, updateOrderRefundStatus } from "@/lib/db/queries/orders";
 import { applyStockMovement } from "@/lib/db/queries/inventory";
 import { postgresErrorCode } from "@/lib/db/postgres-error";
+import { findReservedExchanges, takeExchangeStock } from "@/lib/returns/exchange-stock";
 import { findRefundForReturn } from "@/lib/returns/existing-refund";
 import { COD_REFERENCE_MAX, RAZORPAY_REFUND_ID_MAX } from "@/lib/returns/limits";
 import {
   isManualShipmentRef,
   MANUAL_SHIPMENT_LIKE,
   MANUAL_SHIPMENT_PREFIX,
+  MANUAL_SHIPMENT_TEXT_MAX,
+  manualShipmentText,
 } from "@/lib/returns/manual-shipment";
 import {
   cleanTemplateVariable,
@@ -173,13 +176,20 @@ export async function getAdminReturns(filters: AdminReturnFilters = {}) {
       .where(whereClause),
   ]);
 
-  const paid = await getPaidPerItem(items.map((i) => ({ id: i.orderId, discount: i.discount })));
+  const [paid, reserved] = await Promise.all([
+    getPaidPerItem(items.map((i) => ({ id: i.orderId, discount: i.discount }))),
+    findReservedExchanges(
+      items.filter((i) => i.type === "exchange" && i.status === "refunded" && !i.outboundAwb),
+    ),
+  ]);
 
   return {
     items: items.map((i) => ({
       ...i,
       /** What the customer paid for the item, after any coupon. */
       paidAmount: paid.get(i.orderItemId) ?? i.lineTotal,
+      /** The replacement's stock is already taken, so it can't sell out. */
+      replacementReserved: reserved.has(i.id),
     })),
     total: totalRows[0]?.count ?? 0,
     page,
@@ -491,29 +501,6 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
       throw new ActionError("QC can only be recorded once the item has been received");
     }
 
-    // An exchange QC pass is the moment we commit to shipping a replacement
-    // — re-check the desired variant's stock right now, not just at the
-    // original request. The gap between a customer requesting an exchange
-    // and QC actually passing (approval + reverse-transit + inspection time)
-    // can be days; the desired size can sell out to someone else in that
-    // window with nothing flagging it, since outbound swap shipping is
-    // still a fully manual step (see the restock comment below). Blocking
-    // here — rather than only warning — matches "pass" meaning "the swap
-    // ships": QC can still be marked pass once the admin has actually
-    // restocked/reserved a replacement, or the admin can fail QC instead.
-    if (input.outcome === "pass" && r.type === "exchange" && r.desiredVariantId) {
-      const [desired] = await tx
-        .select({ stock: productVariants.stock })
-        .from(productVariants)
-        .where(eq(productVariants.id, r.desiredVariantId))
-        .limit(1);
-      if (!desired || desired.stock <= 0) {
-        throw new ActionError(
-          "The requested replacement size/colour is out of stock — resolve that before passing QC (restock it, or fail QC and contact the customer).",
-        );
-      }
-    }
-
     const baseRefund = await refundCeiling(r, tx);
     if (input.outcome === "fail" && input.partialAmountPaise !== undefined && input.partialAmountPaise > baseRefund) {
       throw new ActionError(
@@ -589,6 +576,29 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
       }
     }
 
+    // Passing an exchange promises the customer a replacement, so put it aside
+    // now, all of it, or don't pass. Before this it was only taken when it
+    // shipped, and could sell to someone else in between. After the Razorpay
+    // check above, so a slow answer doesn't hold up someone buying that size.
+    if (input.outcome === "pass" && r.type === "exchange") {
+      if (!r.desiredVariantId) {
+        throw new ActionError(
+          "No replacement size/colour is recorded for this exchange, so there's nothing to send. Fail the inspection instead, with a refund if one is due, and contact the customer.",
+        );
+      }
+      const reserved = await takeExchangeStock(tx, {
+        returnId,
+        orderNumber: r.orderNumber,
+        variantId: r.desiredVariantId,
+        quantity: r.quantity,
+      });
+      if (!reserved) {
+        throw new ActionError(
+          `There isn't enough stock of the replacement size/colour (this exchange needs ${r.quantity}) — resolve that before passing QC (restock it, or fail QC and contact the customer).`,
+        );
+      }
+    }
+
     const nextStatus = codRefundPending ? "refund_pending" : "refunded";
 
     const [u] = await tx
@@ -619,7 +629,7 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
 
   if (input.outcome === "pass") {
     // The piece is physically back and passed inspection — restock the
-    // *returned* variant.
+    // *returned* variant. (An exchange's replacement was taken above.)
     await applyStockMovement(
       [{ variantId: row.variantId, quantity: row.quantity }],
       1,
@@ -975,28 +985,18 @@ export async function recordReturnRefundedExternally(
 
 // ── Exchange outbound shipment ──────────────────────────────────────────────
 
-/**
- * Books the outbound Delhivery shipment for a passed exchange's replacement
- * piece — the "send the customer their new size/colour" half of an
- * exchange, previously entirely manual (see CLAUDE.md's Jul 18 status
- * notes). Deliberately its own action, not folded into markReturnQc's pass
- * branch, for the same reason createDelhiveryShipment (lib/actions/admin/
- * orders.ts) is a separate action from markOrderPaid: this is a real,
- * slow, synchronous external API call, and nesting it inside another
- * transaction (markReturnQc's Razorpay-refund transaction) would hold that
- * transaction's lock open across it and roll back a real database write on
- * a transient failure. Mirrors createDelhiveryShipment's exact pattern —
- * atomically claim BEFORE calling Delhivery, conditional final write,
- * rollback-on-failure, and an admin alert if the return's state changes out
- * from under the claim while the API call is in flight.
- */
-export async function createExchangeShipment(returnId: string) {
-  const admin = await requireAdmin();
+/** Put in outbound_awb while Delhivery is being asked for the real number. */
+const EXCHANGE_CLAIM = "PENDING";
 
+/** Reads an exchange that's ready for its replacement to go out, or says why
+ *  it isn't. Only a friendly early answer: claimExchangeShipment decides. */
+async function getShippableExchange(returnId: string) {
   const [row] = await db
     .select({
+      returnId: returns.id,
       status: returns.status,
       type: returns.type,
+      qcOutcome: returns.qcOutcome,
       outboundAwb: returns.outboundAwb,
       desiredVariantId: returns.desiredVariantId,
       orderId: orders.id,
@@ -1015,78 +1015,115 @@ export async function createExchangeShipment(returnId: string) {
   if (!row) throw new ActionError("Return not found");
 
   if (row.type !== "exchange") {
-    throw new ActionError("Only exchanges have an outbound shipment to create");
+    throw new ActionError("Only exchanges have a replacement to ship");
   }
-  if (row.status !== "refunded") {
+  // "refunded" is also where a FAILED exchange ends up, so the status alone
+  // doesn't mean the swap was approved.
+  if (row.qcOutcome === "fail") {
+    throw new ActionError("This exchange failed inspection, so there's no replacement to ship");
+  }
+  if (row.outboundAwb === EXCHANGE_CLAIM) {
+    throw new ActionError(
+      "A shipment for this exchange was already started but never finished saving. Check Delhivery's panel before doing anything else, so it isn't sent twice.",
+    );
+  }
+  if (row.outboundAwb) {
+    throw new ActionError(`Shipment already exists (${row.outboundAwb})`);
+  }
+  if (row.status !== "refunded" || row.qcOutcome !== "pass") {
     throw new ActionError(
       `Cannot ship a replacement while the request is "${row.status}" — QC must pass first`,
     );
   }
-  if (row.outboundAwb) {
-    throw new ActionError(`Shipment already exists (AWB ${row.outboundAwb})`);
-  }
   if (!row.desiredVariantId) {
     throw new ActionError("No replacement variant was chosen for this exchange");
   }
+  return { ...row, desiredVariantId: row.desiredVariantId };
+}
+
+/**
+ * Takes the exchange for shipping and makes sure its stock is taken, together
+ * or not at all. Only a passed exchange with nothing sent yet matches, so of
+ * two clicks (or two tabs, or both ship buttons) one wins and the rest stop here.
+ */
+async function claimExchangeShipment(
+  exchange: Awaited<ReturnType<typeof getShippableExchange>>,
+  values: Partial<typeof returns.$inferInsert> & { outboundAwb: string },
+) {
+  return db.transaction(async (tx) => {
+    const [claimed] = await tx
+      .update(returns)
+      .set(values)
+      .where(
+        and(
+          eq(returns.id, exchange.returnId),
+          isNull(returns.outboundAwb),
+          eq(returns.status, "refunded"),
+          eq(returns.qcOutcome, "pass"),
+        ),
+      )
+      .returning();
+    if (!claimed) {
+      throw new ActionError(
+        "This request's status changed while your update was in progress — refresh and try again",
+      );
+    }
+
+    const enough = await takeExchangeStock(tx, {
+      returnId: exchange.returnId,
+      orderNumber: exchange.orderNumber,
+      variantId: exchange.desiredVariantId,
+      quantity: exchange.quantity,
+    });
+    if (!enough) {
+      throw new ActionError(
+        `There isn't enough stock of the replacement size/colour (this exchange needs ${exchange.quantity}) — restock it before shipping.`,
+      );
+    }
+    return claimed;
+  });
+}
+
+/**
+ * Books the outbound Delhivery shipment for a passed exchange's replacement
+ * piece. Its own action, not part of markReturnQc's pass: this is a slow call
+ * to a real courier, and it mustn't hold that transaction open or undo it.
+ *
+ * In order: claim the return, ask Delhivery, save the waybill. The claim is
+ * given back when Delhivery says no, and when it gives no clear answer (the
+ * admin is then told which waybill to look for first). Once Delhivery has
+ * confirmed the parcel the claim stays, whatever else goes wrong: a second try
+ * would send a second one.
+ */
+export async function createExchangeShipment(returnId: string) {
+  const admin = await requireAdmin();
+  const row = await getShippableExchange(returnId);
 
   const [desired] = await db
-    .select({
-      stock: productVariants.stock,
-      weightGrams: productVariants.weightGrams,
-    })
+    .select({ weightGrams: productVariants.weightGrams })
     .from(productVariants)
     .where(eq(productVariants.id, row.desiredVariantId))
     .limit(1);
-  if (!desired || desired.stock <= 0) {
-    // Re-checked here on top of markReturnQc's own pass-time check — the
-    // gap between QC passing and an admin actually clicking "ship" is
-    // another window the desired size/colour can sell out in, exactly the
-    // same reasoning as the QC-time check.
-    throw new ActionError(
-      "The requested replacement size/colour is out of stock — restock it before shipping.",
-    );
-  }
 
-  // Atomically claim BEFORE calling Delhivery's real waybill+manifest API —
-  // same reasoning as createDelhiveryShipment: the guard checks above are
-  // just a friendly-error fast path, not a lock. Only the request whose
-  // WHERE clause still matches (outbound_awb still NULL, status still
-  // "refunded") claims the return with a "PENDING" sentinel; a second
-  // near-simultaneous click gets zero rows back and aborts before ever
-  // touching Delhivery.
-  const claimed = await db
-    .update(returns)
-    .set({ outboundAwb: "PENDING" })
-    .where(
-      and(
-        eq(returns.id, returnId),
-        isNull(returns.outboundAwb),
-        eq(returns.status, "refunded"),
-      ),
-    )
-    .returning({ id: returns.id });
-
-  if (claimed.length === 0) {
-    throw new ActionError(
-      "Shipment creation is already in progress for this request — refresh and try again",
-    );
-  }
+  await claimExchangeShipment(row, { outboundAwb: EXCHANGE_CLAIM });
 
   const address = row.shippingAddress as AddressInput;
 
+  let requestedWaybill: string | undefined;
+  let waybill: string;
   try {
     const weightGrams = Math.max(
-      (desired.weightGrams ?? FALLBACK_ITEM_WEIGHT_GRAMS) * row.quantity,
+      (desired?.weightGrams ?? FALLBACK_ITEM_WEIGHT_GRAMS) * row.quantity,
       100,
     );
 
-    const requestedWaybill = await fetchWaybill();
+    requestedWaybill = await fetchWaybill();
 
     // createShipment validates Delhivery's response and throws if the
     // shipment was actually rejected — the returned waybill is what
     // Delhivery confirmed, trusted over requestedWaybill as the source of
     // truth for what was really created.
-    const { waybill } = await createShipment({
+    ({ waybill } = await createShipment({
       orderNumber: `${row.orderNumber}-EXC`,
       waybill: requestedWaybill,
       name: address.fullName,
@@ -1107,104 +1144,93 @@ export async function createExchangeShipment(returnId: string) {
       // paid for, or is COD-pending on the original order; either way,
       // nothing is due on this replacement parcel).
       paymentMode: "Prepaid",
-    });
-
-    // Conditional on both the "PENDING" claim AND status still being
-    // "refunded" — the claim above only stops a second createExchangeShipment
-    // call from racing this one; it does nothing to stop some other action
-    // changing this return's status while the slow Delhivery call above was
-    // in flight.
-    const [updated] = await db
-      .update(returns)
-      .set({ outboundAwb: waybill, status: "exchange_shipped", resolvedAt: new Date() })
-      .where(
-        and(
-          eq(returns.id, returnId),
-          eq(returns.outboundAwb, "PENDING"),
-          eq(returns.status, "refunded"),
-        ),
-      )
-      .returning();
-
-    if (!updated) {
-      console.error(
-        `[returns] createExchangeShipment: return ${returnId} changed state before the final write — a real Delhivery shipment (AWB ${waybill}) was booked but NOT recorded.`,
-      );
-      await alertAdminSuspiciousActivity({
-        event: "Exchange shipment booked for a return that changed state mid-request",
-        detail: `Return ${returnId} (order ${row.orderNumber}): a real Delhivery shipment (AWB ${waybill}) was just booked, but the return's status changed while that call was in progress, so the AWB was deliberately NOT saved. The shipment is real and needs manual reconciliation: check Delhivery's panel and /studio/returns.`,
-      }).catch((alertErr) => {
-        console.error("[returns] createExchangeShipment reconciliation alert failed:", alertErr);
-      });
-      throw new ActionError(
-        `A Delhivery shipment (AWB ${waybill}) was created, but this request's status changed while that was in progress — it was not recorded and needs manual reconciliation. Check Delhivery's panel.`,
-      );
-    }
-
-    // Decrement the replacement variant's stock now that it's genuinely
-    // going out the door — best-effort, logged rather than blocking: the
-    // real shipment already exists regardless of whether this bookkeeping
-    // write succeeds.
-    await applyStockMovement(
-      [{ variantId: row.desiredVariantId, quantity: row.quantity }],
-      -1,
-      "sale",
-      row.orderNumber,
-    ).catch((err) => {
-      console.error(
-        `[returns] stock decrement for exchange shipment failed (return ${returnId}, variant ${row.desiredVariantId}):`,
-        err,
-      );
-    });
-
-    // The replacement is booked and recorded — tell the customer. Sent only
-    // from here, after the conditional write above succeeded, so a shipment
-    // that was booked but not recorded (the reconciliation-alert path) never
-    // announces itself. notifyWhatsApp never throws, so this can't turn a
-    // recorded shipment into a failed action.
-    await notifyWhatsApp({
-      orderId: row.orderId,
-      phone: row.phone,
-      whatsappOptIn: row.whatsappOptIn,
-      ...exchangeShippedMessage({
-        firstName: firstNameFromAddress(row.shippingAddress),
-        orderNumber: row.orderNumber,
-        via: shippedViaText({ kind: "delhivery", awb: waybill }),
-      }),
-    });
-
-    revalidatePath("/studio/returns");
-    revalidatePath("/account/returns");
-
-    await logAdminAction(admin.id, "return.ship_exchange", "return", returnId, {
-      awbNumber: updated.outboundAwb,
-    });
-
-    return updated;
+    }));
   } catch (err) {
-    // The Delhivery call (or something after it) failed — clear the
-    // "PENDING" claim back to NULL so the request doesn't sit permanently
-    // looking like it has a shipment when it doesn't, and so a retry can
-    // actually claim it again. Only clears it if it's still our sentinel —
-    // never clobber a real AWB that landed some other way.
+    // Not confirmed: give the claim back so it can be tried again. The stock stays
+    // put aside, and the next try sees that and doesn't take it twice.
     await db
       .update(returns)
       .set({ outboundAwb: null })
-      .where(and(eq(returns.id, returnId), eq(returns.outboundAwb, "PENDING")))
+      .where(and(eq(returns.id, returnId), eq(returns.outboundAwb, EXCHANGE_CLAIM)))
       .catch((rollbackErr) => {
         console.error(
           `[returns] failed to roll back PENDING outbound-AWB claim for return ${returnId} after shipment creation failure:`,
           rollbackErr,
         );
-        alertAdminSuspiciousActivity({
+        return alertAdminSuspiciousActivity({
           event: "Exchange stuck with a PENDING shipment claim after a failed rollback",
           detail: `Return ${returnId} (order ${row.orderNumber}): shipment creation failed and the follow-up cleanup also failed, so the request is now stuck showing a shipment claim it doesn't really have — "Ship replacement" won't reappear for it. Needs a manual outbound_awb reset on the returns row, or coordinate the swap outside the system.`,
         }).catch((alertErr) => {
           console.error("[returns] rollback-failure alert itself failed:", alertErr);
         });
       });
+
+    // A clear "no" from Delhivery is an ActionError. Anything else means we
+    // asked and got no usable answer, so the parcel may exist.
+    if (requestedWaybill && !(err instanceof ActionError)) {
+      console.error(`[returns] no clear answer from Delhivery for return ${returnId}:`, err);
+      throw new ActionError(
+        `Delhivery didn't give a clear answer, so the parcel may or may not be booked. Look for waybill ${requestedWaybill} in Delhivery's panel before trying again.`,
+      );
+    }
     throw err;
   }
+
+  // Delhivery has the parcel. From here on nothing may give the claim back.
+  const [updated] = await db
+    .update(returns)
+    .set({ outboundAwb: waybill, status: "exchange_shipped", resolvedAt: new Date() })
+    .where(
+      and(
+        eq(returns.id, returnId),
+        eq(returns.outboundAwb, EXCHANGE_CLAIM),
+        eq(returns.status, "refunded"),
+      ),
+    )
+    .returning()
+    .catch((err: unknown) => {
+      console.error(`[returns] saving waybill ${waybill} for return ${returnId} failed:`, err);
+      return [];
+    });
+
+  if (!updated) {
+    console.error(
+      `[returns] createExchangeShipment: a real Delhivery shipment (AWB ${waybill}) was booked for return ${returnId} but NOT recorded.`,
+    );
+    await alertAdminSuspiciousActivity({
+      event: "Exchange shipment booked but not saved",
+      detail: `Order ${row.orderNumber}: Delhivery booked the replacement parcel (AWB ${waybill}), but saving that on the return (${returnId}) failed. The parcel is real, so don't book another. The customer hasn't been told it's on its way, and the return needs AWB ${waybill} added by a developer.`,
+    }).catch((alertErr) => {
+      console.error("[returns] createExchangeShipment reconciliation alert failed:", alertErr);
+    });
+    throw new ActionError(
+      `Delhivery booked the parcel (AWB ${waybill}), but saving it here failed. Write this number down and don't book it again: the parcel is real.`,
+    );
+  }
+
+  // The replacement is booked and recorded — tell the customer. Sent only
+  // from here, so a shipment that was booked but not recorded never announces
+  // itself. notifyWhatsApp never throws, so this can't turn a recorded
+  // shipment into a failed action.
+  await notifyWhatsApp({
+    orderId: row.orderId,
+    phone: row.phone,
+    whatsappOptIn: row.whatsappOptIn,
+    ...exchangeShippedMessage({
+      firstName: firstNameFromAddress(row.shippingAddress),
+      orderNumber: row.orderNumber,
+      via: shippedViaText({ kind: "delhivery", awb: waybill }),
+    }),
+  });
+
+  revalidatePath("/studio/returns");
+  revalidatePath("/account/returns");
+
+  await logAdminAction(admin.id, "return.ship_exchange", "return", returnId, {
+    awbNumber: updated.outboundAwb,
+  });
+
+  return updated;
 }
 
 // A manually-recorded outbound reference is stored in the same outboundAwb
@@ -1217,12 +1243,9 @@ export async function createExchangeShipment(returnId: string) {
 /**
  * Records an exchange's replacement as shipped by some means outside
  * Delhivery — e.g. an in-city order handed to Porter or another local
- * courier, or delivered in person. Same moment as createExchangeShipment
- * (a passed exchange, still owed its outbound shipment) and the same
- * guards/atomic-claim pattern, just without ever calling Delhivery: nothing
- * here should differ from a real Delhivery-booked shipment except which
- * carrier actually delivered it and that outboundAwb holds a plain
- * reference instead of a real waybill.
+ * courier, or delivered in person. Same moment and same rules as
+ * createExchangeShipment, just without ever calling Delhivery: outboundAwb
+ * holds a plain reference instead of a real waybill.
  */
 export async function markExchangeShippedManually(
   returnId: string,
@@ -1230,100 +1253,21 @@ export async function markExchangeShippedManually(
 ) {
   const admin = await requireAdmin();
 
-  const carrier = input.carrier.trim();
-  if (!carrier) {
+  if (!input.carrier.trim()) {
     throw new ActionError("Carrier / method is required (e.g. Porter, hand-delivered)");
   }
-
-  const [row] = await db
-    .select({
-      status: returns.status,
-      type: returns.type,
-      outboundAwb: returns.outboundAwb,
-      desiredVariantId: returns.desiredVariantId,
-      orderId: orders.id,
-      orderNumber: orders.orderNumber,
-      phone: orders.phone,
-      whatsappOptIn: orders.whatsappOptIn,
-      shippingAddress: orders.shippingAddress,
-      quantity: orderItems.quantity,
-    })
-    .from(returns)
-    .innerJoin(orderItems, eq(orderItems.id, returns.orderItemId))
-    .innerJoin(orders, eq(orders.id, orderItems.orderId))
-    .where(eq(returns.id, returnId))
-    .limit(1);
-  if (!row) throw new ActionError("Return not found");
-
-  if (row.type !== "exchange") {
-    throw new ActionError("Only exchanges have an outbound shipment to record");
-  }
-  if (row.status !== "refunded") {
+  const shippedWith = manualShipmentText(input.carrier, input.trackingReference);
+  if (shippedWith.length > MANUAL_SHIPMENT_TEXT_MAX) {
     throw new ActionError(
-      `Cannot record a shipment while the request is "${row.status}" — QC must pass first`,
-    );
-  }
-  if (row.outboundAwb) {
-    throw new ActionError(`Shipment already exists (${row.outboundAwb})`);
-  }
-  if (!row.desiredVariantId) {
-    throw new ActionError("No replacement variant was chosen for this exchange");
-  }
-
-  const [desired] = await db
-    .select({ stock: productVariants.stock })
-    .from(productVariants)
-    .where(eq(productVariants.id, row.desiredVariantId))
-    .limit(1);
-  if (!desired || desired.stock <= 0) {
-    // Same re-check createExchangeShipment does — the desired size/colour
-    // can still have sold out between QC passing and this being recorded,
-    // manual courier or not.
-    throw new ActionError(
-      "The requested replacement size/colour is out of stock — restock it before recording this shipment.",
+      `The carrier and tracking reference are too long to save. Keep them to ${MANUAL_SHIPMENT_TEXT_MAX} characters together (they come to ${shippedWith.length}).`,
     );
   }
 
-  const reference = `${MANUAL_SHIPMENT_PREFIX}${carrier}${
-    input.trackingReference?.trim() ? ` · ${input.trackingReference.trim()}` : ""
-  }`;
-
-  // Same atomic-claim shape as createExchangeShipment's final write — only
-  // a request still genuinely unshipped and still QC-passed claims it, so
-  // this can't race a concurrent createExchangeShipment/
-  // markExchangeShippedManually call for the same return.
-  const [updated] = await db
-    .update(returns)
-    .set({ outboundAwb: reference, status: "exchange_shipped", resolvedAt: new Date() })
-    .where(
-      and(
-        eq(returns.id, returnId),
-        isNull(returns.outboundAwb),
-        eq(returns.status, "refunded"),
-      ),
-    )
-    .returning();
-
-  if (!updated) {
-    throw new ActionError(
-      "This request's status changed while your update was in progress — refresh and try again",
-    );
-  }
-
-  // Best-effort, same reasoning as createExchangeShipment: the replacement
-  // has genuinely already left the building by the time an admin is
-  // recording this, so a bookkeeping failure here shouldn't look like the
-  // whole action failed.
-  await applyStockMovement(
-    [{ variantId: row.desiredVariantId, quantity: row.quantity }],
-    -1,
-    "sale",
-    row.orderNumber,
-  ).catch((err) => {
-    console.error(
-      `[returns] stock decrement for manual exchange shipment failed (return ${returnId}, variant ${row.desiredVariantId}):`,
-      err,
-    );
+  const row = await getShippableExchange(returnId);
+  const updated = await claimExchangeShipment(row, {
+    outboundAwb: `${MANUAL_SHIPMENT_PREFIX}${shippedWith}`,
+    status: "exchange_shipped",
+    resolvedAt: new Date(),
   });
 
   // For a replacement sent by Porter or in person nobody else tells the customer
@@ -1338,7 +1282,7 @@ export async function markExchangeShippedManually(
       orderNumber: row.orderNumber,
       via: shippedViaText({
         kind: "manual",
-        carrier,
+        carrier: input.carrier.trim(),
         reference: input.trackingReference,
       }),
     }),
@@ -1348,7 +1292,7 @@ export async function markExchangeShippedManually(
   revalidatePath("/account/returns");
 
   await logAdminAction(admin.id, "return.ship_exchange_manual", "return", returnId, {
-    carrier,
+    carrier: input.carrier.trim(),
     trackingReference: input.trackingReference,
   });
 
