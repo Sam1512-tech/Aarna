@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { shippingAddressSchema } from "./address-schema";
+import { shippingAddressSchema, withNormalizedPhone } from "./address-schema";
 
 const VALID_ADDRESS = {
   fullName: "Arpitha Abhishek",
@@ -54,11 +54,50 @@ describe("shippingAddressSchema", () => {
     expect(shippingAddressSchema.safeParse(withoutCity).success).toBe(false);
   });
 
-  it("is deliberately looser than the client schema — doesn't enforce letters-only or a strict mobile pattern", () => {
-    // The client (components/storefront/checkout-view.tsx) rejects these;
-    // this schema's only job is guaranteeing non-empty fields reach
-    // buildInvoiceData, not re-policing typos the client already caught.
+  it("doesn't police names or street text — only that they are present", () => {
     expect(shippingAddressSchema.safeParse({ ...VALID_ADDRESS, fullName: "X" }).success).toBe(true);
-    expect(shippingAddressSchema.safeParse({ ...VALID_ADDRESS, phone: "123" }).success).toBe(true);
+    expect(shippingAddressSchema.safeParse({ ...VALID_ADDRESS, line1: "1" }).success).toBe(true);
+  });
+
+  it.each(["9876543210", "98765 43210", "+91 98765-43210", "919876543210", "09876543210", "  9876543210  "])(
+    "accepts the mobile number typed as %j",
+    (phone) => {
+      expect(shippingAddressSchema.safeParse({ ...VALID_ADDRESS, phone }).success).toBe(true);
+    },
+  );
+
+  it.each(["123", "5876543210", "98765432", "98765432100", "011 2345 6789", "abcdefghij", "+1 415 555 0100"])(
+    "rejects %j as a phone number, with a message the customer can act on",
+    (phone) => {
+      const r = shippingAddressSchema.safeParse({ ...VALID_ADDRESS, phone });
+      expect(r.success).toBe(false);
+      if (!r.success) expect(r.error.issues[0]?.message).toBe("Enter a valid 10-digit Indian mobile number");
+    },
+  );
+
+  it("an empty phone still says it is required (not the format message)", () => {
+    const r = shippingAddressSchema.safeParse({ ...VALID_ADDRESS, phone: "   " });
+    expect(r.success).toBe(false);
+    if (!r.success) expect(r.error.issues[0]?.message).toBe("Phone number is required");
+  });
+});
+
+describe("withNormalizedPhone", () => {
+  it.each([
+    ["+91 98765-43210", "9876543210"],
+    ["98765 43210", "9876543210"],
+    ["919876543210", "9876543210"],
+    ["09876543210", "9876543210"],
+    ["9876543210", "9876543210"],
+  ])("turns %j into the bare 10 digits", (typed, stored) => {
+    expect(withNormalizedPhone({ ...VALID_ADDRESS, phone: typed }).phone).toBe(stored);
+  });
+
+  it("leaves every other field alone", () => {
+    expect(withNormalizedPhone({ ...VALID_ADDRESS, phone: "+91 98765 43210" })).toEqual(VALID_ADDRESS);
+  });
+
+  it("leaves a number that isn't a valid mobile untouched (validation is what rejects it)", () => {
+    expect(withNormalizedPhone({ ...VALID_ADDRESS, phone: "123" }).phone).toBe("123");
   });
 });

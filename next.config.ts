@@ -39,7 +39,10 @@ const CSP = [
   "img-src 'self' data: blob: https://res.cloudinary.com",
   "media-src 'self' https://res.cloudinary.com",
   "font-src 'self' data:",
-  `connect-src 'self' ${supabaseUrl} ${supabaseWs} https://*.razorpay.com https://*.cloudinary.com`.trim(),
+  // api.postalpincode.in: the checkout form looks up a typed pincode's state/city in the
+  // browser (lib/checkout/india-postal.ts). Without it here that lookup was blocked
+  // from the day this policy shipped (#181), so state/city never auto-filled.
+  `connect-src 'self' ${supabaseUrl} ${supabaseWs} https://*.razorpay.com https://*.cloudinary.com https://api.postalpincode.in`.trim(),
   "frame-src 'self' https://*.razorpay.com",
   "frame-ancestors 'none'",
   "form-action 'self' https://accounts.google.com",

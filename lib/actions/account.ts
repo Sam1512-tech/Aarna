@@ -7,6 +7,7 @@ import type { AddressInput } from "@/lib/types";
 import { ActionError } from "@/lib/action-error";
 import { notifyWhatsApp, firstNameFromAddress } from "@/lib/whatsapp/notify";
 import { computeIsDefaultForNewAddress } from "@/lib/address-default";
+import { findSameAddress } from "@/lib/address-match";
 import { validateReturnPhotoUrl } from "@/lib/returns/validate-photo-url";
 import { refundAfterReturnShippingFee } from "@/lib/returns/shipping-fee";
 import { postgresErrorCode } from "@/lib/db/postgres-error";
@@ -218,13 +219,32 @@ export async function getMyAddresses() {
 export async function createAddress(input: AddressInput & { isDefault?: boolean }) {
   const customer = await requireCustomer();
 
-  // First address auto-becomes default
   const existing = await db
-    .select({ id: addresses.id })
+    .select()
     .from(addresses)
-    .where(eq(addresses.customerId, customer.id))
-    .limit(1);
+    .where(eq(addresses.customerId, customer.id));
 
+  // Already in the address book? (a retry after a cancelled payment, a double
+  // tap, the same address typed again) — hand back that one instead of adding a
+  // copy. If the caller asked for it to be the default, make it so.
+  const duplicate = findSameAddress(existing, input);
+  if (duplicate) {
+    if (input.isDefault && !duplicate.isDefault) {
+      await db
+        .update(addresses)
+        .set({ isDefault: false })
+        .where(eq(addresses.customerId, customer.id));
+      const [promoted] = await db
+        .update(addresses)
+        .set({ isDefault: true })
+        .where(and(eq(addresses.id, duplicate.id), eq(addresses.customerId, customer.id)))
+        .returning();
+      return promoted ?? duplicate;
+    }
+    return duplicate;
+  }
+
+  // First address auto-becomes default
   const isDefault = computeIsDefaultForNewAddress(existing.length, input.isDefault);
 
   // If marking default, unset others first
