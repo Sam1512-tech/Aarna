@@ -14,6 +14,7 @@ import {
 import { CloudinaryImagePicker } from "@/components/admin/cloudinary-image-picker";
 import { createCategory } from "@/lib/actions/admin/categories";
 import { actionErrorMessage } from "@/lib/action-error";
+import { parseSortOrder } from "@/lib/admin/sort-order";
 import { uploadAdminImage } from "@/lib/cloudinary/upload-client";
 
 export function NewCategoryForm() {
@@ -43,7 +44,7 @@ export function NewCategoryForm() {
         await createCategory({
           name: name.trim(),
           slug: effectiveSlug,
-          sortOrder: sortOrder.trim() ? Number.parseInt(sortOrder, 10) : undefined,
+          sortOrder: parseSortOrder(sortOrder),
           imageUrl,
           isActive,
         });

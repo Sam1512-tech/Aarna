@@ -22,6 +22,7 @@ import {
   updateCollection,
 } from "@/lib/actions/admin/collections";
 import { actionErrorMessage } from "@/lib/action-error";
+import { parseSortOrder } from "@/lib/admin/sort-order";
 import { uploadAdminImage } from "@/lib/cloudinary/upload-client";
 import { formatINR } from "@/lib/utils";
 
@@ -86,7 +87,7 @@ export function CollectionEditView({
           slug,
           description: description.trim() || null,
           heroImageUrl: heroImageUrl.trim() || null,
-          sortOrder: Number.parseInt(sortOrder, 10) || 0,
+          sortOrder: parseSortOrder(sortOrder),
           isActive,
         });
         setSaved("Saved.");
@@ -284,10 +285,7 @@ function ProductMembershipSection({
                     <td className={t.td}>{m.status}</td>
                     <td className={t.td}>
                       <ReorderButtons
-                        items={members.map((mm) => ({
-                          id: mm.productId,
-                          sortOrder: mm.sortOrder,
-                        }))}
+                        items={members.map((mm) => ({ id: mm.productId }))}
                         id={m.productId}
                         action={(items) =>
                           reorderProductsInCollection(

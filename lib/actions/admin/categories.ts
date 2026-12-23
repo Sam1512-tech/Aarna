@@ -54,7 +54,10 @@ function revalidateCategoryConsumers() {
 
 export async function getAdminCategories(): Promise<Category[]> {
   await requireAdmin();
-  return db.select().from(categories).orderBy(asc(categories.sortOrder));
+  return db
+    .select()
+    .from(categories)
+    .orderBy(asc(categories.sortOrder), asc(categories.createdAt), asc(categories.id));
 }
 
 export async function getAdminCategory(

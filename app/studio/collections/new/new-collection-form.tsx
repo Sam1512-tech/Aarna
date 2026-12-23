@@ -15,6 +15,7 @@ import {
 import { CloudinaryImagePicker } from "@/components/admin/cloudinary-image-picker";
 import { createCollection } from "@/lib/actions/admin/collections";
 import { actionErrorMessage } from "@/lib/action-error";
+import { parseSortOrder } from "@/lib/admin/sort-order";
 import { uploadAdminImage } from "@/lib/cloudinary/upload-client";
 
 export function NewCollectionForm() {
@@ -24,7 +25,7 @@ export function NewCollectionForm() {
   const [slugEdited, setSlugEdited] = useState(false);
   const [description, setDescription] = useState("");
   const [heroImageUrl, setHeroImageUrl] = useState("");
-  const [sortOrder, setSortOrder] = useState("0");
+  const [sortOrder, setSortOrder] = useState("");
   const [isActive, setIsActive] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
@@ -47,7 +48,7 @@ export function NewCollectionForm() {
           slug: effectiveSlug,
           description: description.trim() || undefined,
           heroImageUrl: heroImageUrl.trim() || undefined,
-          sortOrder: Number.parseInt(sortOrder, 10) || 0,
+          sortOrder: parseSortOrder(sortOrder),
           isActive,
         });
         // Take them straight to the collections list — detail view lives there for now.
@@ -113,7 +114,7 @@ export function NewCollectionForm() {
       </FormSection>
 
       <FormSection title="Visibility">
-        <Field label="Sort order" hint="Lower shows first on listing pages.">
+        <Field label="Sort order" hint="Lower shows first on listing pages. Blank = last.">
           <TextInput
             inputMode="numeric"
             value={sortOrder}

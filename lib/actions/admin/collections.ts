@@ -1,6 +1,6 @@
 "use server";
 
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { db, schema } from "@/lib/db";
 import { requireAdmin } from "@/lib/actions/auth";
@@ -62,7 +62,7 @@ export async function getAdminCollections() {
       eq(collectionProducts.collectionId, collections.id),
     )
     .groupBy(collections.id)
-    .orderBy(asc(collections.sortOrder));
+    .orderBy(asc(collections.sortOrder), asc(collections.createdAt), asc(collections.id));
 
   return rows;
 }
@@ -90,7 +90,12 @@ export async function getAdminCollectionDetail(id: string) {
     .from(collectionProducts)
     .innerJoin(products, eq(products.id, collectionProducts.productId))
     .where(eq(collectionProducts.collectionId, id))
-    .orderBy(asc(collectionProducts.sortOrder));
+    // The same order the storefront shows them in (getProducts).
+    .orderBy(
+      asc(collectionProducts.sortOrder),
+      desc(products.createdAt),
+      desc(products.id),
+    );
 
   // First product image per member, for the admin table thumbnails
   const productIds = memberRows.map((m) => m.productId);

@@ -21,6 +21,15 @@ const {
   collectionProducts,
 } = schema;
 
+/**
+ * Sorts always end on the id: products that tie on price or date would otherwise
+ * come back in a different order each time, and repeat or go missing between
+ * pages.
+ */
+const newestFirst = [desc(products.createdAt), desc(products.id)];
+/** The order an admin arranged a collection in. */
+const collectionOrder = [asc(collectionProducts.sortOrder), ...newestFirst];
+
 export interface ProductFilters {
   category?: string;
   collection?: string;
@@ -150,7 +159,7 @@ export async function getCategories(): Promise<Category[]> {
     .select(PUBLIC_CATEGORY_COLUMNS)
     .from(categories)
     .where(eq(categories.isActive, true))
-    .orderBy(asc(categories.sortOrder));
+    .orderBy(asc(categories.sortOrder), asc(categories.createdAt), asc(categories.id));
 }
 
 // ── Collections ──────────────────────────────────────────────────────────────
@@ -160,7 +169,7 @@ export async function getCollections(): Promise<Collection[]> {
     .select()
     .from(collections)
     .where(eq(collections.isActive, true))
-    .orderBy(asc(collections.sortOrder));
+    .orderBy(asc(collections.sortOrder), asc(collections.createdAt), asc(collections.id));
 }
 
 export async function getCollectionBySlug(
@@ -207,7 +216,7 @@ export async function getHomepageFeaturedCollection(
         eq(products.status, "active"),
       ),
     )
-    .orderBy(desc(products.createdAt))
+    .orderBy(...collectionOrder)
     .limit(limit);
 
   return {
@@ -249,12 +258,13 @@ export async function getProducts(
     conditions.push(lte(products.basePrice, filters.maxPrice));
   }
 
-  const orderBy =
+  const byPrice =
     filters.sort === "price_asc"
       ? asc(products.basePrice)
       : filters.sort === "price_desc"
       ? desc(products.basePrice)
-      : desc(products.createdAt);
+      : null;
+  const orderBy = byPrice ? [byPrice, ...newestFirst] : newestFirst;
 
   const whereClause = and(...conditions);
 
@@ -278,7 +288,9 @@ export async function getProducts(
         .where(
           and(whereClause, eq(collectionProducts.collectionId, col[0].id)),
         )
-        .orderBy(orderBy)
+        // "Newest" is what a page sends when no sort was picked, so a collection
+        // answers it with the order the admin arranged.
+        .orderBy(...(byPrice ? orderBy : collectionOrder))
         .limit(pageSize)
         .offset(offset);
 
@@ -302,7 +314,7 @@ export async function getProducts(
     }
   }
 
-  const items = await query.orderBy(orderBy).limit(pageSize).offset(offset);
+  const items = await query.orderBy(...orderBy).limit(pageSize).offset(offset);
 
   const totalRows = await db
     .select({ count: sql<number>`count(*)::int` })
@@ -437,7 +449,7 @@ export async function getNewArrivals(
     .select()
     .from(products)
     .where(and(...conditions))
-    .orderBy(desc(products.createdAt))
+    .orderBy(...newestFirst)
     .limit(limit);
   return attachCardImages(items);
 }
@@ -465,7 +477,7 @@ export async function getRelatedProducts(
         ne(products.id, productId),
       ),
     )
-    .orderBy(desc(products.createdAt))
+    .orderBy(...newestFirst)
     .limit(limit);
   return attachCardImages(items);
 }

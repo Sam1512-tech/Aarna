@@ -21,6 +21,7 @@ import {
 } from "@/lib/size-chart";
 import type { CategoryWithSizeChart } from "@/lib/types";
 import { actionErrorMessage } from "@/lib/action-error";
+import { parseSortOrder } from "@/lib/admin/sort-order";
 import { uploadAdminImage } from "@/lib/cloudinary/upload-client";
 
 export function CategoryEditView({ category }: { category: CategoryWithSizeChart }) {
@@ -56,7 +57,7 @@ export function CategoryEditView({ category }: { category: CategoryWithSizeChart
         const updated = await updateCategory(category.id, {
           name: name.trim(),
           slug,
-          sortOrder: sortOrder.trim() ? Number.parseInt(sortOrder, 10) : 0,
+          sortOrder: parseSortOrder(sortOrder),
           imageUrl,
           isActive,
           ...(chartDirty ? { sizeChart } : {}),
