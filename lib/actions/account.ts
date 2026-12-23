@@ -5,6 +5,7 @@ import { db, schema } from "@/lib/db";
 import { getCurrentCustomer } from "@/lib/actions/auth";
 import type { AddressInput } from "@/lib/types";
 import { ActionError } from "@/lib/action-error";
+import { normalizeIndianMobile } from "@/lib/auth/phone-format";
 import { notifyWhatsApp, firstNameFromAddress } from "@/lib/whatsapp/notify";
 import { computeIsDefaultForNewAddress } from "@/lib/address-default";
 import { findSameAddress } from "@/lib/address-match";
@@ -679,6 +680,15 @@ export async function getReturnableItems(): Promise<ReturnableItem[]> {
 
 // ── Profile ──────────────────────────────────────────────────────────────────
 
+/** Longest name we store (customers.full_name is varchar(160)). */
+const MAX_NAME_LENGTH = 160;
+
+/**
+ * Fields left out are left alone. A phone of "" removes the saved number; any
+ * other must be a real Indian mobile and is stored as its bare 10 digits (it
+ * prefills checkout). This number is contact information only — signing in by
+ * mobile uses the separately verified one, never this.
+ */
 export async function updateProfile(input: {
   fullName?: string;
   phone?: string;
@@ -686,11 +696,23 @@ export async function updateProfile(input: {
 }) {
   const customer = await requireCustomer();
 
+  const fullName = input.fullName?.trim();
+  if (fullName !== undefined && (fullName.length < 2 || fullName.length > MAX_NAME_LENGTH)) {
+    throw new ActionError("Please enter your full name");
+  }
+  let phone: string | null | undefined;
+  if (input.phone !== undefined) {
+    phone = input.phone.trim() === "" ? null : normalizeIndianMobile(input.phone);
+    if (phone === null && input.phone.trim() !== "") {
+      throw new ActionError("Enter a valid 10-digit Indian mobile number");
+    }
+  }
+
   await db
     .update(schema.customers)
     .set({
-      ...(input.fullName !== undefined && { fullName: input.fullName }),
-      ...(input.phone !== undefined && { phone: input.phone }),
+      ...(fullName !== undefined && { fullName }),
+      ...(phone !== undefined && { phone }),
       ...(input.whatsappOptIn !== undefined && {
         whatsappOptIn: input.whatsappOptIn,
       }),

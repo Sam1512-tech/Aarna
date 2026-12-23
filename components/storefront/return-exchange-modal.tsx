@@ -14,6 +14,7 @@ import {
   refundAfterReturnShippingFee,
 } from "@/lib/returns/shipping-fee";
 import { useModalLock } from "@/hooks/use-modal-lock";
+import { actionErrorMessage } from "@/lib/action-error";
 
 export interface RequestableItem {
   orderItemId: string;
@@ -227,11 +228,7 @@ export function ReturnExchangeModal({
         });
         close();
       } catch (err) {
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Something went wrong. Please try again.",
-        );
+        setError(actionErrorMessage(err, "Something went wrong. Please try again."));
       }
     });
   }

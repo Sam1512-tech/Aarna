@@ -14,13 +14,13 @@ import { applyCoupon } from "@/lib/actions/cart";
 import { clearStoredCoupon, getStoredCoupon } from "@/lib/cart/coupon-storage";
 import { COD_CONVENIENCE_FEE_PAISE } from "@/lib/checkout/cod";
 import { fetchIndiaPostal } from "@/lib/checkout/india-postal";
+import { clearCheckoutDraft, openingAddress, readCheckoutDraft, writeCheckoutDraft } from "@/lib/checkout/draft";
 import { INDIA_STATES } from "@/lib/checkout/india-states";
 import type { AddressRow, CartState } from "@/lib/types";
 import { formatINR } from "@/lib/utils";
 import { actionErrorMessage } from "@/lib/action-error";
 import { normalizeIndianMobile } from "@/lib/auth/phone-format";
 
-const FORM_DRAFT_KEY = "aarna-checkout-draft";
 
 /**
  * A message the form itself decided to show (a pincode it just checked).
@@ -99,23 +99,27 @@ declare global {
 
 interface CheckoutViewProps {
   cart: CartState;
+  /** Whose checkout this is — the saved draft belongs to one customer. */
+  customerId: string;
   prefill: { email: string; phone: string; fullName: string };
   /** Saved addresses from the account address book — empty if the customer
    *  has none yet. Purely a convenience layer over the same manual form. */
   addresses: AddressRow[];
 }
 
-export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
+export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutViewProps) {
   const router = useRouter();
   // Pre-select the default saved address (or the first one if none is
   // marked default) so the form opens already filled in for a returning
   // customer. `addresses` is server-rendered, not client-fetched, so this
   // is safe to compute once up front rather than in an effect.
-  const initialAddress =
-    addresses.find((a) => a.isDefault) ?? addresses[0] ?? null;
+  const initialAddress = openingAddress(addresses);
   const [selectedAddressId, setSelectedAddressId] = useState<string | null>(
     initialAddress?.id ?? null,
   );
+  // The same value for the draft's auto-save, which runs between renders (picking
+  // an address sets several fields before React has re-rendered).
+  const selectedAddressIdRef = useRef(selectedAddressId);
   const [pincodeStatus, setPincodeStatus] = useState<
     null | {
       serviceable: boolean;
@@ -217,6 +221,7 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
   // saved address rather than silently overwriting the one they started from.
   function selectAddress(row: AddressRow | null) {
     setSelectedAddressId(row?.id ?? null);
+    selectedAddressIdRef.current = row?.id ?? null;
     const fields: Array<[keyof ShippingForm, string]> = row
       ? [
           ["fullName", row.fullName],
@@ -241,39 +246,29 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
     }
   }
 
-  // Restore saved draft on mount (auto-save / restore per brief).
+  // Restore this customer's draft on mount. What may come back is decided in
+  // lib/checkout/draft.ts.
   useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(FORM_DRAFT_KEY);
-      if (!raw) return;
-      const draft = JSON.parse(raw) as Partial<ShippingForm>;
-      (Object.keys(draft) as (keyof ShippingForm)[]).forEach((k) => {
-        // email is the signed-in account's email (read-only) — never let a
-        // stale draft from a previous session overwrite it.
-        if (k === "email") return;
-        const v = draft[k];
-        if (v !== undefined && v !== null && v !== "") {
-          setValue(k, v as never, { shouldValidate: false });
-        }
-      });
-    } catch {
-      // ignore corrupt draft
+    const draft = readCheckoutDraft(customerId, addresses);
+    if (!draft) return;
+    selectedAddressIdRef.current = draft.addressId;
+    setSelectedAddressId(draft.addressId);
+    for (const [field, value] of Object.entries(draft.values)) {
+      setValue(field as keyof ShippingForm, value as never, { shouldValidate: false });
     }
-  }, [setValue]);
+    // Once, when the page opens — never again over what's being typed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Auto-save on change. Subscription form instead of `watch()` at render:
   // the render form subscribes the whole component to every field, forcing a
   // full form re-render per keystroke just to write localStorage.
   useEffect(() => {
     const sub = watch((values) => {
-      try {
-        window.localStorage.setItem(FORM_DRAFT_KEY, JSON.stringify(values));
-      } catch {
-        // private mode or quota — fine
-      }
+      writeCheckoutDraft(customerId, addresses, selectedAddressIdRef.current, values);
     });
     return () => sub.unsubscribe();
-  }, [watch]);
+  }, [watch, customerId, addresses]);
 
   // Pincode serviceability — debounced check on change.
   //
@@ -447,11 +442,7 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
         handler: () => {
           // Server webhook confirms payment + emails invoice asynchronously.
           // Clear the draft and head to the post-payment verification page.
-          try {
-            window.localStorage.removeItem(FORM_DRAFT_KEY);
-          } catch {
-            // ignore
-          }
+          clearCheckoutDraft();
           clearStoredCoupon();
           router.push(`/payment-processing?order=${razorpay.orderNumber}`);
         },
@@ -601,11 +592,7 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
         // Order is already fully placed (cod_pending, invoiced, confirmation
         // email sent) — nothing left to do but land on the confirmation page,
         // same cleanup Razorpay's own success handler does below.
-        try {
-          window.localStorage.removeItem(FORM_DRAFT_KEY);
-        } catch {
-          // ignore
-        }
+        clearCheckoutDraft();
         clearStoredCoupon();
         router.push(`/order-confirmation/${result.orderNumber}`);
         return;

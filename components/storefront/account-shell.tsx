@@ -14,6 +14,8 @@ import {
 } from "lucide-react";
 import { useTransition } from "react";
 import { logout } from "@/lib/actions/auth";
+import { clearStoredCoupon } from "@/lib/cart/coupon-storage";
+import { clearCheckoutDraft } from "@/lib/checkout/draft";
 import { MobileNumberPrompt } from "@/components/storefront/mobile-number-prompt";
 import { isAccountProfilePath } from "@/lib/auth/mobile-prompt";
 import { CONTACT_EMAIL } from "@/lib/contact-info";
@@ -58,6 +60,9 @@ export function AccountShell({ displayName, showMobilePrompt = false, children }
   function handleSignOut() {
     startTransition(async () => {
       await logout();
+      // Don't leave this customer's address or coupon for the next person here.
+      clearCheckoutDraft();
+      clearStoredCoupon();
       window.location.href = "/";
     });
   }
