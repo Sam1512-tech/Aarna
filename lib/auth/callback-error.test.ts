@@ -9,6 +9,12 @@ describe("callbackErrorCode", () => {
     expect(callbackErrorCode({ exchangeCode: code as string, isPasswordReset: true })).toBe("reset_other_browser");
   });
 
+  it("a failed Google sign-in is never explained as an email link", () => {
+    const { code } = new AuthPKCECodeVerifierMissingError();
+    expect(callbackErrorCode({ exchangeCode: code as string, isGoogle: true })).toBe("google_failed");
+    expect(callbackErrorCode({ supabaseCode: null, isGoogle: true })).toBe("google_failed"); // cancelled at Google
+  });
+
   it("any other failed exchange is an expired or used link", () => {
     expect(callbackErrorCode({ exchangeCode: "flow_state_expired" })).toBe("verification_failed");
     expect(callbackErrorCode({ exchangeCode: "unknown", isPasswordReset: true })).toBe("verification_failed");

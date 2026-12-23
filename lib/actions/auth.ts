@@ -416,6 +416,8 @@ export async function sendEmailOtp(
     }
     // Supabase mails one address at most once a minute. Refused for that reason,
     // the code it sent moments ago still works, so carry on to the code step.
+    // (If that last email was a password reset there is no such code; Resend on
+    // the code step sends one once the minute is up.)
     if (/only request this after/i.test(error.message)) {
       return { ok: true, message: "We sent you a code a moment ago — please use that one." };
     }

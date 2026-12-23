@@ -24,9 +24,13 @@ export async function GET(request: NextRequest) {
   // Only allow same-origin relative redirects, defaulting to /account.
   const safeNext = safeRedirectPath(next, "/account");
   const fallback = type === "recovery" ? "/reset-password" : safeNext;
+  const isPasswordReset = fallback === "/reset-password";
+  // Our Google buttons always send ?next=; the only email link that does is the
+  // password reset.
+  const isGoogle = next !== null && !isPasswordReset;
 
   if (!code) {
-    const reason = callbackErrorCode({ supabaseCode: url.searchParams.get("error_code") });
+    const reason = callbackErrorCode({ supabaseCode: url.searchParams.get("error_code"), isGoogle });
     return NextResponse.redirect(new URL(`/login?error=${reason}`, url));
   }
 
@@ -37,7 +41,8 @@ export async function GET(request: NextRequest) {
     console.error("[auth/callback] exchange failed:", error.message);
     const reason = callbackErrorCode({
       exchangeCode: error.code ?? "unknown",
-      isPasswordReset: fallback === "/reset-password",
+      isPasswordReset,
+      isGoogle,
     });
     return NextResponse.redirect(new URL(`/login?error=${reason}`, url));
   }

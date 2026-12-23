@@ -11,6 +11,7 @@
 export type CallbackError =
   | "missing_code"
   | "verification_failed"
+  | "google_failed"
   | "other_browser"
   | "reset_other_browser";
 
@@ -20,7 +21,10 @@ export function callbackErrorCode(input: {
   /** The error code from exchanging `?code=` for a session. */
   exchangeCode?: string;
   isPasswordReset?: boolean;
+  /** Came back from Google, not from one of our emails — so no talk of links. */
+  isGoogle?: boolean;
 }): CallbackError {
+  if (input.isGoogle) return "google_failed";
   if (input.exchangeCode === "pkce_code_verifier_not_found") {
     return input.isPasswordReset ? "reset_other_browser" : "other_browser";
   }

@@ -153,7 +153,7 @@ export function PhoneSignIn({ nextPath, mode = "signin" }: PhoneSignInProps) {
 
   async function handleResend() {
     if (resendCountdown > 0 || pending) return;
-    await requestCode();
+    if (await requestCode()) setOtp(EMPTY_CODE());
   }
 
   function changeNumber() {
@@ -202,7 +202,7 @@ export function PhoneSignIn({ nextPath, mode = "signin" }: PhoneSignInProps) {
 
   async function handleResendEmail() {
     if (resendCountdown > 0 || pending) return;
-    await requestEmailCode();
+    if (await requestEmailCode()) setEmailOtp(EMPTY_CODE());
   }
 
   async function handleVerifyEmail(e: React.FormEvent) {

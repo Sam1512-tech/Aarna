@@ -50,6 +50,7 @@ const AUTH_CALLBACK_ERRORS: Record<string, string> = {
   missing_code: "That link looks incomplete. Please try again.",
   verification_failed:
     "That link has expired or was already used. If you've already confirmed your email, just sign in — otherwise please request a new one.",
+  google_failed: "Google sign-in didn't finish. Please try again.",
   other_browser:
     "Your email link opened in a different browser, so we couldn't sign you in automatically. Your email is confirmed — just sign in below.",
   reset_other_browser:
