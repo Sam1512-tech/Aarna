@@ -14,7 +14,7 @@ import { validateReturnPhotoUrl } from "@/lib/returns/validate-photo-url";
 import { RETURN_REASON_MAX } from "@/lib/returns/limits";
 import { noteForCustomer } from "@/lib/returns/messages";
 import { getPaidPerItem } from "@/lib/returns/paid-amount";
-import { refundAfterReturnShippingFee } from "@/lib/returns/shipping-fee";
+import { refundAfterReturnShippingFee, refundOf } from "@/lib/returns/shipping-fee";
 import { upiIdProblem } from "@/lib/returns/upi";
 import { postgresErrorCode } from "@/lib/db/postgres-error";
 
@@ -635,13 +635,17 @@ export async function getMyReturns() {
     .orderBy(desc(returns.createdAt));
 
   const paid = await getPaidPerItem(rows.map((r) => ({ id: r.orderId, discount: r.discount })));
-  return rows.map((r) => ({
-    ...r,
-    paidAmount: paid.get(r.orderItemId) ?? r.lineTotal,
-    // Internal remarks stay with the admin. Dropped here, not in the page, so
-    // no screen can show one by accident.
-    adminNote: noteForCustomer(r),
-  }));
+  return rows.map((r) => {
+    const paidAmount = paid.get(r.orderItemId) ?? r.lineTotal;
+    return {
+      ...r,
+      paidAmount,
+      refundAmount: refundOf({ ...r, paidAmount }),
+      // Internal remarks stay with the admin. Dropped here, not in the page, so
+      // no screen can show one by accident.
+      adminNote: noteForCustomer(r),
+    };
+  });
 }
 
 export interface ReturnableItem {

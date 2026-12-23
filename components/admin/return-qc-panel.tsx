@@ -3,6 +3,7 @@
 import { useState, useTransition } from "react";
 import { CheckCircle2, XCircle } from "lucide-react";
 import { parseRupeesToPaise } from "@/lib/money";
+import { UNLINKED_REFUND_FOUND } from "@/lib/returns/messages";
 import { formatINR } from "@/lib/utils";
 
 export interface ReturnQcPanelProps {
@@ -19,6 +20,7 @@ export interface ReturnQcPanelProps {
     partialPercent?: number;
     partialAmountPaise?: number;
     note?: string;
+    refundAnyway?: boolean;
   }) => Promise<void>;
   type: "return" | "exchange";
 }
@@ -46,7 +48,6 @@ export function ReturnQcPanel({
   const [pending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
 
-  const maxRupees = refundAmount / 100;
   const partialAmountFromPercent = Math.round((refundAmount * partialPercent) / 100);
   const exactAmountPaise = parseRupeesToPaise(exactRupees);
   const exactAmountValid = exactAmountPaise !== null && exactAmountPaise <= refundAmount;
@@ -73,6 +74,8 @@ export function ReturnQcPanel({
           partialAmountPaise:
             outcome === "fail" && amountMode === "exact" ? (exactAmountPaise ?? undefined) : undefined,
           note: note.trim() || undefined,
+          // The message on screen is that warning, so this press answers it.
+          refundAnyway: error?.startsWith(UNLINKED_REFUND_FOUND),
         });
       } catch (err) {
         setError(err instanceof Error ? err.message : "Couldn't submit QC");
@@ -231,10 +234,7 @@ export function ReturnQcPanel({
                 <div className="mt-2 flex items-center gap-2">
                   <span className="text-sm text-charcoal/60">₹</span>
                   <input
-                    type="number"
-                    min={0}
-                    max={maxRupees}
-                    step="0.01"
+                    inputMode="decimal"
                     value={exactRupees}
                     onChange={(e) => setExactRupees(e.target.value)}
                     placeholder="0.00"

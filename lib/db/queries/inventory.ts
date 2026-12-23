@@ -77,6 +77,22 @@ export async function applyStockMovement(
   return tx ? apply(tx) : db.transaction(apply);
 }
 
+/**
+ * What an order took out of stock and hasn't given back, per variant. Usually
+ * the pieces ordered, but fewer when a late payment found some of them sold
+ * (markOrderPaid): cancelling must not put a piece on sale that never came off
+ * the shelf. Read it with the order's row locked.
+ */
+export async function getStockTakenByOrder(orderNumber: string, tx: Tx): Promise<StockMovementLine[]> {
+  const movements = await tx
+    .select({ variantId: inventoryMovements.variantId, delta: inventoryMovements.delta })
+    .from(inventoryMovements)
+    .where(eq(inventoryMovements.referenceId, orderNumber));
+  const taken = new Map<string, number>();
+  for (const m of movements) taken.set(m.variantId, (taken.get(m.variantId) ?? 0) - m.delta);
+  return [...taken].flatMap(([variantId, quantity]) => (quantity > 0 ? [{ variantId, quantity }] : []));
+}
+
 /** The one order in which every stock change locks its variants. */
 export function inLockOrder<T extends { variantId: string }>(lines: T[]): T[] {
   return [...lines].sort((a, b) => (a.variantId < b.variantId ? -1 : a.variantId > b.variantId ? 1 : 0));

@@ -243,7 +243,7 @@ export default async function AccountOrdersPage() {
                       Track shipment
                     </Link>
                   )
-                ) : (
+                ) : order.fulfillmentStatus === "cancelled" ? null : (
                   <span className="text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/40">
                     Tracking soon
                   </span>

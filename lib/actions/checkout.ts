@@ -33,6 +33,7 @@ import { shippingAddressSchema, withNormalizedPhone } from "@/lib/checkout/addre
 import { COD_CONVENIENCE_FEE_PAISE } from "@/lib/checkout/cod";
 import { fetchIndiaPostal } from "@/lib/checkout/india-postal";
 import { releaseAbandonedCheckouts } from "@/lib/checkout/abandoned-checkouts";
+import { PAYMENT_MAY_STILL_ARRIVE } from "@/lib/checkout/messages";
 
 const { orders, orderItems, products, productVariants, inventoryMovements, carts, cartItems } =
   schema;
@@ -52,6 +53,8 @@ export interface CheckoutInitInput {
   paymentMethod: "prepaid" | "cod";
   /** The total (in paise) on the button the customer pressed. */
   expectedTotal?: number;
+  /** They were told an earlier payment may still go through, and went on. */
+  orderAnyway?: boolean;
 }
 
 export interface RazorpayOrderHandle {
@@ -229,7 +232,10 @@ export async function initCheckout(
   // 4. Trying again after closing the payment window (or the whole tab): the
   // pieces the first try set aside are theirs to buy — without this, the last
   // piece in stock would read "sold out" to the very person holding it.
-  await releaseAbandonedCheckouts(customerId);
+  // Unless that first payment may still go through: then they'd be paying twice,
+  // so they're told once and decide.
+  const { paymentUnderWay } = await releaseAbandonedCheckouts(customerId);
+  if (paymentUnderWay && !input.orderAnyway) throw new ActionError(PAYMENT_MAY_STILL_ARRIVE);
 
   // 5. Generate order number. Postgres sequences are never transactional —
   // a nextval() is never rolled back even if the reservation below fails —
@@ -470,22 +476,16 @@ export async function initCheckout(
     // Everything below mirrors the payment.captured webhook's own
     // invoice/email/WhatsApp side effects, since nothing else will ever fire
     // them for a COD order (there's no webhook to defer to).
-    const order = await getOrderById(orderId);
-    if (!order || !order.invoiceNumber) {
-      // Should be unreachable — the transaction above always sets both for
-      // a COD order — but if it somehow happens, fail loudly rather than
-      // silently skipping the customer's confirmation.
-      throw new ActionError("Something went wrong placing your order — please contact support");
-    }
-
-    // Cart already cleared inside the stock-reservation transaction above
-    // (deliberately, not via the post-transaction clearPurchasedCartItems
-    // prepaid relies on — see that transaction's own comment for why).
-
-    // Never let a PDF/email hiccup break checkout itself — the order is
-    // already real and paid-for-later at this point, same "alert an admin,
-    // keep going" rule the payment.captured webhook follows for prepaid.
+    //
+    // Nothing below may fail the checkout: the order is real and the bag is
+    // already empty (cleared inside that transaction), so an error here would
+    // tell the customer it wasn't placed, and they'd order it all again. An
+    // admin is told instead, same rule as the webhook.
+    let order: Awaited<ReturnType<typeof getOrderById>> = null;
     try {
+      order = await getOrderById(orderId);
+      if (!order?.invoiceNumber) throw new Error("the order couldn't be read back");
+
       const invoiceData = buildInvoiceData(order, order.invoiceNumber);
       const pdfBuffer = await generateInvoicePdf(invoiceData);
       const pdfFilename = `${order.invoiceNumber.replace(/\//g, "-")}.pdf`;
@@ -501,22 +501,18 @@ export async function initCheckout(
       console.error("[checkout] COD invoice generation/email failed:", err);
       await alertAdminSuspiciousActivity({
         event: "COD order confirmation email failed to send",
-        detail: `Order ${order.orderNumber} (${order.invoiceNumber}) was placed as Cash on Delivery, but the invoice PDF/confirmation email failed: ${err instanceof Error ? err.message : String(err)}. Use "Resend confirmation email" on /studio/orders/${order.orderNumber} once the underlying issue is fixed.`,
+        detail: `Order ${orderNumber} was placed as Cash on Delivery, but the invoice PDF/confirmation email failed: ${err instanceof Error ? err.message : String(err)}. Use "Resend confirmation email" on /studio/orders/${orderNumber} once the underlying issue is fixed.`,
       }).catch((alertErr) => {
         console.error("[checkout] COD failure alert itself failed:", alertErr);
       });
     }
 
     await notifyWhatsApp({
-      orderId: order.id,
-      phone: order.phone,
-      whatsappOptIn: order.whatsappOptIn,
+      orderId,
+      phone: shippingAddress.phone,
+      whatsappOptIn: input.whatsappOptIn,
       templateKey: "order_placed",
-      bodyValues: [
-        firstNameFromAddress(order.shippingAddress),
-        order.orderNumber,
-        rupees(order.total),
-      ],
+      bodyValues: [firstNameFromAddress(shippingAddress), orderNumber, rupees(total)],
     });
 
     return { paymentMethod: "cod", orderNumber, summary };
@@ -563,14 +559,19 @@ export async function initCheckout(
  * The customer closed the payment window: put that order's pieces back on sale
  * now instead of in CHECKOUT_HOLD_MINUTES. Only ever touches the signed-in
  * customer's own unpaid order, and leaves it alone if a payment is still under
- * way. Best-effort — it never throws, since the page has nothing to do about it.
+ * way, which it reports so the page doesn't call it cancelled. Best-effort: it
+ * never throws, since the page has nothing to do about it.
  */
-export async function releaseMyCheckoutHold(orderNumber: string): Promise<void> {
+export async function releaseMyCheckoutHold(
+  orderNumber: string,
+): Promise<{ paymentUnderWay: boolean }> {
   try {
     const customer = await requireCheckoutCustomer();
-    await releaseAbandonedCheckouts(customer.id, String(orderNumber));
+    const { paymentUnderWay } = await releaseAbandonedCheckouts(customer.id, String(orderNumber));
+    return { paymentUnderWay };
   } catch (err) {
     console.error("[checkout] releasing the hold failed:", err);
+    return { paymentUnderWay: false };
   }
 }
 

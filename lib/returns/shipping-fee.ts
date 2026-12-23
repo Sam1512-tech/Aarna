@@ -28,6 +28,21 @@ export function refundAfterReturnShippingFee(paidPaise: number): number {
 }
 
 /**
+ * What a request refunds, for showing and for paying. While it is open that is
+ * the amount fixed when it was raised, but never more than was paid: requests on
+ * coupon orders used to be stored from the list price. Once settled it is what
+ * was really refunded, whatever that was.
+ */
+export function refundOf(r: {
+  status: string;
+  refundAmount: number | null;
+  paidAmount: number;
+}): number | null {
+  const open = ["requested", "approved", "picked", "received"].includes(r.status);
+  return open && r.refundAmount !== null ? Math.min(r.refundAmount, r.paidAmount) : r.refundAmount;
+}
+
+/**
  * How much return-shipping fee a stored return actually has taken off — what
  * every screen and email that itemises the deduction shows. Derived from the
  * stored amounts rather than kept in its own column: the refund stored at

@@ -10,6 +10,7 @@
 // Override with DELHIVERY_API_BASE_URL.
 
 import { ActionError } from "@/lib/action-error";
+import { UnclearBookingError } from "./unclear-booking";
 
 const DEFAULT_BASE = "https://track.delhivery.com";
 
@@ -308,11 +309,9 @@ export async function createShipment(
     if (err instanceof DelhiveryHttpError && err.status < 500) {
       throw toAdminFacingError("Delhivery didn't accept the shipment", err);
     }
-    // A server error, or the reply got lost: the parcel may be booked all the
-    // same, and Delhivery books another one for the same order if asked again.
     console.error(`[delhivery] no clear answer for ${input.orderNumber}:`, err);
-    throw new ActionError(
-      `Delhivery didn't give a clear answer, so this parcel may already be booked. Look for order ${input.orderNumber}${input.waybill ? ` (AWB ${input.waybill})` : ""} in Delhivery's panel. If it's there, use that AWB. If it isn't, create the shipment again.`,
+    throw new UnclearBookingError(
+      `Delhivery didn't give a clear answer, so this parcel may already be booked. Look for order ${input.orderNumber}${input.waybill ? ` (AWB ${input.waybill})` : ""} in Delhivery's panel. If it's there, use that AWB. If it isn't, the shipment can be created again.`,
     );
   });
 

@@ -247,7 +247,7 @@ export function AccountReturnsView({
       <div
         role="tablist"
         aria-label="Filter"
-        className="mt-5 flex gap-2 border-b border-cocoa/12"
+        className="mt-5 flex border-b border-cocoa/12 sm:gap-2"
       >
         <TabButton
           active={tab === "all"}
@@ -344,7 +344,7 @@ function TabButton({
       role="tab"
       aria-selected={active}
       onClick={onClick}
-      className={`relative -mb-px flex items-center gap-2 px-4 py-3 text-[11px] font-medium uppercase tracking-[0.18em] transition duration-300 ${
+      className={`relative -mb-px flex items-center gap-2 px-2 py-3 text-[11px] font-medium uppercase tracking-[0.12em] transition sm:px-4 sm:tracking-[0.18em] duration-300 ${
         active
           ? "text-maroon"
           : "text-charcoal/50 hover:text-charcoal/80"
@@ -352,7 +352,8 @@ function TabButton({
     >
       {label}
       <span
-        className={`rounded-full px-1.5 py-0.5 text-[9px] tabular-nums ${
+        // No room for the three counts on a phone.
+        className={`hidden rounded-full px-1.5 py-0.5 text-[9px] tabular-nums sm:inline ${
           active ? "bg-maroon/12 text-maroon" : "bg-cocoa/8 text-charcoal/55"
         }`}
       >
@@ -361,7 +362,7 @@ function TabButton({
       {active ? (
         <span
           aria-hidden="true"
-          className="absolute inset-x-3 -bottom-px h-0.5 rounded-full bg-maroon"
+          className="absolute inset-x-2 -bottom-px h-0.5 sm:inset-x-3 rounded-full bg-maroon"
         />
       ) : null}
     </button>

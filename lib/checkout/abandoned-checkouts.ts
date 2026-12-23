@@ -19,39 +19,39 @@ const SETUP_GRACE_MS = 60 * 1000;
  * payment does start in the moment between asking and releasing, markOrderPaid
  * still accepts it and takes the stock again.
  *
+ * `paymentUnderWay` is true when one of them was kept for that reason: ordering
+ * again could mean paying twice.
+ *
  * Never throws: not being able to release early only means the normal expiry
  * does it later, which must not stop someone from checking out.
  */
 export async function releaseAbandonedCheckouts(
   customerId: string,
   onlyOrderNumber?: string,
-): Promise<number> {
+): Promise<{ released: number; paymentUnderWay: boolean }> {
   let released = 0;
+  let paymentUnderWay = false;
   try {
     const unpaid = (await getUnpaidOnlineOrders(customerId)).filter(
       (order) => onlyOrderNumber === undefined || order.orderNumber === onlyOrderNumber,
     );
     await Promise.all(
       unpaid.map(async (order) => {
-        if (!(await isAbandoned(order))) return;
+        if (!order.razorpayOrderId) {
+          // No payment window was ever opened for it. If it's new, another
+          // request may be about to open one.
+          if (Date.now() - order.createdAt.getTime() <= SETUP_GRACE_MS) return;
+        } else if (await mayStillBePaid(order.razorpayOrderId)) {
+          paymentUnderWay = true;
+          return;
+        }
         if (await releaseOrderHold(order.id)) released += 1;
       }),
     );
   } catch (err) {
     console.error("[checkout] couldn't release abandoned checkouts:", err);
   }
-  return released;
-}
-
-async function isAbandoned(order: {
-  orderNumber: string;
-  razorpayOrderId: string | null;
-  createdAt: Date;
-}): Promise<boolean> {
-  if (!order.razorpayOrderId) {
-    return Date.now() - order.createdAt.getTime() > SETUP_GRACE_MS;
-  }
-  return !(await mayStillBePaid(order.razorpayOrderId));
+  return { released, paymentUnderWay };
 }
 
 /**

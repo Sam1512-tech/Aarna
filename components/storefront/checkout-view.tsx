@@ -15,6 +15,7 @@ import { applyCoupon } from "@/lib/actions/cart";
 import { clearStoredCoupon, getStoredCoupon } from "@/lib/cart/coupon-storage";
 import { COD_CONVENIENCE_FEE_PAISE } from "@/lib/checkout/cod";
 import { fetchIndiaPostal } from "@/lib/checkout/india-postal";
+import { PAYMENT_MAY_STILL_ARRIVE } from "@/lib/checkout/messages";
 import { clearCheckoutDraft, openingAddress, readCheckoutDraft, writeCheckoutDraft } from "@/lib/checkout/draft";
 import { INDIA_STATES } from "@/lib/checkout/india-states";
 import type { AddressRow, CartState } from "@/lib/types";
@@ -134,6 +135,8 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
   >(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  // They've read PAYMENT_MAY_STILL_ARRIVE, so the next press is their answer.
+  const toldPaymentMayArrive = useRef(false);
   const [couponCode, setCouponCode] = useState<string | null>(null);
   const [discount, setDiscount] = useState(0);
   const [couponNotice, setCouponNotice] = useState<string | null>(null);
@@ -465,11 +468,18 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
           router.push(`/payment-processing?order=${razorpay.orderNumber}`);
         },
         modal: {
-          ondismiss: () => {
-            // Put the pieces back on sale now, not in 20 minutes.
-            void releaseMyCheckoutHold(razorpay.orderNumber).catch(() => undefined);
+          ondismiss: async () => {
+            // Put the pieces back on sale now, not in 20 minutes. Unless a
+            // payment started in that window may still go through: calling that
+            // cancelled invites the customer to pay twice.
+            const { paymentUnderWay } = await releaseMyCheckoutHold(
+              razorpay.orderNumber,
+            ).catch(() => ({ paymentUnderWay: false }));
+            toldPaymentMayArrive.current = paymentUnderWay;
             setSubmitError(
-              "Payment was cancelled. Your details are saved — try again whenever you're ready.",
+              paymentUnderWay
+                ? PAYMENT_MAY_STILL_ARRIVE
+                : "Payment was cancelled. Your details are saved — try again whenever you're ready.",
             );
             setSubmitting(false);
           },
@@ -605,7 +615,9 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
         gstNumber: data.gstNumber || undefined,
         paymentMethod,
         expectedTotal: previewTotal,
+        orderAnyway: toldPaymentMayArrive.current,
       });
+      toldPaymentMayArrive.current = false;
 
       // Save to the address book if asked — only now that the server has
       // accepted the address (a rejected phone, pincode or stock problem used to
@@ -654,6 +666,7 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
         err instanceof FormMessage
           ? err.message
           : actionErrorMessage(err, "Something went wrong. Please try again.");
+      if (message === PAYMENT_MAY_STILL_ARRIVE) toldPaymentMayArrive.current = true;
       setSubmitError(message);
       setSubmitting(false);
     }

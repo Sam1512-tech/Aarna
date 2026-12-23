@@ -17,6 +17,7 @@ const h = vi.hoisted(() => ({
   /** What Razorpay has on its side. */
   refunds: [] as { id: string; amount: number; status: string; notes: Record<string, string> }[],
   razorpayDown: false,
+  razorpayHangs: false,
   messages: [] as { templateKey: string; bodyValues: string[] }[],
   alerts: [] as { event: string; detail: string }[],
   createRefund: vi.fn(),
@@ -46,6 +47,7 @@ vi.mock("@/lib/razorpay", () => ({
     payments: {
       fetchMultipleRefund: async () => {
         if (h.razorpayDown) throw new Error("socket hang up");
+        if (h.razorpayHangs) return new Promise(() => undefined);
         return { items: h.refunds };
       },
     },
@@ -63,6 +65,7 @@ vi.mock("@/lib/security/alert-admin", () => ({
 
 import { createReturnsShop, item, returnOf, type ShopState } from "@/lib/test-utils/fake-returns-shop";
 import { recordRefund } from "@/lib/db/queries/orders";
+import { UNLINKED_REFUND_FOUND } from "@/lib/returns/messages";
 import {
   createExchangeShipment,
   getAdminReturns,
@@ -99,6 +102,7 @@ const webhook = (refund: (typeof h.refunds)[number]) =>
 beforeEach(() => {
   h.refunds = [];
   h.razorpayDown = false;
+  h.razorpayHangs = false;
   h.messages = [];
   h.alerts = [];
   h.createRefund.mockReset().mockImplementation(async (_pay, amount, notes) => {
@@ -187,6 +191,27 @@ describe("a prepaid return passes inspection", () => {
     expect(ret().status).toBe("received");
   });
 
+  it("gives up on a Razorpay that never answers, so the order isn't locked for good", async () => {
+    vi.useFakeTimers();
+    h.razorpayHangs = true;
+    const said = message(markReturnQc("ret-a", { outcome: "pass" }));
+    await vi.advanceTimersByTimeAsync(10_000);
+    vi.useRealTimers();
+    expect(await said).toMatch(/Try again/);
+    expect(ret().status).toBe("received");
+  });
+
+  it("can't be rejected once the money has gone out", async () => {
+    loseNextSave({ status: "refunded" });
+    await expect(markReturnQc("ret-a", { outcome: "pass" })).rejects.toThrow();
+    await webhook(h.refunds[0]);
+    const said = await message(updateReturnStatus("ret-a", "rejected", { rejectionReason: "window_expired" }));
+    expect(said).toContain("already been refunded");
+    expect(ret().status).toBe("received");
+    expect(templates()).toEqual([]);
+    expect((await getAdminReturns()).items[0].razorpayRefundId).toBe("rfnd_1");
+  });
+
   it("ignores a refund that failed, or that belongs to another item", async () => {
     h.refunds = [
       { id: "rfnd_x", amount: 90100, status: "failed", notes: { returnId: "ret-a" } },
@@ -214,6 +239,16 @@ describe("an order with a coupon", () => {
   it("falls back to what was paid, not the list price, when no amount is stored", async () => {
     open({ ...twoItems(), returns: [returnOf("a")] }, { discount: 40000 });
     await markReturnQc("ret-a", { outcome: "pass" });
+    expect(h.refunds[0].amount).toBe(80000);
+  });
+
+  it.each([
+    ["passes", { outcome: "pass" as const }],
+    ["fails with everything given back", { outcome: "fail" as const, partialPercent: 100, note: NOTE }],
+  ])("an older request, stored from the list price, never refunds more than was paid (%s)", async (_, result) => {
+    open({ ...twoItems(), returns: [returnOf("a", { refundAmount: 90100 })] }, { discount: 40000 });
+    expect((await getAdminReturns()).items[0].refundAmount).toBe(80000);
+    await markReturnQc("ret-a", result);
     expect(h.refunds[0].amount).toBe(80000);
   });
 
@@ -265,6 +300,32 @@ describe("a refund sent from the Razorpay dashboard", () => {
       note: "Sent from the Razorpay dashboard",
     });
     expect(h.shop.state.order.paymentStatus).toBe("refunded");
+  });
+
+  it("isn't sent a second time without asking first", async () => {
+    const dash = { id: "rfnd_dash", amount: 90100, status: "processed", notes: {} };
+    h.refunds = [dash];
+    const said = await message(markReturnQc("ret-a", { outcome: "pass" }));
+    expect(said).toMatch(UNLINKED_REFUND_FOUND);
+    expect(said).toContain("₹901 (rfnd_dash)");
+    expect(h.createRefund).not.toHaveBeenCalled();
+    expect(ret().status).toBe("received");
+
+    // It was for something else on the order.
+    await markReturnQc("ret-a", { outcome: "pass", refundAnyway: true });
+    expect(h.createRefund).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["it is recorded on another request", { outcome: "pass" as const }, "rfnd_dash", "processed"],
+    ["it failed", { outcome: "pass" as const }, null, "failed"],
+    ["this result sends no money", { outcome: "fail" as const, partialPercent: 0, note: NOTE }, null, "processed"],
+  ])("doesn't get in the way when %s", async (_, result, recordedAs, status) => {
+    h.refunds = [{ id: "rfnd_dash", amount: 50000, status, notes: {} }];
+    h.shop.state.items.push(item("b", 100000));
+    h.shop.state.returns.push(returnOf("b", { status: "refunded", razorpayRefundId: recordedAs }));
+    await markReturnQc("ret-a", result);
+    expect(ret().status).toBe("refunded");
   });
 
   it("is refused for Cash on Delivery, which has no Razorpay refund", async () => {

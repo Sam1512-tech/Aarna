@@ -11,7 +11,6 @@ import {
   markOrderPaid,
   recordRefund,
 } from "@/lib/db/queries/orders";
-import { applyStockMovement } from "@/lib/db/queries/inventory";
 import { sendEmail } from "@/lib/resend";
 import { notifyWhatsApp, firstNameFromAddress, rupees } from "@/lib/whatsapp/notify";
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
@@ -48,26 +47,10 @@ export async function POST(req: Request) {
       // UPDATE below; only its winner runs the paid-order side effects.
       if (order.paymentStatus === "paid") break;
 
-      // Stock for this order was already reserved atomically at checkout
-      // (see initCheckout) — normally there's nothing left to do here. Two
-      // cases still need a decrement now:
-      //  - stockReserved is false: this order predates the reservation
-      //    logic entirely (created right around deploy, under the old
-      //    checkout that only checked stock without reserving it) — nothing
-      //    was ever decremented for it, regardless of paymentStatus.
-      //  - the reservation existed but was already given back — this
-      //    capture arrived after the hold was released (it expired, or the
-      //    customer closed the payment window; paymentStatus was "failed"
-      //    right before this transitioned to "paid").
-      // This decision is made INSIDE markOrderPaid's own locked transaction,
-      // not from `order` read above — that read can be stale by the time
-      // markOrderPaid actually runs (a release can land in between), and a
-      // decision made from a stale snapshot could conclude stock is still
-      // reserved when it was just given back, silently overselling a unit
-      // with nothing to catch it. See markOrderPaid's own comment.
+      // Also takes the pieces out of stock again if their hold had ended.
       const paidResult = await markOrderPaid(order.id, payment.id);
       if (!paidResult.won) break;
-      const { invoiceNumber, needsStockDecrement: needsStockDecrementNow } = paidResult;
+      const { invoiceNumber, missingPieces } = paidResult;
 
       // Coupon usage is spent here — at confirmed payment, not order
       // creation — and atomically bounded by its own usage limit. Never
@@ -128,36 +111,16 @@ export async function POST(req: Request) {
         }
       }
 
-      if (needsStockDecrementNow) {
-        // Someone else may have bought the pieces in between. The payment
-        // stands either way, so a person has to sort it out — say so instead
-        // of letting two paid orders quietly share one piece.
-        const problem = await applyStockMovement(
-          order.orderItems.map((item) => ({
-            variantId: item.variantId,
-            quantity: item.quantity,
-          })),
-          -1,
-          "sale",
-          order.orderNumber,
-        ).then(
-          ({ missing }) =>
-            missing > 0
-              ? `${missing} piece${missing === 1 ? "" : "s"} of it had already been sold to someone else, so there isn't enough stock to send this order. Check the stock, then either restock or refund the customer.`
-              : null,
-          (err) => {
-            console.error("[razorpay webhook] late-capture stock re-decrement failed:", err);
-            return "Its pieces could not be taken out of stock, so the stock count is now too high. Correct it by hand in /studio/inventory.";
-          },
-        );
-        if (problem) {
-          await alertAdminSuspiciousActivity({
-            event: "Paid order may be short of stock",
-            detail: `Order ${order.orderNumber} was paid after its stock hold had ended. ${problem}`,
-          }).catch((err) => {
-            console.error("[razorpay webhook] stock alert failed:", err);
-          });
-        }
+      // Someone else's order has taken the pieces in between. The payment stands
+      // either way, so a person has to sort it out: say so instead of letting
+      // two orders quietly share one piece.
+      if (missingPieces > 0) {
+        await alertAdminSuspiciousActivity({
+          event: "Paid order is short of stock",
+          detail: `Order ${order.orderNumber} was paid after its stock hold had ended, and ${missingPieces} piece${missingPieces === 1 ? "" : "s"} of it had gone to someone else's order by then. Look at /studio/inventory: if a piece is free again (the other customer may not have paid), take one off there and send this order. Otherwise restock, or cancel and refund it: /studio/orders/${order.orderNumber}.`,
+        }).catch((err) => {
+          console.error("[razorpay webhook] stock alert failed:", err);
+        });
       }
 
       if (paidResult.wasCancelled) {

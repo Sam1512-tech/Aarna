@@ -400,6 +400,10 @@ export default async function AdminReturnsPage({
                         <p className="mt-1 font-mono text-xs tabular-nums text-charcoal/70">
                           AWB {r.reversePickupAwb}
                         </p>
+                        <p className="mt-1 text-xs leading-5 text-charcoal/55">
+                          If Delhivery cancels it, book the next one in their panel.
+                          Approving again won&apos;t.
+                        </p>
                       </div>
                       <Link
                         href={`https://www.delhivery.com/track-v2/package/${encodeURIComponent(r.reversePickupAwb)}`}
@@ -418,15 +422,29 @@ export default async function AdminReturnsPage({
                         Pickup not booked
                       </p>
                       <p className="mt-1.5 text-sm leading-6 text-charcoal/70">
-                        Delhivery has no pickup for this return. Arrange one yourself,
-                        or to try again set the status back to requested and approve it
-                        once more (the customer gets the approval message again).
+                        We have no pickup number for this. Look for{" "}
+                        {r.orderNumber}-RVP in Delhivery&apos;s panel first: if a pickup
+                        is there, the courier is coming and there&apos;s nothing to do. If
+                        not, arrange one yourself, or set the status back to requested
+                        and approve it once more (the customer gets the approval message
+                        again).
                       </p>
                     </div>
                   ) : null}
 
                   {r.status === "received" ? (
                     <>
+                      {r.razorpayRefundId ? (
+                        <div className="mt-4 rounded-xl border border-burnt-red/20 bg-burnt-red/4 px-4 py-3">
+                          <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-burnt-red">
+                            Already refunded, inspection not saved
+                          </p>
+                          <p className="mt-1.5 text-sm leading-6 text-charcoal/70">
+                            Razorpay has paid this refund ({r.razorpayRefundId}). Enter
+                            the inspection result again below. It won&apos;t be sent twice.
+                          </p>
+                        </div>
+                      ) : null}
                       <ReturnQcTrigger
                         returnId={r.id}
                         refundAmount={r.refundAmount ?? r.paidAmount}
@@ -435,7 +453,7 @@ export default async function AdminReturnsPage({
                       />
                       {/* COD has no Razorpay refund; its UPI refund is
                           confirmed after the inspection, below. */}
-                      {r.type === "return" && r.paymentMethod !== "cod" ? (
+                      {r.type === "return" && r.paymentMethod !== "cod" && !r.razorpayRefundId ? (
                         <RecordExternalRefundTrigger
                           returnId={r.id}
                           refundAmount={r.refundAmount ?? r.paidAmount}

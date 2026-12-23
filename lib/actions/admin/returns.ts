@@ -1,16 +1,17 @@
 "use server";
 
-import { and, desc, eq, isNull, like, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, like, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { db, schema } from "@/lib/db";
 import { requireAdmin } from "@/lib/actions/auth";
 import { requestReversePickup, fetchWaybill, createShipment } from "@/lib/delhivery";
+import { UnclearBookingError } from "@/lib/delhivery/unclear-booking";
 import { createRefund, razorpayApiErrorDetail } from "@/lib/razorpay";
 import { insertCodRefundCreditNote, updateOrderRefundStatus } from "@/lib/db/queries/orders";
 import { applyStockMovement } from "@/lib/db/queries/inventory";
 import { postgresErrorCode } from "@/lib/db/postgres-error";
 import { findReservedExchanges, takeExchangeStock } from "@/lib/returns/exchange-stock";
-import { findRefundForReturn } from "@/lib/returns/existing-refund";
+import { findSentRefunds } from "@/lib/returns/existing-refund";
 import { COD_REFERENCE_MAX, RAZORPAY_REFUND_ID_MAX } from "@/lib/returns/limits";
 import {
   isManualShipmentRef,
@@ -25,8 +26,10 @@ import {
   receivedMessage,
   rejectionMessageText,
   shippedViaText,
+  UNLINKED_REFUND_FOUND,
 } from "@/lib/returns/messages";
 import { getPaidPerItem } from "@/lib/returns/paid-amount";
+import { refundOf } from "@/lib/returns/shipping-fee";
 import {
   notifyWhatsApp,
   firstNameFromAddress,
@@ -148,6 +151,9 @@ export async function getAdminReturns(filters: AdminReturnFilters = {}) {
         // The courier pickup booked when the request was approved. Null on an
         // approved request means the booking failed and needs arranging by hand.
         reversePickupAwb: returns.delhiveryReversePickupId,
+        // Set on a "received" request when its refund went out but the
+        // inspection result wasn't saved.
+        razorpayRefundId: returns.razorpayRefundId,
         // Exchange target — null for plain returns. Surfaced so an admin
         // can see, at every stage (not just at QC), whether there's
         // actually stock to send before committing to the swap.
@@ -182,23 +188,28 @@ export async function getAdminReturns(filters: AdminReturnFilters = {}) {
   ]);
 
   return {
-    items: items.map((i) => ({
-      ...i,
-      /** What the customer paid for the item, after any coupon. */
-      paidAmount: paid.get(i.orderItemId) ?? i.lineTotal,
-      /** The replacement's stock is already taken, so it can't sell out. */
-      replacementReserved: reserved.has(i.id),
-    })),
+    items: items.map((i) => {
+      const paidAmount = paid.get(i.orderItemId) ?? i.lineTotal;
+      return {
+        ...i,
+        /** What the customer paid for the item, after any coupon. */
+        paidAmount,
+        refundAmount: refundOf({ ...i, paidAmount }),
+        /** The replacement's stock is already taken, so it can't sell out. */
+        replacementReserved: reserved.has(i.id),
+      };
+    }),
     total: totalRows[0]?.count ?? 0,
     page,
     pageSize,
   };
 }
 
-/** The most this request can refund: the amount fixed when it was raised or,
- *  for an old request without one, what was paid for the item. */
+/** The most this open request can refund: the amount fixed when it was raised,
+ *  never more than was paid for the item. */
 async function refundCeiling(
   r: {
+    status: string;
     refundAmount: number | null;
     orderId: string;
     discount: number;
@@ -207,9 +218,9 @@ async function refundCeiling(
   },
   reader?: Parameters<typeof getPaidPerItem>[1],
 ): Promise<number> {
-  if (r.refundAmount !== null) return r.refundAmount;
   const paid = await getPaidPerItem([{ id: r.orderId, discount: r.discount }], reader);
-  return paid.get(r.orderItemId) ?? r.lineTotal;
+  const paidAmount = paid.get(r.orderItemId) ?? r.lineTotal;
+  return refundOf({ ...r, paidAmount }) ?? paidAmount;
 }
 
 // ── Mutate ───────────────────────────────────────────────────────────────────
@@ -249,6 +260,7 @@ export async function updateReturnStatus(
       type: returns.type,
       refundAmount: returns.refundAmount,
       reversePickupAwb: returns.delhiveryReversePickupId,
+      razorpayRefundId: returns.razorpayRefundId,
       orderItemId: orderItems.id,
       lineTotal: orderItems.lineTotal,
       orderId: orders.id,
@@ -271,6 +283,14 @@ export async function updateReturnStatus(
     );
   }
 
+  // The money went out but the inspection result wasn't saved (see
+  // recordRefund). Rejecting it now would tell a refunded customer "not approved".
+  if (row.razorpayRefundId) {
+    throw new ActionError(
+      `The customer has already been refunded for this (${row.razorpayRefundId}). Finish the inspection instead. The refund won't be sent again.`,
+    );
+  }
+
   // "refunded" is set via markReturnQc (below); "rejected" ends the flow here.
   const resolved = status === "rejected";
 
@@ -290,7 +310,13 @@ export async function updateReturnStatus(
           }
         : {}),
     })
-    .where(and(eq(returns.id, returnId), eq(returns.status, row.status)))
+    .where(
+      and(
+        eq(returns.id, returnId),
+        eq(returns.status, row.status),
+        isNull(returns.razorpayRefundId),
+      ),
+    )
     .returning();
 
   if (!updated) {
@@ -409,6 +435,9 @@ export interface MarkReturnQcInput {
    * transaction below, once that amount is known. */
   partialAmountPaise?: number;
   note?: string;
+  /** They were told about a refund made by hand (UNLINKED_REFUND_FOUND) and
+   *  want this one sent as well. */
+  refundAnyway?: boolean;
 }
 
 /**
@@ -520,13 +549,33 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
 
     // An earlier try may have sent the money and then failed to save. Checked
     // even when this result refunds nothing, for the same reason.
-    const alreadySent = r.razorpayPaymentId
-      ? await findRefundForReturn(r.razorpayPaymentId, returnId)
-      : null;
+    const { forReturn: alreadySent, unlinked } = r.razorpayPaymentId
+      ? await findSentRefunds(r.razorpayPaymentId, returnId)
+      : { forReturn: null, unlinked: [] };
     if (alreadySent && alreadySent.amount !== computedRefund) {
       throw new ActionError(
         `Razorpay has already refunded ${formatINR(alreadySent.amount)} for this request (${alreadySent.id}), but the result you're saving comes to ${formatINR(computedRefund)}. Nothing was sent or saved. Enter the result that matches the refund already made.`,
       );
+    }
+
+    // A refund made by hand in the Razorpay dashboard may have been for this
+    // piece: nothing on it says. Asked once, because it may as well have been
+    // for something else on the order.
+    if (computedRefund > 0 && !alreadySent && unlinked.length > 0 && !input.refundAnyway) {
+      const recorded = await tx
+        .select({ razorpayRefundId: returns.razorpayRefundId })
+        .from(returns)
+        .where(inArray(returns.razorpayRefundId, unlinked.map((u) => u.id)));
+      const unknown = unlinked.filter((u) => !recorded.some((k) => k.razorpayRefundId === u.id));
+      if (unknown.length > 0) {
+        throw new ActionError(
+          `${UNLINKED_REFUND_FOUND}: ${unknown.map((u) => `${formatINR(u.amount)} (${u.id})`).join(", ")}. If it was for this piece, don't send another: ${
+            r.type === "return"
+              ? 'use "Refund already processed outside the app?" instead.'
+              : "fail it with no refund instead."
+          } If it was for something else, press Confirm again to send this one too.`,
+        );
+      }
     }
 
     // Issue the actual refund before touching our own records — money
@@ -1143,8 +1192,18 @@ export async function createExchangeShipment(returnId: string) {
       paymentMode: "Prepaid",
     }));
   } catch (err) {
-    // Not confirmed: give the claim back so it can be tried again. The stock stays
-    // put aside, and the next try sees that and doesn't take it twice.
+    // Give the claim back so it can be tried again. The stock stays put aside,
+    // and the next try sees that and doesn't take it twice. When the parcel may
+    // be booked all the same, the admins are emailed its number as well: what's
+    // on screen is gone on a reload.
+    if (err instanceof UnclearBookingError) {
+      await alertAdminSuspiciousActivity({
+        event: "A Delhivery parcel for an exchange may or may not be booked",
+        detail: `${err.message} If it is there, don't press "Ship replacement" again: use "Shipped a different way?" on /studio/returns with Delhivery and that AWB.`,
+      }).catch((alertErr) => {
+        console.error("[returns] unclear-booking alert failed:", alertErr);
+      });
+    }
     await db
       .update(returns)
       .set({ outboundAwb: null })

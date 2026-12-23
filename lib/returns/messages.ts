@@ -61,6 +61,14 @@ export function cleanTemplateVariable(text: string, maxLength = 120): string {
 /** Long enough for the longest note the admin forms accept (400) plus a reason. */
 export const NOTE_VARIABLE_MAX = 450;
 
+/**
+ * How markReturnQc starts its refusal when Razorpay shows a refund it can't tie
+ * to any request. The inspection panel recognises it: the admin has now been
+ * told, so pressing Confirm again is their answer.
+ */
+export const UNLINKED_REFUND_FOUND =
+  "Razorpay already shows a refund on this order that isn't linked to any request";
+
 /** The reason a request was turned down, in words for the customer. Null for
  *  "other" (the admin's note is the reason) and for a code we don't know. */
 export function rejectionReasonText(reason: string | null | undefined): string | null {
@@ -77,9 +85,12 @@ export function rejectionMessageText(
   return cleanTemplateVariable(text || "Not eligible for return", NOTE_VARIABLE_MAX);
 }
 
-// Until then no page showed a customer these notes, and they were written that
-// way: "failed" was how an amount got corrected ("customer had used a coupon").
-const NOTES_SHOWN_FROM = new Date("2026-12-24T00:00:00+05:30");
+// For requests raised before this, no page showed a customer these notes, and
+// they were written that way: "failed" was how an amount got corrected
+// ("customer had used a coupon"). Goes by when the request was raised, which
+// never changes, not by when it was settled: a COD refund settles days after the
+// inspection the note is about.
+const NOTES_SHOWN_FROM = new Date("2026-12-26T00:00:00+05:30");
 
 /**
  * The admin's note, but only where it was written for the customer: a rejected
@@ -90,10 +101,10 @@ export function noteForCustomer(r: {
   status: string;
   qcOutcome: "pass" | "fail" | null;
   adminNote: string | null;
-  resolvedAt: Date | null;
+  createdAt: Date;
 }): string | null {
   if (r.status !== "rejected" && r.qcOutcome !== "fail") return null;
-  return r.resolvedAt && r.resolvedAt >= NOTES_SHOWN_FROM ? r.adminNote : null;
+  return r.createdAt >= NOTES_SHOWN_FROM ? r.adminNote : null;
 }
 
 /**

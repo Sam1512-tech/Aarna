@@ -74,16 +74,23 @@ export function shipmentLabel(awbNumber: string): string {
 /**
  * Why a new shipment can't be added to this order, or null if it can. "PENDING"
  * is the claim createDelhiveryShipment holds while it books; it stays behind
- * when a booked parcel's AWB couldn't be saved, so it never means "try again".
+ * when a parcel was, or may have been, booked without its AWB being saved here,
+ * so it never means "try again" (clearShipmentClaim is the way back).
  */
 export function whyNoNewShipment(order: OrderState & { awbNumber: string | null }): string | null {
   if (order.awbNumber === "PENDING") {
     return whyNotAttachable(order) === null
-      ? "A shipment was already started for this order. If its AWB isn't here after a minute, find the order in Delhivery's panel and attach the AWB by hand. Don't create it again."
+      ? "A shipment was already started for this order. If its AWB isn't here after a minute, look for the order in Delhivery's panel and attach its AWB below. Don't create it again unless it isn't there."
       : "A shipment was started for this order before it changed. Check Delhivery's panel, and cancel it there if it was booked.";
   }
   return order.awbNumber ? shipmentLabel(order.awbNumber) : whyNotShippable(order);
 }
+
+/**
+ * How old a "PENDING" claim must be before it can be cleared by hand. Longer
+ * than booking ever takes, so one that is still working is never cut off.
+ */
+export const SHIPMENT_CLAIM_MINUTES = 2;
 
 /** Why this carrier + reference can't be recorded, or null if it can. */
 export function manualShipmentProblem(carrier: string, trackingReference = ""): string | null {

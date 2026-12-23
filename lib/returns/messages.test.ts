@@ -86,21 +86,21 @@ describe("why a request was turned down", () => {
 
 describe("noteForCustomer", () => {
   const note = "Refunded from the Razorpay dashboard";
-  const resolvedAt = new Date("2026-12-28T06:00:00Z");
+  const createdAt = new Date("2026-12-28T06:00:00Z");
 
   it("shares the note only where it was written for the customer", () => {
-    expect(noteForCustomer({ status: "rejected", qcOutcome: null, adminNote: note, resolvedAt })).toBe(note);
-    expect(noteForCustomer({ status: "refunded", qcOutcome: "fail", adminNote: note, resolvedAt })).toBe(note);
-    expect(noteForCustomer({ status: "refund_pending", qcOutcome: "fail", adminNote: note, resolvedAt })).toBe(note);
+    expect(noteForCustomer({ status: "rejected", qcOutcome: null, adminNote: note, createdAt })).toBe(note);
+    expect(noteForCustomer({ status: "refunded", qcOutcome: "fail", adminNote: note, createdAt })).toBe(note);
+    expect(noteForCustomer({ status: "refund_pending", qcOutcome: "fail", adminNote: note, createdAt })).toBe(note);
   });
 
   it("keeps every other note with the admin", () => {
-    expect(noteForCustomer({ status: "refunded", qcOutcome: "pass", adminNote: note, resolvedAt })).toBeNull();
-    expect(noteForCustomer({ status: "approved", qcOutcome: null, adminNote: note, resolvedAt })).toBeNull();
+    expect(noteForCustomer({ status: "refunded", qcOutcome: "pass", adminNote: note, createdAt })).toBeNull();
+    expect(noteForCustomer({ status: "approved", qcOutcome: null, adminNote: note, createdAt })).toBeNull();
   });
 
   it("keeps older notes private too: they were written when no customer could read them", () => {
-    const older = { adminNote: note, resolvedAt: new Date("2026-11-27T06:00:00Z") };
+    const older = { adminNote: note, createdAt: new Date("2026-11-27T06:00:00Z") };
     expect(noteForCustomer({ status: "refunded", qcOutcome: "fail", ...older })).toBeNull();
     expect(noteForCustomer({ status: "rejected", qcOutcome: null, ...older })).toBeNull();
   });

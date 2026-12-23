@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 import { recordReturnRefundedExternally } from "@/lib/actions/admin/returns";
 import { actionErrorMessage } from "@/lib/action-error";
-import { parseRupeesToPaise } from "@/lib/money";
+import { parseRupeesToPaise, RUPEE_INPUT_ERROR } from "@/lib/money";
 import { RAZORPAY_REFUND_ID_MAX } from "@/lib/returns/limits";
 import { formatINR } from "@/lib/utils";
 
@@ -33,8 +33,14 @@ export function RecordExternalRefundTrigger({
   const [error, setError] = useState<string | null>(null);
 
   const refundedPaise = parseRupeesToPaise(refundedRupees);
+  const refundedProblem =
+    refundedPaise === null
+      ? RUPEE_INPUT_ERROR
+      : refundedPaise > refundAmount
+        ? `Enter an amount between ₹0 and ${formatINR(refundAmount)}`
+        : null;
   const canSubmit =
-    !pending && note.trim().length >= 10 && (outcome === "pass" || refundedPaise !== null);
+    !pending && note.trim().length >= 10 && (outcome === "pass" || refundedProblem === null);
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -114,15 +120,15 @@ export function RecordExternalRefundTrigger({
             Amount actually refunded (₹)
           </span>
           <input
-            type="number"
-            min={0}
-            max={refundAmount / 100}
-            step="0.01"
+            inputMode="decimal"
             value={refundedRupees}
             onChange={(e) => setRefundedRupees(e.target.value)}
             placeholder="0.00"
             className="mt-1.5 block w-full rounded-lg border border-cocoa/20 bg-cream px-3 py-2 text-sm text-charcoal outline-none transition duration-500 focus:border-cocoa"
           />
+          {refundedRupees.trim() !== "" && refundedProblem ? (
+            <span className="mt-1 block text-[10px] text-burnt-red">{refundedProblem}</span>
+          ) : null}
         </label>
       ) : null}
 

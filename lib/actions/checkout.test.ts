@@ -35,6 +35,10 @@ const h = vi.hoisted(() => ({
   razorpayFails: false,
   expiredFails: false,
   rateAllowed: true,
+  paymentUnderWay: false,
+  readBackFails: false,
+  alerts: [] as Array<{ detail: string }>,
+  whatsapps: 0,
   fake: null as unknown as ReturnType<typeof import("@/lib/test-utils/fake-db").createFakeDb>,
 }));
 
@@ -83,13 +87,16 @@ vi.mock("@/lib/security/rate-limit", () => ({
 vi.mock("@/lib/db/queries/orders", () => ({
   buildInvoiceData: () => ({}),
   ensureInvoiceSequence: async () => undefined,
-  getOrderById: async () => ({
-    id: "order-1",
-    orderNumber: "AARNA-001500",
-    invoiceNumber: "AL/26-27/00001",
-    shippingAddress: { fullName: "Asha Rao" },
-    total: 204900,
-  }),
+  getOrderById: async () => {
+    if (h.readBackFails) throw new Error("canceling statement due to statement timeout");
+    return {
+      id: "order-1",
+      orderNumber: "AARNA-001500",
+      invoiceNumber: "AL/26-27/00001",
+      shippingAddress: { fullName: "Asha Rao" },
+      total: 204900,
+    };
+  },
   releaseExpiredCheckoutHolds: async () => {
     if (h.expiredFails) throw new Error("pooler hiccup");
     return 0;
@@ -107,21 +114,24 @@ vi.mock("@/lib/invoice/generate", () => ({
 vi.mock("@/lib/db/queries/whatsapp-preference", () => ({ saveWhatsAppChoice: async () => undefined }));
 vi.mock("@/lib/resend", () => ({ sendEmail: async () => undefined }));
 vi.mock("@/lib/whatsapp/notify", () => ({
-  notifyWhatsApp: async () => undefined,
+  notifyWhatsApp: async () => void (h.whatsapps += 1),
   firstNameFromAddress: () => "Asha",
   rupees: String,
 }));
-vi.mock("@/lib/security/alert-admin", () => ({ alertAdminSuspiciousActivity: async () => undefined }));
+vi.mock("@/lib/security/alert-admin", () => ({
+  alertAdminSuspiciousActivity: async (a: { detail: string }) => void h.alerts.push(a),
+}));
 vi.mock("@/lib/checkout/india-postal", () => ({ fetchIndiaPostal: async () => ({ status: "unknown" }) }));
 vi.mock("@/lib/checkout/abandoned-checkouts", () => ({
   releaseAbandonedCheckouts: async () => {
     h.order.push("release own abandoned");
-    return 0;
+    return { released: 0, paymentUnderWay: h.paymentUnderWay };
   },
 }));
 
 import { createFakeDb } from "@/lib/test-utils/fake-db";
-import { initCheckout } from "./checkout";
+import { PAYMENT_MAY_STILL_ARRIVE } from "@/lib/checkout/messages";
+import { initCheckout, releaseMyCheckoutHold } from "./checkout";
 
 function answer(q: FakeQuery) {
   if (q.op === "execute") return q.where.includes("nextval") ? [{ seq: 1500 }] : [];
@@ -168,6 +178,10 @@ beforeEach(() => {
   h.razorpayFails = false;
   h.expiredFails = false;
   h.rateAllowed = true;
+  h.paymentUnderWay = false;
+  h.readBackFails = false;
+  h.alerts = [];
+  h.whatsapps = 0;
   h.fake = createFakeDb(answer);
   vi.spyOn(console, "error").mockImplementation(() => undefined);
   vi.spyOn(console, "log").mockImplementation(() => undefined);
@@ -263,6 +277,34 @@ describe("initCheckout — holds", () => {
   it("gives back this customer's own abandoned tries before reserving again", async () => {
     await initCheckout(INPUT);
     expect(h.order).toEqual(["release own abandoned", "order written", "razorpay"]);
+  });
+
+  it.each(["prepaid", "cod"] as const)(
+    "%s: says once that an earlier payment may still go through, and orders only if they go on",
+    async (paymentMethod) => {
+      h.paymentUnderWay = true;
+      await expect(initCheckout({ ...INPUT, paymentMethod })).rejects.toThrow(PAYMENT_MAY_STILL_ARRIVE);
+      expect(orderRow()).toBeUndefined();
+      await initCheckout({ ...INPUT, paymentMethod, orderAnyway: true });
+      expect(orderRow()).toBeDefined();
+    },
+  );
+
+  it("closing the payment window says whether a payment may still go through", async () => {
+    expect(await releaseMyCheckoutHold("AARNA-001500")).toEqual({ paymentUnderWay: false });
+    h.paymentUnderWay = true;
+    expect(await releaseMyCheckoutHold("AARNA-001500")).toEqual({ paymentUnderWay: true });
+  });
+
+  it("a placed Cash on Delivery order is never reported as failed: an admin is told what's missing", async () => {
+    h.readBackFails = true;
+    await expect(initCheckout({ ...INPUT, paymentMethod: "cod" })).resolves.toMatchObject({
+      paymentMethod: "cod",
+      orderNumber: "AARNA-001500",
+    });
+    expect(h.alerts).toHaveLength(1);
+    expect(h.alerts[0].detail).toContain("AARNA-001500");
+    expect(h.whatsapps).toBe(1);
   });
 
   it("if the payment window can't be opened, the pieces go straight back on sale", async () => {

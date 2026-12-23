@@ -45,8 +45,14 @@ describe("releaseAbandonedCheckouts", () => {
   it("gives back only what nobody is paying for", async () => {
     h.unpaid = [order(1), order(2), order(3)];
     h.live = { "rzp-1": false, "rzp-2": true, "rzp-3": "error" };
-    expect(await releaseAbandonedCheckouts("cust")).toBe(1);
+    expect(await releaseAbandonedCheckouts("cust")).toEqual({ released: 1, paymentUnderWay: true });
     expect(h.released).toEqual(["id-1"]);
+  });
+
+  it("says no payment is under way when Razorpay is clear about all of them", async () => {
+    h.unpaid = [order(1), order(2)];
+    h.live = { "rzp-1": false, "rzp-2": false };
+    expect(await releaseAbandonedCheckouts("cust")).toEqual({ released: 2, paymentUnderWay: false });
   });
 
   it("touches just the one order when asked to", async () => {
@@ -61,7 +67,7 @@ describe("releaseAbandonedCheckouts", () => {
       order(1, { razorpayOrderId: null }),
       order(2, { razorpayOrderId: null, createdAt: new Date(Date.now() - 5 * 60 * 1000) }),
     ];
-    await releaseAbandonedCheckouts("cust");
+    expect(await releaseAbandonedCheckouts("cust")).toEqual({ released: 1, paymentUnderWay: false });
     expect(h.released).toEqual(["id-2"]);
   });
 });

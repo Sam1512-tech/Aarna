@@ -96,6 +96,9 @@ describe("a refund on an order with a coupon", () => {
   it("puts only the ₹99 in the refund email's shipping line, not the coupon", async () => {
     h.shop.state.returns = [passed("a", 70100, "rfnd_a")];
     expect(await getReturnShippingFeeForRefund("rfnd_a")).toBe(9900);
+    // A part refund whose inspection wasn't saved: the gap isn't a shipping fee.
+    h.shop.state.returns = [returnOf("a", { refundAmount: 70100, razorpayRefundId: "rfnd_a" })];
+    expect(await getReturnShippingFeeForRefund("rfnd_a")).toBe(0);
   });
 });
 

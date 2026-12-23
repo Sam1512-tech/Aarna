@@ -1,15 +1,13 @@
 /**
- * Razorpay's webhook, with the database and messages faked: what happens when a
- * payment lands after its pieces went back on sale, and when one try is declined.
+ * Razorpay's webhook, with the database and messages faked: who is told what when
+ * a payment lands late, and what happens when one try is declined.
  */
 import crypto from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
-  needsStock: false,
+  missingPieces: 0,
   wasCancelled: false,
-  movement: { missing: 0 } as { missing: number } | Error,
-  moved: [] as unknown[][],
   alerts: [] as Array<{ event: string; detail: string }>,
   invoices: [] as Array<{ paymentStatus: string }>,
   emails: 0,
@@ -31,7 +29,7 @@ vi.mock("@/lib/db/queries/orders", () => ({
   }),
   markOrderPaid: async () => {
     h.paidCalls += 1;
-    return { won: true, invoiceNumber: "AL/26-27/00300", needsStockDecrement: h.needsStock, wasCancelled: h.wasCancelled };
+    return { won: true, invoiceNumber: "AL/26-27/00300", missingPieces: h.missingPieces, wasCancelled: h.wasCancelled };
   },
   buildInvoiceData: (order: { paymentStatus: string }) => {
     h.invoices.push(order);
@@ -42,13 +40,6 @@ vi.mock("@/lib/db/queries/orders", () => ({
   getReturnShippingFeeForRefund: async () => 0,
   incrementCouponUsage: async () => true,
   recordRefund: async () => null,
-}));
-vi.mock("@/lib/db/queries/inventory", () => ({
-  applyStockMovement: async (...args: unknown[]) => {
-    h.moved.push(args);
-    if (h.movement instanceof Error) throw h.movement;
-    return h.movement;
-  },
 }));
 vi.mock("@/lib/invoice/generate", () => ({ generateInvoicePdf: async () => Buffer.from("pdf") }));
 vi.mock("@/lib/resend", () => ({ sendEmail: async () => void (h.emails += 1) }));
@@ -78,41 +69,24 @@ function deliver(event: string, signature?: string) {
 
 beforeEach(() => {
   vi.stubEnv("RAZORPAY_WEBHOOK_SECRET", "hook-secret");
-  Object.assign(h, { needsStock: false, wasCancelled: false, movement: { missing: 0 }, moved: [], alerts: [], invoices: [], emails: 0, paidCalls: 0 });
+  Object.assign(h, { missingPieces: 0, wasCancelled: false, alerts: [], invoices: [], emails: 0, paidCalls: 0 });
   vi.spyOn(console, "error").mockImplementation(() => undefined);
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
 });
 
 describe("payment.captured", () => {
-  it("normal payment: stock was already set aside, and the emailed invoice says paid", async () => {
+  it("normal payment: nobody is alerted, and the emailed invoice says paid", async () => {
     expect((await deliver("payment.captured")).status).toBe(200);
-    expect(h.moved).toEqual([]);
     expect(h.alerts).toEqual([]);
     expect(h.invoices).toMatchObject([{ paymentStatus: "paid" }]);
     expect(h.emails).toBe(1);
   });
 
-  it("paid after the pieces went back on sale: takes them again, quietly if they're there", async () => {
-    h.needsStock = true;
-    await deliver("payment.captured");
-    expect(h.moved).toEqual([[[{ variantId: "v1", quantity: 1 }], -1, "sale", "AARNA-001500"]]);
-    expect(h.alerts).toEqual([]);
-  });
-
-  it("…and tells the admins if someone else had bought them, without holding up the customer", async () => {
-    h.needsStock = true;
-    h.movement = { missing: 1 };
+  it("tells the admins when its pieces had gone to someone else, without holding up the customer", async () => {
+    h.missingPieces = 1;
     expect((await deliver("payment.captured")).status).toBe(200);
     expect(h.alerts).toHaveLength(1);
-    expect(h.alerts[0].detail).toMatch(/AARNA-001500.*already been sold to someone else/);
-    expect(h.emails).toBe(1);
-  });
-
-  it("…and if the stock couldn't be changed at all", async () => {
-    h.needsStock = true;
-    h.movement = new Error("connection dropped");
-    expect((await deliver("payment.captured")).status).toBe(200);
-    expect(h.alerts[0].detail).toMatch(/stock count is now too high/);
+    expect(h.alerts[0].detail).toMatch(/AARNA-001500.* 1 piece of it had gone to someone else/);
     expect(h.emails).toBe(1);
   });
 
@@ -127,7 +101,6 @@ describe("payment.captured", () => {
 describe("payment.failed", () => {
   it("one declined try changes nothing: the customer may be trying again in the same window", async () => {
     expect((await deliver("payment.failed")).status).toBe(200);
-    expect(h.moved).toEqual([]);
     expect(h.paidCalls).toBe(0);
     expect(h.emails).toBe(0);
   });

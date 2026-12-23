@@ -1,9 +1,10 @@
 "use server";
 
-import { and, desc, eq, gte, ilike, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, ilike, inArray, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { db, schema } from "@/lib/db";
 import { requireAdmin } from "@/lib/actions/auth";
+import { UnclearBookingError } from "@/lib/delhivery/unclear-booking";
 import { generateInvoicePdf, generateInvoicePdfBatch } from "@/lib/invoice/generate";
 import {
   buildInvoiceData,
@@ -13,7 +14,7 @@ import {
 } from "@/lib/db/queries/orders";
 import { getCreditNotesForOrder } from "@/lib/db/queries/credit-notes";
 import { sendEmail } from "@/lib/resend";
-import { applyStockMovement } from "@/lib/db/queries/inventory";
+import { applyStockMovement, getStockTakenByOrder } from "@/lib/db/queries/inventory";
 import { ActionError } from "@/lib/action-error";
 import { logAdminAction } from "@/lib/audit/log-admin-action";
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
@@ -29,6 +30,7 @@ import {
   isCourierName,
   manualShipmentProblem,
   manualShipmentReference,
+  SHIPMENT_CLAIM_MINUTES,
   shipmentLabel,
   SHIPPABLE_STATUSES,
   whyNoNewShipment,
@@ -308,9 +310,7 @@ export async function updateOrderFulfillmentStatus(
     const [order] = await tx
       .select({
         orderNumber: orders.orderNumber,
-        paymentStatus: orders.paymentStatus,
         fulfillmentStatus: orders.fulfillmentStatus,
-        stockReserved: orders.stockReserved,
       })
       .from(orders)
       .where(eq(orders.id, orderId))
@@ -324,16 +324,11 @@ export async function updateOrderFulfillmentStatus(
     // Cancelling puts the pieces back on sale, in this same transaction so the
     // order can't end up cancelled with its stock lost. An unpaid order gives up
     // its hold (payment "failed"), so if the customer still pays, markOrderPaid
-    // knows to take the pieces again. "failed" already means the pieces are back.
+    // knows to take the pieces again; nothing is left to give back after that.
     if (changed && newStatus === "cancelled") {
-      const wasUnpaid = await releaseOrderHold(orderId, tx);
-      if (!wasUnpaid && order.stockReserved && order.paymentStatus !== "failed") {
-        const items = await tx
-          .select({ variantId: orderItems.variantId, quantity: orderItems.quantity })
-          .from(orderItems)
-          .where(eq(orderItems.orderId, orderId));
-        await applyStockMovement(items, 1, "return", order.orderNumber, tx);
-      }
+      await releaseOrderHold(orderId, tx);
+      const taken = await getStockTakenByOrder(order.orderNumber, tx);
+      await applyStockMovement(taken, 1, "return", order.orderNumber, tx);
     }
 
     const [updated] = await tx
@@ -570,6 +565,18 @@ export async function createDelhiveryShipment(orderId: string) {
         order.paymentMethod === "cod" ? Math.round(order.total / 100) : undefined,
     }));
   } catch (err) {
+    // It may be booked: keep the claim, so nobody books a second parcel without
+    // looking in Delhivery's panel first (then attachAwbNumber or
+    // clearShipmentClaim). Emailed too: what's on screen is gone on a reload.
+    if (err instanceof UnclearBookingError) {
+      await alertAdminSuspiciousActivity({
+        event: "A Delhivery parcel may or may not be booked",
+        detail: `${err.message} Do that on /studio/orders/${order.orderNumber}: attach the AWB there, or press "It isn't in Delhivery's panel".`,
+      }).catch((alertErr) => {
+        console.error("[admin] unclear-booking alert failed:", alertErr);
+      });
+      throw err;
+    }
     // Nothing was booked: give the claim back so a retry can work.
     await db
       .update(orders)
@@ -647,6 +654,39 @@ export async function createDelhiveryShipment(orderId: string) {
   await logAdminAction(admin.id, "order.create_shipment", "order", orderId, {
     awbNumber: updated.awbNumber,
   });
+
+  return updated;
+}
+
+/**
+ * Gives an order left at "PENDING" back to "Create shipment", once the admin has
+ * looked in Delhivery's panel and the parcel isn't there. If it is there,
+ * attachAwbNumber is the way on instead.
+ */
+export async function clearShipmentClaim(orderId: string) {
+  const admin = await requireAdmin();
+
+  const startedBefore = new Date(Date.now() - SHIPMENT_CLAIM_MINUTES * 60 * 1000);
+  const [updated] = await db
+    .update(orders)
+    .set({ awbNumber: null, updatedAt: new Date() })
+    .where(
+      and(
+        eq(orders.id, orderId),
+        eq(orders.awbNumber, "PENDING"),
+        lt(orders.updatedAt, startedBefore),
+      ),
+    )
+    .returning();
+  if (!updated) {
+    throw new ActionError(
+      `This shipment was started less than ${SHIPMENT_CLAIM_MINUTES} minutes ago, or the order has changed since. Wait a moment, then look at the order again.`,
+    );
+  }
+
+  revalidatePath("/studio/orders");
+  revalidatePath(`/studio/orders/${updated.orderNumber}`);
+  await logAdminAction(admin.id, "order.clear_shipment_claim", "order", orderId);
 
   return updated;
 }

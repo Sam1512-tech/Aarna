@@ -91,11 +91,13 @@ export type MarkOrderPaidResult =
   | {
       won: true;
       invoiceNumber: string;
-      needsStockDecrement: boolean;
+      /** Pieces that had gone to someone else after this order's hold ended, so
+       *  it was paid for but can't be sent. 0 normally. */
+      missingPieces: number;
       /** An admin had cancelled it before the money came. It is open again now. */
       wasCancelled: boolean;
     }
-  | { won: false; invoiceNumber: null; needsStockDecrement: false };
+  | { won: false; invoiceNumber: null };
 
 /**
  * Creates the per-financial-year invoice sequence the first time it's
@@ -233,39 +235,40 @@ export async function markOrderPaid(
   await ensureInvoiceSequence(sequenceName, invoicePrefix);
 
   return db.transaction(async (tx) => {
-    // Lock the row and read its CURRENT paymentStatus/stockReserved before
-    // deciding anything — this must not be a value the caller read earlier
-    // and handed in, or read-then-write races against
-    // releaseExpiredCheckoutHolds (which flips a stale order to "failed"
-    // and restocks +1, but never touches stockReserved itself). A caller
-    // that computed "does this order still need its stock decremented"
-    // from a snapshot taken before this transaction started could compute
-    // the wrong answer if a release lands in between: the webhook would
-    // then believe stock is still reserved when it's actually just been
-    // given back, and the +1 restock is never taken back — a real,
-    // undetected oversold unit. Locking here and re-deriving the decision
-    // from the locked read closes that: any concurrent
-    // releaseExpiredCheckoutHolds on this exact order either already
-    // committed (so this read sees its result) or blocks until this
-    // transaction is done (so it can't land in the middle).
+    // Lock the row and read it now, never a copy the caller read earlier: a
+    // hold can be released in between (releaseOrderHold sets "failed" and puts
+    // the pieces back, but leaves stockReserved as it was). Believing the older
+    // copy would sell a piece that had just gone back on sale. With the lock, a
+    // release has either already committed or waits until this is done.
     const [current] = await tx
       .select({
         paymentStatus: orders.paymentStatus,
         fulfillmentStatus: orders.fulfillmentStatus,
         stockReserved: orders.stockReserved,
+        orderNumber: orders.orderNumber,
       })
       .from(orders)
       .where(eq(orders.id, orderId))
       .for("update");
 
     if (!current || !["pending", "failed"].includes(current.paymentStatus)) {
-      return { won: false, invoiceNumber: null, needsStockDecrement: false };
+      return { won: false, invoiceNumber: null };
     }
 
-    // Same logic the caller used to compute inline, now derived from the
-    // locked, guaranteed-current read instead of a pre-transaction snapshot.
-    const needsStockDecrement =
-      !current.stockReserved || current.paymentStatus === "failed";
+    // The pieces were set aside at checkout, unless that hold has ended
+    // ("failed") or the order is older than holds. Then they're taken now, in
+    // this same transaction: a crash in between would leave a sold piece on
+    // sale, and a repeated webhook stops at "paid" and would never fix it.
+    // Before the invoice number is drawn, so failing here can't leave a gap.
+    let missingPieces = 0;
+    if (!current.stockReserved || current.paymentStatus === "failed") {
+      const items = await tx
+        .select({ variantId: orderItems.variantId, quantity: orderItems.quantity })
+        .from(orderItems)
+        .where(eq(orderItems.orderId, orderId));
+      const { missing } = await applyStockMovement(items, -1, "sale", current.orderNumber, tx);
+      missingPieces = missing;
+    }
 
     const updated = await tx
       .update(orders)
@@ -280,13 +283,15 @@ export async function markOrderPaid(
       .where(and(eq(orders.id, orderId), inArray(orders.paymentStatus, ["pending", "failed"])))
       .returning({ id: orders.id, invoiceNumber: orders.invoiceNumber });
 
+    // Can't happen while the row is locked. Thrown rather than returned, so the
+    // stock taken above goes back with it.
     if (updated.length === 0 || !updated[0].invoiceNumber) {
-      return { won: false, invoiceNumber: null, needsStockDecrement: false };
+      throw new Error(`Order ${current.orderNumber} couldn't be marked paid`);
     }
     return {
       won: true,
       invoiceNumber: updated[0].invoiceNumber,
-      needsStockDecrement,
+      missingPieces,
       wasCancelled: current.fulfillmentStatus === "cancelled",
     };
   });
@@ -729,7 +734,9 @@ export async function getReturnShippingFeeForRefund(
     .innerJoin(orders, eq(orders.id, orderItems.orderId))
     .where(eq(returns.razorpayRefundId, razorpayRefundId))
     .limit(1);
-  if (!row) return 0;
+  // Without a saved result the refund may be a part of the amount, and the gap
+  // isn't a fee.
+  if (!row?.qcOutcome) return 0;
   const paid = await getPaidPerItem([{ id: row.orderId, discount: row.discount }]);
   return returnShippingFeeKept({
     ...row,

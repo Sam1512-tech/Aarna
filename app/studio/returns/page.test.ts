@@ -105,7 +105,10 @@ describe("the courier pickup", () => {
   });
 
   it("says so when an approved request has none", async () => {
-    expect(await see({ status: "approved" })).toContain("Pickup not booked");
+    const text = await see({ status: "approved" });
+    expect(text).toContain("Pickup not booked");
+    // Delhivery may have booked it all the same: look before trying again.
+    expect(text).toContain("Look for AARNA-000123-RVP in Delhivery's panel first");
     expect(await see({ status: "requested" })).not.toContain("Pickup not booked");
   });
 });
@@ -125,6 +128,13 @@ describe("money", () => {
     const OFFER = "Refund already processed outside the app?";
     expect(await see({ status: "received" })).toContain(OFFER);
     expect(await see({ status: "received", paymentMethod: "cod" })).not.toContain(OFFER);
+  });
+
+  it("says when the refund already went out, and asks only for the inspection result", async () => {
+    const text = await see({ status: "received", razorpayRefundId: "rfnd_1" });
+    expect(text).toContain("Razorpay has paid this refund (rfnd_1)");
+    expect(text).toContain("Quality check");
+    expect(text).not.toContain("Refund already processed outside the app?");
   });
 });
 

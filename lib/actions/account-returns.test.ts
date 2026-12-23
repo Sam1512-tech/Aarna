@@ -93,13 +93,21 @@ describe("asking for a return", () => {
 
 describe("the customer's own list of requests", () => {
   it("shares the admin's note only when a request was turned down", async () => {
+    const raised = new Date("2026-12-28T06:00:00Z");
     h.shop.state.returns = [
-      returnOf("a", { status: "rejected", rejectionReason: "other", adminNote: "The tag was cut off", resolvedAt: new Date("2026-12-28T06:00:00Z") }),
-      returnOf("b", { status: "refunded", qcOutcome: "pass", adminNote: "Refunded from the dashboard" }),
+      returnOf("a", { status: "rejected", rejectionReason: "other", adminNote: "The tag was cut off", createdAt: raised }),
+      returnOf("b", { status: "refunded", qcOutcome: "pass", adminNote: "Refunded from the dashboard", createdAt: raised }),
     ];
     const rows = await getMyReturns();
     expect(rows.map((r) => r.adminNote)).toEqual(["The tag was cut off", null]);
     expect(JSON.stringify(rows)).not.toContain("dashboard");
+  });
+
+  it("says why a Cash on Delivery piece failed before the UPI refund is sent, not after", async () => {
+    h.shop.state.returns = [
+      returnOf("a", { status: "refund_pending", qcOutcome: "fail", adminNote: "Marks on the collar", refundAmount: 30000, resolvedAt: null, createdAt: new Date("2026-12-28T06:00:00Z") }),
+    ];
+    expect((await getMyReturns())[0].adminNote).toBe("Marks on the collar");
   });
 
   it("says what was paid for the item, so the fee shown is ₹99 and not the coupon", async () => {

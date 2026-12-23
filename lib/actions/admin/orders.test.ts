@@ -17,6 +17,8 @@ const h = vi.hoisted(() => ({
   /** The order that already has the AWB being attached. */
   otherOrder: null as string | null,
   stock: 5,
+  /** The stock log: what this order took (-) and gave back (+) so far. */
+  movements: [] as Array<{ variantId: string; delta: number }>,
   /** Makes the writes it picks fail the way a database timeout does. */
   fails: (_q: FakeQuery): boolean => false,
   createShipment: vi.fn(async (_input: unknown) => ({ waybill: "WB1" })),
@@ -55,8 +57,10 @@ vi.mock("@/lib/delhivery", () => ({
 
 import { createFakeDb } from "@/lib/test-utils/fake-db";
 import { releaseOrderHold } from "@/lib/db/queries/orders";
+import { UnclearBookingError } from "@/lib/delhivery/unclear-booking";
 import {
   attachAwbNumber,
+  clearShipmentClaim,
   createDelhiveryShipment,
   markOrderShippedManually,
   regenerateInvoicePdfBatch,
@@ -122,6 +126,10 @@ function answer(q: FakeQuery) {
     if (q.op === "update") h.stock = q.set!.stock as number;
     return [{ stock: h.stock }];
   }
+  if (q.table === "inventory_movements") {
+    if (q.op === "insert") h.movements.push(q.values as (typeof h.movements)[number]);
+    return [...h.movements];
+  }
   if (q.table !== "orders" || !h.order) return [];
   if (q.op === "select") {
     if (!q.where.includes(`"awb_number" =`)) return [{ ...h.order }];
@@ -139,6 +147,9 @@ function given(over: Record<string, unknown>) {
   h.fake = createFakeDb(answer);
   h.order = { ...PAID, ...over };
   h.stock = 5;
+  // Two pieces taken at checkout, and put back if its hold ended.
+  const deltas = !h.order.stockReserved ? [] : h.order.paymentStatus === "failed" ? [-2, 2] : [-2];
+  h.movements = deltas.map((delta) => ({ variantId: "v1", delta }));
 }
 
 /** The message the admin would see: errors masked in production come back as "MASKED". */
@@ -184,6 +195,13 @@ describe("cancelling an order", () => {
     expect(updated).toMatchObject({ fulfillmentStatus: "cancelled", paymentStatus: "failed" });
     expect(await releaseOrderHold("o1")).toBe(false); // the expired-hold sweep
     expect(h.stock).toBe(7);
+  });
+
+  it("puts back only the piece it really had, when a late payment had found the other one sold", async () => {
+    given({});
+    h.movements = [-2, 2, -1].map((delta) => ({ variantId: "v1", delta }));
+    await updateOrderFulfillmentStatus("o1", "cancelled");
+    expect(h.stock).toBe(6);
   });
 
   it.each([
@@ -272,6 +290,20 @@ describe("createDelhiveryShipment", () => {
     expect(h.order).toMatchObject({ awbNumber: "WB1", fulfillmentStatus: "shipped" });
   });
 
+  it("when Delhivery gives no clear answer: no second booking until someone has looked", async () => {
+    given({});
+    h.createShipment.mockRejectedValueOnce(new UnclearBookingError("may already be booked (AWB WB1)."));
+    expect(await refusal(createDelhiveryShipment("o1"))).toContain("AWB WB1");
+    expect(h.order).toMatchObject({ awbNumber: "PENDING", fulfillmentStatus: "processing" });
+    expect(h.alertAdmin.mock.calls.map(([a]) => a.detail).join()).toContain("AWB WB1");
+    expect(await refusal(createDelhiveryShipment("o1"))).toContain("already started");
+    expect(h.createShipment).toHaveBeenCalledTimes(1);
+
+    await clearShipmentClaim("o1");
+    await createDelhiveryShipment("o1");
+    expect(h.order).toMatchObject({ awbNumber: "WB1", fulfillmentStatus: "shipped" });
+  });
+
   it("can be tried again when Delhivery refused, because nothing was booked", async () => {
     given({});
     h.createShipment.mockRejectedValueOnce(new Error("rejected"));
@@ -305,6 +337,24 @@ describe("createDelhiveryShipment", () => {
     expect(await refusal(createDelhiveryShipment("o1"))).toContain(reason);
     expect(h.createShipment).not.toHaveBeenCalled();
   });
+});
+
+describe("clearShipmentClaim", () => {
+  it("never cuts off a booking that is still under way", async () => {
+    given({ awbNumber: "PENDING" });
+    await clearShipmentClaim("o1");
+    const [, before] = h.fake.queries[0].where.match(/"updated_at" < '([^']+)'/)!;
+    expect(Date.now() - new Date(before).getTime()).toBeGreaterThanOrEqual(2 * 60 * 1000);
+  });
+
+  it.each([{ awbNumber: "WB1", fulfillmentStatus: "shipped" }, { awbNumber: null }])(
+    "leaves an order without a claim alone (%o)",
+    async (over) => {
+      given(over);
+      expect(await refusal(clearShipmentClaim("o1"))).toContain("look at the order again");
+      expect(h.order).toMatchObject(over);
+    },
+  );
 });
 
 describe("attachAwbNumber", () => {

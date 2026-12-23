@@ -9,6 +9,7 @@ import { StatusPill } from "@/components/admin/admin-primitives";
 import { ShipOrderManuallyTrigger } from "@/components/admin/ship-order-manually-trigger";
 import {
   attachAwbNumber,
+  clearShipmentClaim,
   createDelhiveryShipment,
   markCodCollected,
   resendOrderConfirmationEmail,
@@ -146,6 +147,7 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
   } | null>(null);
   const [pending, startTransition] = useTransition();
   const [confirmingCancel, setConfirmingCancel] = useState(false);
+  const [confirmingNotBooked, setConfirmingNotBooked] = useState(false);
 
   const hasRealAwb = !!order.awbNumber && order.awbNumber !== "PENDING";
   // A manually-recorded shipment (order.ship_manually — e.g. handed to
@@ -239,6 +241,19 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
       } catch (err) {
         announceError(err, "Couldn't attach AWB", "shipment");
       }
+    });
+  }
+
+  function handleNotBooked() {
+    startTransition(async () => {
+      try {
+        const updated = await clearShipmentClaim(order.id);
+        setOrder((o) => ({ ...o, awbNumber: updated.awbNumber }));
+        announce("You can create the shipment again now.", false, "shipment");
+      } catch (err) {
+        announceError(err, "Couldn't clear it", "shipment");
+      }
+      setConfirmingNotBooked(false);
     });
   }
 
@@ -569,6 +584,41 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
               shipped.
             </p>
           )}
+          {order.awbNumber !== "PENDING" || !canAttachAwb ? null : confirmingNotBooked ? (
+            <div className="mt-3 rounded-xl border border-cocoa/16 bg-cream px-4 py-4">
+              <p className="text-xs leading-5 text-charcoal/60">
+                Only if you looked in Delhivery&apos;s panel and this order
+                isn&apos;t there. If it is, creating it again sends a second
+                parcel.
+              </p>
+              <div className="mt-3 flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleNotBooked}
+                  disabled={pending}
+                  className="inline-flex items-center gap-2 whitespace-nowrap rounded-2xl bg-cocoa px-5 py-2.5 text-[11px] font-medium uppercase tracking-[0.24em] text-cream shadow-[0_18px_40px_rgba(43,38,35,0.14)] transition duration-500 hover:bg-cocoa/90 disabled:opacity-50"
+                >
+                  {pending ? "working…" : "It isn't there"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmingNotBooked(false)}
+                  disabled={pending}
+                  className="whitespace-nowrap text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/55 hover:text-cocoa disabled:opacity-50"
+                >
+                  Go back
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmingNotBooked(true)}
+              className="soft-link mt-2 text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/55"
+            >
+              It isn&apos;t in Delhivery&apos;s panel…
+            </button>
+          )}
 
           {hasRealAwb || canAttachAwb ? (
             <div className="mt-5 border-t border-cocoa/10 pt-4">
@@ -616,7 +666,7 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
                       value={awbInput}
                       onChange={(e) => setAwbInput(e.target.value)}
                       placeholder="Paste AWB from Delhivery"
-                      className="rounded-xl border border-cocoa/20 bg-cream px-4 py-2.5 text-sm text-charcoal outline-none transition duration-500 focus:border-cocoa"
+                      className="min-w-0 rounded-xl border border-cocoa/20 bg-cream px-4 py-2.5 text-sm text-charcoal outline-none transition duration-500 focus:border-cocoa"
                     />
                     <button
                       type="button"
