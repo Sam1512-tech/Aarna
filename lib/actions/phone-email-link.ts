@@ -37,6 +37,7 @@ import { cookies } from "next/headers";
 import { sendEmailOtp, verifyEmailOtp } from "@/lib/actions/auth";
 import { maskIndianMobile, type PhoneLoginResult } from "@/lib/auth/phone-format";
 import { errorTag, getPhoneLoginConfig } from "@/lib/auth/phone";
+import { notifyPhoneMoved } from "@/lib/auth/phone-moved";
 import { PHONE_PROOF_COOKIE, readPhoneProof } from "@/lib/auth/phone-proof";
 import { isAdminAccount, saveVerifiedPhone } from "@/lib/db/queries/phone-login";
 
@@ -156,8 +157,10 @@ export async function verifyEmailAndLinkPhone(
     try {
       // Whoever proves a number now owns it — the same "latest proof wins" rule
       // as the profile flow. This person proved the SIM a few minutes ago AND
-      // the inbox just now, so an older link to someone else gives way.
-      await saveVerifiedPhone(customerId, phone);
+      // the inbox just now, so an older link to someone else gives way — and
+      // that account's owner is told by email.
+      const previous = await saveVerifiedPhone(customerId, phone);
+      notifyPhoneMoved(previous, phone);
     } catch (err) {
       console.error("[phone-email-link] could not save the verified number:", errorTag(err));
       return { ok: true, linked: false };

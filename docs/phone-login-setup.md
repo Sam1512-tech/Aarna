@@ -75,7 +75,9 @@ whether that number is **linked** to an account (someone has verified it before)
 - Numbers are stored in their own table, `customer_verified_phones` — **one number per
   account, and a number belongs to one account.** **The latest proof wins**: if a
   second account verifies a number another account had verified, it moves to the
-  second one (the first just loses mobile sign-in and keeps email / Google). Reason:
+  second one (the first just loses mobile sign-in and keeps email / Google, and is
+  **told by email** — `lib/auth/phone-moved.ts`; the email shows only the last four
+  digits and never says which account has the number now). Reason:
   operators recycle numbers, and "first claim wins for ever" would let a number's new
   holder sign in as its previous owner.
 - Only real Indian mobiles are accepted (10 digits starting 6–9, optionally typed with
@@ -423,7 +425,7 @@ disappears and `/login` goes back to Google + email only; nothing else is affect
 | Button/page not showing | `PHONE_LOGIN_ENABLED` isn't exactly `true`, or a variable above is missing/empty, or `PHONE_OTP_SECRET` is under 32 chars. |
 | "We couldn't send the code right now" | MSG91 refused it — check the Vercel logs for `[phone-login] SMS send failed` (the reason MSG91 gave is logged, never the code). Usual causes: wrong `MSG91_OTP_TEMPLATE_ID`, template not mapped to the DLT template, no credit, sender header not linked, or the Authkey's rule (`User`) not being allowed to send — see the fallback at the end of step 2.4. |
 | Customer says the SMS never arrived | MSG91 accepted it but the carrier dropped it — almost always a DLT template/wording mismatch. MSG91 dashboard → *OTP logs* shows delivery status. |
-| Customer says phone sign-in "stopped working" for a number that used to | Someone else verified that number under their own profile since (it moves to the latest proof). They can sign in with email / Google, or verify the number again under Your profile. |
+| Customer says phone sign-in "stopped working" for a number that used to | Someone else verified that number under their own profile since (it moves to the latest proof). They were emailed "Your mobile number no longer signs in to this Aarna account" when it happened; if they say they weren't, check the Vercel logs for `[phone-moved]`. They can sign in with email / Google, or verify the number again under Your profile. |
 | "We can't sign you in with this number" | The account this number is linked to is an admin account, has an unconfirmed email, or is banned. |
 | Customer is asked for their email on **every** sign-in | The number isn't being saved. Check the Vercel logs for `[phone-email-link] could not save the verified number`, and that the `customer_verified_phones` table exists (step 4). They end up signed in either way. An admin email is never linked, by design. |
 | "That took a little too long, so we need to check your number again" | The 10-minute "number verified" step lapsed before the email code was entered. They start again from the number. |

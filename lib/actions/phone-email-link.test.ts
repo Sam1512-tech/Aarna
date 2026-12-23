@@ -40,6 +40,8 @@ const h = vi.hoisted(() => ({
     sessionCustomer: { id: "d9d9d9d9-0000-4000-8000-000000000009", email: "someone-else@example.com" } as null | { id: string; email: string },
     admins: new Set<string>(),
     saveThrows: false,
+    /** Who saveVerifiedPhone says the number was taken from. */
+    previousOwner: null as null | { email: string; fullName: string | null },
   },
   calls: {
     sendEmailOtp: [] as string[],
@@ -47,6 +49,7 @@ const h = vi.hoisted(() => ({
     sendEmailOtpOptions: [] as Array<{ createAccount?: boolean } | undefined>,
     verifyEmailOtp: [] as Array<{ email: string; code: string; fullName?: string }>,
     saved: [] as Array<{ customerId: string; phone: string }>,
+    notified: [] as Array<{ previous: unknown; phone: string }>,
   },
 }));
 
@@ -85,7 +88,12 @@ vi.mock("@/lib/db/queries/phone-login", () => ({
     h.order.push("save");
     if (h.state.saveThrows) throw new Error(`Failed query: insert ... params: ${customerId},${phone}`);
     h.calls.saved.push({ customerId, phone });
+    return h.state.previousOwner;
   },
+}));
+
+vi.mock("@/lib/auth/phone-moved", () => ({
+  notifyPhoneMoved: (previous: unknown, phone: string) => void h.calls.notified.push({ previous, phone }),
 }));
 
 import { sendEmailCodeForPhone, verifyEmailAndLinkPhone } from "./phone-email-link";
@@ -116,6 +124,8 @@ beforeEach(() => {
   h.calls.sendEmailOtpOptions = [];
   h.calls.verifyEmailOtp = [];
   h.calls.saved = [];
+  h.calls.notified = [];
+  h.state.previousOwner = null;
   errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
 });
 
@@ -232,6 +242,13 @@ describe("verifyEmailAndLinkPhone", () => {
     expect(h.order.indexOf("verifyEmailOtp")).toBeLessThan(h.order.indexOf("save"));
   });
 
+  it("the account the number was taken from is told", async () => {
+    holdProof();
+    h.state.previousOwner = { email: "old@example.com", fullName: "Old Owner" };
+    await verifyEmailAndLinkPhone({ email: EMAIL, code: "123456" });
+    expect(h.calls.notified).toEqual([{ previous: h.state.previousOwner, phone: PHONE }]);
+  });
+
   it("passes a typed-in name on for a NEW account — trimmed, tidied and capped; anything unusable becomes no name", async () => {
     // The "number verified" proof is spent by each attempt, so hold a fresh one each time.
     for (const fullName of ["  Asha   Rao  ", "x".repeat(500), " a ", undefined, 42 as unknown as string]) {
@@ -289,6 +306,7 @@ describe("verifyEmailAndLinkPhone", () => {
     expect(logged).not.toContain(PHONE);
     expect(logged).not.toContain(CUSTOMER);
     expect(logged).toContain("phone-email-link");
+    expect(h.calls.notified).toEqual([]); // nothing moved, so nobody is told it did
   });
 
   it("no account id came back with the verified code → still signed in, not linked", async () => {

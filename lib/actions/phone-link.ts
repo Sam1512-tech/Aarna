@@ -23,7 +23,7 @@
  *     total texts to any one number stay capped however they were requested.
  * A number belongs to whoever proves they hold it NOW: verifying a number that
  * another account had verified moves it (the previous account just loses
- * mobile sign-in and keeps email / Google). The alternative — first claim wins
+ * mobile sign-in and keeps email / Google, and is told so by email). The alternative — first claim wins
  * for ever — would let a recycled number sign its new holder in as the old one.
  * The code is purpose-bound (lib/auth/phone.ts → linkPurpose): a sign-in code
  * can't be typed in here, and a code sent for one account is useless to another.
@@ -52,6 +52,7 @@ import {
   sendFailureTag,
   tail,
 } from "@/lib/auth/phone";
+import { notifyPhoneMoved } from "@/lib/auth/phone-moved";
 import {
   claimLoginCodeAttempt,
   consumeLoginCode,
@@ -236,7 +237,8 @@ export async function verifyPhoneLinkOtp(input: VerifyPhoneLinkInput): Promise<P
 
     // Typing the right code proves the person holds this number right now, so
     // it becomes this account's — taking it from any account that had it.
-    await saveVerifiedPhone(who.customerId, phone);
+    const previous = await saveVerifiedPhone(who.customerId, phone);
+    notifyPhoneMoved(previous, phone);
 
     return { ok: true, maskedPhone: maskIndianMobile(phone) };
   } catch (err) {

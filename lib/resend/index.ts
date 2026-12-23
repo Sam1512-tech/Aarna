@@ -17,7 +17,8 @@ export type EmailTemplateKey =
   | "verify_email"
   | "password_reset"
   | "order_receipt"
-  | "refund_processed";
+  | "refund_processed"
+  | "phone_moved";
 
 export interface SendEmailInput {
   to: string;
@@ -61,6 +62,8 @@ function buildEmailHtml(templateKey: EmailTemplateKey, data: Record<string, unkn
       return passwordResetHtml(data);
     case "refund_processed":
       return refundProcessedHtml(data);
+    case "phone_moved":
+      return phoneMovedHtml(data);
     default:
       return `<p>Message from Aarna.</p>`;
   }
@@ -371,6 +374,26 @@ function refundProcessedHtml(data: Record<string, unknown>): string {
       ${lead(`We've processed your refund. It should reflect in your account within ${escapeHtml(expectedDays)}.`)}
       ${table}
       ${bodyText("If you don't see the refund after the expected window, just reply to this email and we'll help you trace it.")}
+    `,
+  });
+}
+
+// ── Mobile number moved to another account ───────────────────────────────────
+
+function phoneMovedHtml(data: Record<string, unknown>): string {
+  const name = (data.name as string | null | undefined)?.trim() || "there";
+  const maskedPhone = escapeHtml((data.maskedPhone as string | undefined) ?? "your mobile number");
+  const profileUrl = "https://shopaarna.in/account/profile#mobile-signin";
+
+  return shell({
+    preheader: "It was just verified on another Aarna account. You can still sign in with your email or Google.",
+    bodyHtml: `
+      ${heading("Your mobile number has moved")}
+      ${lead(`Hi ${escapeHtml(name)}, ${maskedPhone} was just verified on another Aarna account, so it no longer signs you in to this one.`)}
+      ${bodyText(`Nothing else has changed. Your orders and saved addresses are still here, and you can sign in with your email or Google.<br/><br/>
+        If you did this yourself, or you no longer use this number, there's nothing to do.<br/><br/>
+        If you still use this number and didn't expect this, sign in and add it again. We only move a number after someone enters the code we text to it, so never share those codes.`)}
+      ${primaryButton("Add It Again", profileUrl)}
     `,
   });
 }

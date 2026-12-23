@@ -160,6 +160,12 @@ export async function getVerifiedPhone(customerId: string): Promise<string | nul
   return rows[0]?.phone ?? null;
 }
 
+/** The account a number was just taken from — who to tell about it. */
+export interface PreviousPhoneOwner {
+  email: string;
+  fullName: string | null;
+}
+
 /**
  * Records that this customer holds this number (replacing any number they had
  * verified before) — taking it from any other account that had it.
@@ -170,24 +176,36 @@ export async function getVerifiedPhone(customerId: string): Promise<string | nul
  * claimed by them, and they could instead sign in as its previous owner. The
  * previous account just loses mobile sign-in (it still has email / Google).
  *
+ * Returns that previous account, or null if the number wasn't anyone else's. The
+ * caller passes it to notifyPhoneMoved (lib/auth/phone-moved.ts) so its owner is
+ * told. It comes from the DELETE itself, not a separate read, so a move is
+ * reported exactly once however many requests race.
+ *
  * Done in one transaction under a per-number advisory lock, so two accounts
  * finishing verification of the same number at the same instant are processed
  * one after the other — the later proof wins — instead of one of them hitting
  * the UNIQUE(phone) constraint. (The constraint remains the backstop: if it
  * ever fires anyway the error surfaces, and the caller reports a generic error.)
  */
-export async function saveVerifiedPhone(customerId: string, phone: string): Promise<void> {
-  await db.transaction(async (tx) => {
+export async function saveVerifiedPhone(
+  customerId: string,
+  phone: string,
+): Promise<PreviousPhoneOwner | null> {
+  return db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`phone-verified:${phone}`}))`);
-    await tx.execute(sql`
-      DELETE FROM customer_verified_phones
-      WHERE phone = ${phone} AND customer_id <> ${customerId}::uuid
-    `);
+    const released = (await tx.execute(sql`
+      DELETE FROM customer_verified_phones AS v
+      USING customers AS c
+      WHERE v.phone = ${phone} AND v.customer_id <> ${customerId}::uuid AND c.id = v.customer_id
+      RETURNING c.email, c.full_name
+    `)) as unknown as Rows<{ email: string; full_name: string | null }>;
     await tx.execute(sql`
       INSERT INTO customer_verified_phones (customer_id, phone)
       VALUES (${customerId}::uuid, ${phone})
       ON CONFLICT (customer_id) DO UPDATE SET phone = EXCLUDED.phone, verified_at = now()
     `);
+    const previous = released[0];
+    return previous ? { email: previous.email, fullName: previous.full_name } : null;
   });
 }
 
