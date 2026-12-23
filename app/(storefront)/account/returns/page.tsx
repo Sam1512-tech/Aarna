@@ -9,13 +9,17 @@ export const metadata: Metadata = {
 
 export default async function AccountReturnsPage() {
   const [returns, eligibleItems] = await Promise.all([
-    getMyReturns().catch(() => []),
+    getMyReturns().catch((err) => {
+      console.error("[account returns] load failed:", err);
+      return null;
+    }),
     getReturnableItems().catch(() => []),
   ]);
 
   return (
     <AccountReturnsView
-      returns={returns.map((r) => ({
+      loadFailed={returns === null}
+      returns={(returns ?? []).map((r) => ({
         id: r.returnId,
         orderNumber: r.orderNumber,
         productTitle: r.productTitle,
@@ -26,6 +30,9 @@ export default async function AccountReturnsPage() {
         status: r.status,
         refundAmount: r.refundAmount,
         returnShippingFee: returnShippingFeeKept(r),
+        qcOutcome: r.qcOutcome,
+        rejectionReason: r.rejectionReason,
+        adminNote: r.adminNote,
         createdAt: r.createdAt,
         outboundAwb: r.outboundAwb,
         reversePickupAwb: r.reversePickupAwb,
