@@ -252,8 +252,8 @@ export function ReturnQcPanel({
 
           <div>
             <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-charcoal/55">
-              Internal note{" "}
-              <span className="text-charcoal/40">(min 10 chars, visible to customer)</span>
+              Note to customer{" "}
+              <span className="text-charcoal/40">(min 10 chars)</span>
             </p>
             <textarea
               value={note}

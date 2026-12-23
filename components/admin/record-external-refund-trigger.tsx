@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 import { recordReturnRefundedExternally } from "@/lib/actions/admin/returns";
 import { actionErrorMessage } from "@/lib/action-error";
+import { RAZORPAY_REFUND_ID_MAX } from "@/lib/returns/limits";
 import { formatINR } from "@/lib/utils";
 
 /**
@@ -128,12 +129,16 @@ export function RecordExternalRefundTrigger({
 
       <label className="mt-3 block">
         <span className="block text-[10px] font-medium uppercase tracking-[0.16em] text-charcoal/55">
-          Razorpay refund ID (optional, from the dashboard)
+          Razorpay refund ID{" "}
+          <span className="text-charcoal/40">
+            (optional, from the dashboard, up to {RAZORPAY_REFUND_ID_MAX} characters)
+          </span>
         </span>
         <input
           type="text"
           value={razorpayRefundId}
           onChange={(e) => setRazorpayRefundId(e.target.value)}
+          maxLength={RAZORPAY_REFUND_ID_MAX}
           placeholder="rfnd_..."
           className="mt-1.5 block w-full rounded-lg border border-cocoa/20 bg-cream px-3 py-2 text-sm text-charcoal outline-none transition duration-500 focus:border-cocoa"
         />
@@ -141,14 +146,23 @@ export function RecordExternalRefundTrigger({
 
       <label className="mt-3 block">
         <span className="block text-[10px] font-medium uppercase tracking-[0.16em] text-charcoal/55">
-          Note <span className="text-charcoal/40">(min 10 chars — what happened)</span>
+          Note{" "}
+          <span className="text-charcoal/40">
+            {outcome === "fail"
+              ? "(min 10 chars — the customer sees this)"
+              : "(min 10 chars — what happened, for your records)"}
+          </span>
         </span>
         <textarea
           value={note}
           onChange={(e) => setNote(e.target.value)}
           rows={2}
           maxLength={300}
-          placeholder="e.g. Refund was sent directly via the Razorpay dashboard before this order reached QC."
+          placeholder={
+            outcome === "fail"
+              ? "What did you find? This becomes the customer's explanation."
+              : "e.g. Refund was sent directly via the Razorpay dashboard before this order reached QC."
+          }
           className="mt-1.5 block w-full resize-none rounded-lg border border-cocoa/20 bg-cream px-3 py-2 text-sm text-charcoal outline-none transition duration-500 placeholder:text-charcoal/40 focus:border-cocoa"
         />
       </label>

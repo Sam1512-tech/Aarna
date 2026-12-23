@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 import { markExchangeShippedManually } from "@/lib/actions/admin/returns";
 import { actionErrorMessage } from "@/lib/action-error";
+import { MANUAL_SHIPMENT_TEXT_MAX, manualShipmentText } from "@/lib/returns/manual-shipment";
 
 /**
  * Sits alongside ShipExchangeTrigger for the same "swap approved, needs an
@@ -20,6 +21,10 @@ export function ShipExchangeManuallyTrigger({ returnId }: { returnId: string }) 
   const [trackingReference, setTrackingReference] = useState("");
   const [pending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
+
+  // The two are saved together as one piece of text, so they share one limit.
+  const length = manualShipmentText(carrier, trackingReference).length;
+  const tooLong = length > MANUAL_SHIPMENT_TEXT_MAX;
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -60,7 +65,7 @@ export function ShipExchangeManuallyTrigger({ returnId }: { returnId: string }) 
       <p className="mt-1 text-xs leading-5 text-charcoal/60">
         For a replacement already sent outside Delhivery — a local courier
         for an in-city order, or handed over in person. This only records
-        it and decrements stock; it doesn&apos;t book anything.
+        it; it doesn&apos;t book anything.
       </p>
       <div className="mt-3 grid gap-2 sm:grid-cols-2">
         <input
@@ -79,10 +84,17 @@ export function ShipExchangeManuallyTrigger({ returnId }: { returnId: string }) 
           className="rounded-lg border border-cocoa/20 bg-cream px-3 py-2 text-sm text-charcoal placeholder:text-charcoal/40 focus:border-cocoa focus:outline-none"
         />
       </div>
+      <p
+        className={`mt-1.5 text-[10px] tabular-nums ${
+          tooLong ? "text-burnt-red" : "text-charcoal/45"
+        }`}
+      >
+        {length}/{MANUAL_SHIPMENT_TEXT_MAX} characters for both together
+      </p>
       <div className="mt-3 flex items-center gap-3">
         <button
           type="submit"
-          disabled={pending}
+          disabled={pending || tooLong}
           className="inline-flex items-center gap-2 rounded-2xl bg-cocoa px-5 py-2.5 text-[11px] font-medium uppercase tracking-[0.24em] text-cream shadow-[0_18px_40px_rgba(43,38,35,0.14)] transition duration-500 hover:bg-cocoa/90 disabled:opacity-50"
         >
           {pending ? "Recording…" : "Record shipment"}
