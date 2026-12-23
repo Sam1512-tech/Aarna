@@ -65,7 +65,7 @@ describe("a shipment recorded by hand", () => {
     const longest = "x".repeat(44);
     expect(manualShipmentProblem("Porter", longest)).toBeNull();
     expect(manualShipmentReference("Porter", longest)).toHaveLength(AWB_MAX_LENGTH);
-    expect(manualShipmentProblem("Porter", `${longest}x`)).toContain("this is 51");
+    expect(manualShipmentProblem("Porter", `${longest}x`)).toContain("this is 54");
   });
 
   it("needs a carrier", () => {

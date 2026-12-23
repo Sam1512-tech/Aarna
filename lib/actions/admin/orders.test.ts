@@ -389,7 +389,7 @@ describe("markOrderShippedManually", () => {
     given({});
     const link = "https://porter.in/track_live_order?booking_id=CRN1234567890&customer_uuid=1";
     expect(await refusal(markOrderShippedManually("o1", { carrier: "Porter", trackingReference: link }))).toContain(
-      "50 characters",
+      "53 characters",
     );
     expect(h.fake.queries).toEqual([]);
   });

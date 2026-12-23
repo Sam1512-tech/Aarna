@@ -5,6 +5,7 @@ import { useState, useTransition } from "react";
 import { Banknote } from "lucide-react";
 import { recordCodRefundSent } from "@/lib/actions/admin/returns";
 import { actionErrorMessage } from "@/lib/action-error";
+import { COD_REFERENCE_MAX } from "@/lib/returns/limits";
 
 /**
  * Shown once a COD return's QC has passed with a nonzero refund and no
@@ -55,12 +56,13 @@ export function RecordCodRefundTrigger({
       </p>
       <label className="mt-3 block">
         <span className="block text-[10px] font-medium uppercase tracking-[0.16em] text-charcoal/55">
-          Reference / UTR (optional)
+          Reference / UTR (optional, up to {COD_REFERENCE_MAX} characters)
         </span>
         <input
           type="text"
           value={reference}
           onChange={(e) => setReference(e.target.value)}
+          maxLength={COD_REFERENCE_MAX}
           placeholder="UPI transaction reference"
           className="mt-1.5 block w-full rounded-xl border border-cocoa/20 bg-cream px-4 py-2.5 text-sm text-charcoal outline-none transition duration-500 focus:border-cocoa"
         />

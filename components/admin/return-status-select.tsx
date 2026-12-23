@@ -70,9 +70,13 @@ const LABEL: Record<ReturnStatus, string> = {
 export function ReturnStatusSelect({
   returnId,
   status,
+  settledLabel,
 }: {
   returnId: string;
   status: ReturnStatus;
+  /** What to call "refunded" when that isn't what happened: an approved swap,
+   *  or a request that failed inspection. */
+  settledLabel?: string;
 }) {
   const router = useRouter();
   const [current, setCurrent] = useState<ReturnStatus>(status);
@@ -146,7 +150,7 @@ export function ReturnStatusSelect({
       <span
         className={`rounded-full border px-3 py-1 text-[10px] font-medium uppercase tracking-[0.16em] ${TONE_CLASS[current]}`}
       >
-        {LABEL[current]}
+        {current === "refunded" && settledLabel ? settledLabel : LABEL[current]}
       </span>
     );
   }

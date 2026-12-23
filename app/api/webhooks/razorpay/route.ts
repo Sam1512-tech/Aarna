@@ -261,6 +261,7 @@ export async function POST(req: Request) {
         razorpayPaymentId: refund.payment_id,
         razorpayRefundId: refund.id,
         amountRefundedPaise: refund.amount,
+        returnId: refund.notes?.returnId,
       });
 
       if (!result) {

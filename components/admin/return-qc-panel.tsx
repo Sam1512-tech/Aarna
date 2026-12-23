@@ -2,6 +2,7 @@
 
 import { useState, useTransition } from "react";
 import { CheckCircle2, XCircle } from "lucide-react";
+import { parseRupeesToPaise } from "@/lib/money";
 import { formatINR } from "@/lib/utils";
 
 export interface ReturnQcPanelProps {
@@ -47,12 +48,8 @@ export function ReturnQcPanel({
 
   const maxRupees = refundAmount / 100;
   const partialAmountFromPercent = Math.round((refundAmount * partialPercent) / 100);
-  const exactAmountPaise = Math.round((Number(exactRupees) || 0) * 100);
-  const exactAmountValid =
-    exactRupees.trim() !== "" &&
-    Number.isFinite(Number(exactRupees)) &&
-    Number(exactRupees) >= 0 &&
-    exactAmountPaise <= refundAmount;
+  const exactAmountPaise = parseRupeesToPaise(exactRupees);
+  const exactAmountValid = exactAmountPaise !== null && exactAmountPaise <= refundAmount;
   // What will actually be refunded if submitted right now, in whichever mode
   // is active — used for both the live preview and the submit button label.
   const partialAmount =
@@ -74,7 +71,7 @@ export function ReturnQcPanel({
           partialPercent:
             outcome === "fail" && amountMode === "percent" ? partialPercent : undefined,
           partialAmountPaise:
-            outcome === "fail" && amountMode === "exact" ? exactAmountPaise : undefined,
+            outcome === "fail" && amountMode === "exact" ? (exactAmountPaise ?? undefined) : undefined,
           note: note.trim() || undefined,
         });
       } catch (err) {
@@ -159,6 +156,13 @@ export function ReturnQcPanel({
 
       {outcome === "fail" ? (
         <div className="mt-4 space-y-3 rounded-xl border border-cocoa/12 bg-cream/70 px-4 py-3">
+          <p className="text-xs leading-5 text-charcoal/60">
+            The customer is told the piece failed inspection, and it does not go
+            back into stock.
+            {type === "return"
+              ? " Only for a piece you can't resell: any coupon and the return shipping are already taken off the refund, so there's no need to fail a good one to correct the amount."
+              : ""}
+          </p>
           <div>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -252,8 +256,8 @@ export function ReturnQcPanel({
 
           <div>
             <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-charcoal/55">
-              Internal note{" "}
-              <span className="text-charcoal/40">(min 10 chars, visible to customer)</span>
+              Note to customer{" "}
+              <span className="text-charcoal/40">(min 10 chars)</span>
             </p>
             <textarea
               value={note}

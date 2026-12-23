@@ -2,10 +2,14 @@ import { describe, expect, it } from "vitest";
 import {
   cleanTemplateVariable,
   exchangeShippedMessage,
+  noteForCustomer,
   qcFailedOutcomeLine,
   receivedMessage,
+  rejectionMessageText,
+  rejectionReasonText,
   shippedViaText,
 } from "./messages";
+import { REJECT_REASONS } from "./reject-reasons";
 
 describe("receivedMessage", () => {
   const vars = { firstName: "Priya", orderNumber: "AARNA-000123", refundText: "4,999" };
@@ -34,34 +38,90 @@ describe("receivedMessage", () => {
 
 describe("qcFailedOutcomeLine — returns keep their exact existing wording", () => {
   it("a return failing with a refund", () => {
-    expect(qcFailedOutcomeLine("return", 249900, "2,499")).toBe(
+    expect(qcFailedOutcomeLine("return", 249900, "2,499", "prepaid")).toBe(
       "A refund of ₹2,499 has been processed to your original payment method.",
     );
   });
 
   it("a return failing with no refund", () => {
-    expect(qcFailedOutcomeLine("return", 0, "0")).toBe(
+    expect(qcFailedOutcomeLine("return", 0, "0", "prepaid")).toBe(
+      "No refund could be issued for this item.",
+    );
+  });
+
+  it("a COD return is told the money is coming by UPI, not that it already went back", () => {
+    expect(qcFailedOutcomeLine("return", 125000, "1,250", "cod")).toBe(
+      "A refund of ₹1,250 will be sent to you by UPI.",
+    );
+    expect(qcFailedOutcomeLine("return", 0, "0", "cod")).toBe(
       "No refund could be issued for this item.",
     );
   });
 });
 
+describe("why a request was turned down", () => {
+  it("puts the reason in words, with the admin's note after it", () => {
+    const label = REJECT_REASONS.find((r) => r.value === "window_expired")!.label;
+    expect(rejectionReasonText("window_expired")).toBe(label);
+    expect(rejectionMessageText("window_expired", null)).toBe(label);
+    expect(rejectionMessageText("window_expired", "Raised on day 9")).toBe(
+      `${label} — Raised on day 9`,
+    );
+  });
+
+  it("uses only the note when the reason is 'other', and never shows a raw code", () => {
+    expect(rejectionReasonText("other")).toBeNull();
+    expect(rejectionReasonText("some_old_code")).toBeNull();
+    expect(rejectionMessageText("other", "The tag was cut off")).toBe("The tag was cut off");
+    expect(rejectionMessageText("some_old_code", null)).toBe("Not eligible for return");
+  });
+
+  it("makes a typed note safe for WhatsApp without cutting the longest one short", () => {
+    expect(rejectionMessageText("other", "Tag cut off.\n\nPlease\twrite to us")).toBe(
+      "Tag cut off. Please write to us",
+    );
+    expect(rejectionMessageText("other", "x".repeat(400))).toHaveLength(400);
+  });
+});
+
+describe("noteForCustomer", () => {
+  const note = "Refunded from the Razorpay dashboard";
+  const resolvedAt = new Date("2026-12-28T06:00:00Z");
+
+  it("shares the note only where it was written for the customer", () => {
+    expect(noteForCustomer({ status: "rejected", qcOutcome: null, adminNote: note, resolvedAt })).toBe(note);
+    expect(noteForCustomer({ status: "refunded", qcOutcome: "fail", adminNote: note, resolvedAt })).toBe(note);
+    expect(noteForCustomer({ status: "refund_pending", qcOutcome: "fail", adminNote: note, resolvedAt })).toBe(note);
+  });
+
+  it("keeps every other note with the admin", () => {
+    expect(noteForCustomer({ status: "refunded", qcOutcome: "pass", adminNote: note, resolvedAt })).toBeNull();
+    expect(noteForCustomer({ status: "approved", qcOutcome: null, adminNote: note, resolvedAt })).toBeNull();
+  });
+
+  it("keeps older notes private too: they were written when no customer could read them", () => {
+    const older = { adminNote: note, resolvedAt: new Date("2026-11-27T06:00:00Z") };
+    expect(noteForCustomer({ status: "refunded", qcOutcome: "fail", ...older })).toBeNull();
+    expect(noteForCustomer({ status: "rejected", qcOutcome: null, ...older })).toBeNull();
+  });
+});
+
 describe("qcFailedOutcomeLine — exchanges are never framed around a refund", () => {
   it("an exchange failing with nothing refunded says only that the exchange can't go ahead", () => {
-    const line = qcFailedOutcomeLine("exchange", 0, "0");
+    const line = qcFailedOutcomeLine("exchange", 0, "0", "prepaid");
     expect(line).toBe("We're unable to go ahead with the exchange for this item.");
     expect(line.toLowerCase()).not.toContain("refund");
   });
 
   it("an exchange failing with a partial refund mentions money only because money is moving", () => {
-    const line = qcFailedOutcomeLine("exchange", 125000, "1,250");
+    const line = qcFailedOutcomeLine("exchange", 125000, "1,250", "cod");
     expect(line).toBe(
       "We're unable to go ahead with the exchange for this item, so a refund of ₹1,250 is on its way to you.",
     );
   });
 
   it("does not claim the refund went to the original payment method (a COD exchange pays out by UPI)", () => {
-    expect(qcFailedOutcomeLine("exchange", 125000, "1,250")).not.toContain(
+    expect(qcFailedOutcomeLine("exchange", 125000, "1,250", "cod")).not.toContain(
       "original payment method",
     );
   });

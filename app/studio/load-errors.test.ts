@@ -30,6 +30,7 @@ const PAGES = {
   collections: () => import("./collections/page"),
   categories: () => import("./categories/page"),
   reviews: () => import("./reviews/page"),
+  returns: () => import("./returns/page"),
   "homepage videos": () => import("./homepage-videos/page"),
   "audit log": () => import("./audit-log/page"),
   customers: () => import("./customers/page"),

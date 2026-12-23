@@ -19,6 +19,7 @@ vi.mock("next/navigation", async (original) => ({
     throw new Error("404");
   },
 }));
+vi.mock("@/lib/db", async () => ({ db: {}, schema: await import("@/lib/db/schema") }));
 vi.mock("@/components/admin/auto-submit-form", () => ({ AutoSubmitForm: () => null }));
 vi.mock("@/lib/actions/admin/orders", () => ({
   getAdminOrders: h.getAdminOrders,

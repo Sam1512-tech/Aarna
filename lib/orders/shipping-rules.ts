@@ -1,6 +1,8 @@
 import {
   isManualShipmentRef,
   MANUAL_SHIPMENT_PREFIX,
+  MANUAL_SHIPMENT_TEXT_MAX,
+  manualShipmentText,
 } from "@/lib/returns/manual-shipment";
 import type { FulfillmentStatus } from "./fulfillment-transitions";
 
@@ -13,9 +15,6 @@ import type { FulfillmentStatus } from "./fulfillment-transitions";
 
 /** `orders.awb_number` is a varchar(60). */
 export const AWB_MAX_LENGTH = 60;
-
-const SEPARATOR = " · ";
-const MANUAL_TEXT_MAX_LENGTH = AWB_MAX_LENGTH - MANUAL_SHIPMENT_PREFIX.length - SEPARATOR.length;
 
 /** The statuses an order can be shipped from. */
 export const SHIPPABLE_STATUSES: readonly FulfillmentStatus[] = ["pending", "processing"];
@@ -89,9 +88,9 @@ export function whyNoNewShipment(order: OrderState & { awbNumber: string | null 
 /** Why this carrier + reference can't be recorded, or null if it can. */
 export function manualShipmentProblem(carrier: string, trackingReference = ""): string | null {
   if (!carrier.trim()) return "Carrier / method is required (e.g. Porter, hand-delivered)";
-  const length = carrier.trim().length + trackingReference.trim().length;
-  if (length > MANUAL_TEXT_MAX_LENGTH) {
-    return `The carrier and tracking reference can be ${MANUAL_TEXT_MAX_LENGTH} characters together, and this is ${length}. If it's a tracking link, use only the order number in it.`;
+  const { length } = manualShipmentText(carrier, trackingReference);
+  if (length > MANUAL_SHIPMENT_TEXT_MAX) {
+    return `The carrier and tracking reference can be ${MANUAL_SHIPMENT_TEXT_MAX} characters together, and this is ${length}. If it's a tracking link, use only the order number in it.`;
   }
   return null;
 }
@@ -107,8 +106,5 @@ export function isCourierName(awb: string): boolean {
 
 /** The value saved for a shipment sent outside Delhivery: `MANUAL:Porter · ORD-9921`. */
 export function manualShipmentReference(carrier: string, trackingReference = ""): string {
-  return (
-    MANUAL_SHIPMENT_PREFIX +
-    [carrier, trackingReference].map((text) => text.trim()).filter(Boolean).join(SEPARATOR)
-  );
+  return MANUAL_SHIPMENT_PREFIX + manualShipmentText(carrier, trackingReference);
 }

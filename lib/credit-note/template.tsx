@@ -46,6 +46,7 @@ export interface CreditNoteData {
   sgst: number;
   igst: number;
   refundedAmount: number;
+  refundMethod: "razorpay" | "upi";
   // See lib/db/schema.ts's creditNotes.needsReview comment — true when this
   // credit note's GST breakdown is a proportional estimate across the whole
   // order rather than attributed to the exact item refunded (a refund with
@@ -136,7 +137,7 @@ function CreditNotePage({ data }: { data: CreditNoteData }) {
   const {
     creditNoteNumber, creditNoteDate, originalInvoiceNumber, originalInvoiceDate,
     orderNumber, customer, reason, isInterState, rateBreakdown,
-    refundedAmount, needsReview,
+    refundedAmount, refundMethod, needsReview,
   } = data;
 
   return (
@@ -197,7 +198,9 @@ function CreditNotePage({ data }: { data: CreditNoteData }) {
 
         <View style={s.infoBox}>
           <Text style={s.infoLabel}>Refund</Text>
-          <Text style={s.infoText}>Method: Original payment method (Razorpay)</Text>
+          <Text style={s.infoText}>
+            Method: {refundMethod === "upi" ? "UPI transfer" : "Original payment method (Razorpay)"}
+          </Text>
           <Text style={[s.infoText, { marginTop: 8 }]}>Place of Supply:</Text>
           <Text style={s.infoTextBold}>{customer.address.state}</Text>
           <Text style={[s.infoText, { marginTop: 4 }]}>

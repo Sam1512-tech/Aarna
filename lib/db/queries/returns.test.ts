@@ -20,6 +20,9 @@ const h = vi.hoisted(() => {
     chain,
     trackShipment: vi.fn(),
     notLike: vi.fn((..._args: unknown[]) => ({})),
+    alertAdmin: vi.fn(async (_alert: unknown) => {}),
+    /** Rate-limit keys used so far today. */
+    limited: new Map<string, number>(),
     state: { selectQueue: [] as unknown[][], updateResult: [] as unknown[] },
   };
 });
@@ -42,9 +45,18 @@ vi.mock("@/lib/db", () => {
 });
 vi.mock("@/lib/delhivery", () => ({
   trackShipment: h.trackShipment,
-  mapDelhiveryStatus: (label: string) => (label === "Delivered" ? "delivered" : "shipped"),
+  mapDelhiveryStatus: (label: string) =>
+    label === "Delivered" ? "delivered" : label === "RTO" ? "returned" : "shipped",
 }));
-vi.mock("@/lib/security/alert-admin", () => ({ alertAdminSuspiciousActivity: vi.fn() }));
+vi.mock("@/lib/security/alert-admin", () => ({ alertAdminSuspiciousActivity: h.alertAdmin }));
+vi.mock("@/lib/security/rate-limit", () => ({
+  checkRateLimit: async (key: string, limit: { maxAttempts: number; windowSeconds: number }) => {
+    expect(limit.windowSeconds).toBe(24 * 60 * 60);
+    const attempts = (h.limited.get(key) ?? 0) + 1;
+    h.limited.set(key, attempts);
+    return { allowed: attempts <= limit.maxAttempts };
+  },
+}));
 
 import { syncInFlightExchangeShipmentStatuses } from "./returns";
 
@@ -57,6 +69,8 @@ beforeEach(() => {
   h.notLike.mockClear();
   h.state.selectQueue = [];
   h.state.updateResult = [];
+  h.alertAdmin.mockClear();
+  h.limited.clear();
 });
 
 describe("the exchange tracking sweep", () => {
@@ -88,6 +102,23 @@ describe("the exchange tracking sweep", () => {
     h.trackShipment.mockResolvedValue(trackingFor("Delivered"));
     const result = await syncInFlightExchangeShipmentStatuses();
     expect(result).toEqual({ checked: 1, updated: 1, newlyDelivered: 1, errors: 0 });
+  });
+
+  it("emails the admins once a day about a parcel that came back, not on every run", async () => {
+    h.trackShipment.mockResolvedValue(trackingFor("RTO"));
+    for (const awb of ["551734", "551734", "551734", "999999"]) {
+      h.state.selectQueue = [
+        [{ outboundAwb: awb }],
+        [{ id: "ret-1", status: "exchange_shipped" }],
+      ];
+      await syncInFlightExchangeShipmentStatuses();
+      await new Promise((done) => setTimeout(done));
+    }
+    // one for each parcel
+    expect(h.alertAdmin.mock.calls.map(([a]) => (a as { detail: string }).detail)).toEqual([
+      expect.stringContaining("551734"),
+      expect.stringContaining("999999"),
+    ]);
   });
 
   it("asks the database to leave manual references out too, not just the loop", async () => {

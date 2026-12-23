@@ -3,6 +3,7 @@ import { after } from "next/server";
 import { db, schema } from "@/lib/db";
 import { mapDelhiveryStatus, trackShipment } from "@/lib/delhivery";
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
+import { checkRateLimit } from "@/lib/security/rate-limit";
 import { isManualShipmentRef, MANUAL_SHIPMENT_LIKE } from "@/lib/returns/manual-shipment";
 
 const { returns } = schema;
@@ -61,14 +62,22 @@ export async function applyExchangeShipmentStatus(
   if (!match) return { matched: false, applied: false, newlyDelivered: false };
 
   if (next === "returned") {
-    after(() =>
-      alertAdminSuspiciousActivity({
+    after(async () => {
+      // The status never changes here, so the 5-minute sweep sees this parcel as
+      // returned on every run. One email a day per parcel is a reminder; one
+      // every 5 minutes gets ignored.
+      const { allowed } = await checkRateLimit(`exchange-rto:${awb}`, {
+        maxAttempts: 1,
+        windowSeconds: 24 * 60 * 60,
+      });
+      if (!allowed) return;
+      await alertAdminSuspiciousActivity({
         event: "Exchange replacement returned to origin — needs inspection",
         detail: `An outbound exchange shipment (AWB ${awb}, return ${match.id}) was returned to origin by Delhivery instead of reaching the customer. Status left as "exchange_shipped" — check /studio/returns and coordinate a re-ship or refund with the customer by hand.`,
       }).catch((err) => {
         console.error("[exchange shipment status sync] RTO alert failed:", awb, err);
-      }),
-    );
+      });
+    });
     return { matched: true, applied: false, newlyDelivered: false, returnId: match.id };
   }
 

@@ -11,7 +11,11 @@ import { computeIsDefaultForNewAddress } from "@/lib/address-default";
 import { findSameAddress } from "@/lib/address-match";
 import { shippingAddressSchema, withNormalizedPhone } from "@/lib/checkout/address-schema";
 import { validateReturnPhotoUrl } from "@/lib/returns/validate-photo-url";
+import { RETURN_REASON_MAX } from "@/lib/returns/limits";
+import { noteForCustomer } from "@/lib/returns/messages";
+import { getPaidPerItem } from "@/lib/returns/paid-amount";
 import { refundAfterReturnShippingFee } from "@/lib/returns/shipping-fee";
+import { upiIdProblem } from "@/lib/returns/upi";
 import { postgresErrorCode } from "@/lib/db/postgres-error";
 
 const {
@@ -423,6 +427,15 @@ export interface ReturnRequestInput {
 export async function requestReturn(input: ReturnRequestInput) {
   const customer = await requireCustomer();
 
+  const reason = input.reason.trim();
+  if (!reason) throw new ActionError("Tell us why you're sending this back");
+  if (reason.length > RETURN_REASON_MAX) {
+    throw new ActionError(`Keep the reason to ${RETURN_REASON_MAX} characters`);
+  }
+  const upiId = input.type === "return" ? input.upiId?.trim() || null : null;
+  const upiProblem = upiIdProblem(upiId);
+  if (upiProblem) throw new ActionError(upiProblem);
+
   // Verify the order item belongs to this customer, and fetch order context
   const row = await db
     .select({
@@ -434,6 +447,7 @@ export async function requestReturn(input: ReturnRequestInput) {
       placedAt: orders.placedAt,
       deliveredAt: orders.deliveredAt,
       updatedAt: orders.updatedAt,
+      discount: orders.discount,
       lineTotal: orderItems.lineTotal,
       variantId: orderItems.variantId,
       phone: orders.phone,
@@ -482,7 +496,11 @@ export async function requestReturn(input: ReturnRequestInput) {
   const photos = input.photos?.map((url) => validateReturnPhotoUrl(url, cloudName));
 
   let desiredVariantId: string | null = null;
-  if (type === "exchange" && input.desiredVariantId) {
+  if (type === "exchange") {
+    // Without one there's nothing to send, and the request could never finish.
+    if (!input.desiredVariantId) {
+      throw new ActionError("Pick the size or colour you'd like instead");
+    }
     // The desired variant must belong to the SAME product as the item being
     // exchanged — a customer/client bug shouldn't be able to point this at
     // an unrelated product's variant.
@@ -502,27 +520,31 @@ export async function requestReturn(input: ReturnRequestInput) {
     desiredVariantId = input.desiredVariantId;
   }
 
+  // What the customer really paid for this piece, after any coupon: they get
+  // that back, not the list price.
+  const paid =
+    (await getPaidPerItem([{ id: row[0].orderId, discount: row[0].discount }])).get(
+      row[0].orderItemId,
+    ) ?? row[0].lineTotal;
+
   let created;
   try {
     [created] = await db
       .insert(returns)
       .values({
         orderItemId: input.orderItemId,
-        reason: input.reason,
+        reason,
         reasonCategory: input.reasonCategory,
-        // A plain return is refunded the item price less the return-shipping
+        // A plain return is refunded what was paid less the return-shipping
         // fee, fixed here at request time so the customer's preview, the
         // admin's QC screen and the eventual refund all show the same number
         // (an exchange refunds nothing; its stored amount is only the cap an
         // admin can enter if the swap fails QC).
-        refundAmount:
-          type === "return"
-            ? refundAfterReturnShippingFee(row[0].lineTotal)
-            : row[0].lineTotal,
+        refundAmount: type === "return" ? refundAfterReturnShippingFee(paid) : paid,
         type,
         desiredVariantId,
         photos: photos ?? [],
-        refundUpiId: type === "return" && input.upiId ? input.upiId.trim() : null,
+        refundUpiId: upiId,
       })
       .returning();
   } catch (err) {
@@ -565,7 +587,7 @@ export async function requestReturn(input: ReturnRequestInput) {
 export async function getMyReturns() {
   const customer = await requireCustomer();
 
-  return db
+  const rows = await db
     .select({
       returnId: returns.id,
       reason: returns.reason,
@@ -573,6 +595,9 @@ export async function getMyReturns() {
       status: returns.status,
       refundAmount: returns.refundAmount,
       // Needed to show the return-shipping deduction as its own line.
+      orderId: orders.id,
+      orderItemId: orderItems.id,
+      discount: orders.discount,
       lineTotal: orderItems.lineTotal,
       createdAt: returns.createdAt,
       resolvedAt: returns.resolvedAt,
@@ -608,6 +633,15 @@ export async function getMyReturns() {
     .innerJoin(orders, eq(orders.id, orderItems.orderId))
     .where(eq(orders.customerId, customer.id))
     .orderBy(desc(returns.createdAt));
+
+  const paid = await getPaidPerItem(rows.map((r) => ({ id: r.orderId, discount: r.discount })));
+  return rows.map((r) => ({
+    ...r,
+    paidAmount: paid.get(r.orderItemId) ?? r.lineTotal,
+    // Internal remarks stay with the admin. Dropped here, not in the page, so
+    // no screen can show one by accident.
+    adminNote: noteForCustomer(r),
+  }));
 }
 
 export interface ReturnableItem {
@@ -618,7 +652,8 @@ export interface ReturnableItem {
   variantId: string;
   variantLabel: string | null;
   quantity: number;
-  lineTotal: number;
+  /** What was paid for the item, after any coupon — the refund is based on it. */
+  paidAmount: number;
   /** Lets the return/exchange modal conditionally show the UPI-ID field —
    *  only meaningful for a "return" (never "exchange", nothing to refund). */
   paymentMethod: "prepaid" | "cod";
@@ -643,6 +678,8 @@ export async function getReturnableItems(): Promise<ReturnableItem[]> {
       variantId: orderItems.variantId,
       variantLabel: orderItems.variantLabelSnapshot,
       quantity: orderItems.quantity,
+      orderId: orders.id,
+      discount: orders.discount,
       lineTotal: orderItems.lineTotal,
       paymentMethod: orders.paymentMethod,
       deliveredAt: orders.deliveredAt,
@@ -672,14 +709,28 @@ export async function getReturnableItems(): Promise<ReturnableItem[]> {
   const alreadyRequested = new Set(existing.map((r) => r.orderItemId));
 
   const now = Date.now();
-  return candidates
+  const returnable = candidates
     .filter((c) => !alreadyRequested.has(c.orderItemId))
     .filter((c) => {
       const reference = c.deliveredAt ?? c.placedAt;
       const ts = reference ? new Date(reference).getTime() : 0;
       return (now - ts) / MS_PER_DAY <= RETURN_WINDOW_DAYS;
-    })
-    .map(({ deliveredAt: _deliveredAt, placedAt: _placedAt, ...rest }) => rest);
+    });
+
+  const paid = await getPaidPerItem(
+    returnable.map((c) => ({ id: c.orderId, discount: c.discount })),
+  );
+  return returnable.map((c) => ({
+    orderItemId: c.orderItemId,
+    orderNumber: c.orderNumber,
+    productId: c.productId,
+    productTitle: c.productTitle,
+    variantId: c.variantId,
+    variantLabel: c.variantLabel,
+    quantity: c.quantity,
+    paidAmount: paid.get(c.orderItemId) ?? c.lineTotal,
+    paymentMethod: c.paymentMethod,
+  }));
 }
 
 // ── Profile ──────────────────────────────────────────────────────────────────

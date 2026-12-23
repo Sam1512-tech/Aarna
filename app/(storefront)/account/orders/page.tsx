@@ -7,6 +7,7 @@ import { getMyOrders, getMyReturns } from "@/lib/actions/account";
 import { getReviewableItems } from "@/lib/actions/reviews";
 import { isCourierName } from "@/lib/orders/shipping-rules";
 import { isManualShipmentRef, MANUAL_SHIPMENT_PREFIX } from "@/lib/returns/manual-shipment";
+import { paidPerItem } from "@/lib/returns/paid-amount";
 import { formatINR } from "@/lib/utils";
 
 const RETURN_WINDOW_DAYS = 3;
@@ -75,6 +76,7 @@ export default async function AccountOrdersPage() {
     );
   }
 
+  const paid = await paidPerItem(orders);
   const reviewableByItemId = new Map(
     reviewableItems.map((r) => [r.orderItemId, r]),
   );
@@ -198,7 +200,7 @@ export default async function AccountOrdersPage() {
                               productTitle: it.productTitleSnapshot,
                               variantLabel: it.variantLabelSnapshot,
                               quantity: it.quantity,
-                              lineTotal: it.lineTotal,
+                              paidAmount: paid.get(it.id) ?? it.lineTotal,
                               paymentMethod: order.paymentMethod,
                             }}
                           />
