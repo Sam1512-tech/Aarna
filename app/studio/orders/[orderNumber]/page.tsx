@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { AdminPageHeader } from "@/components/admin/admin-primitives";
+import { AdminEmpty, AdminPageHeader } from "@/components/admin/admin-primitives";
 import { getAdminOrderDetail } from "@/lib/actions/admin/orders";
 import { OrderDetailView } from "./order-detail-view";
 
@@ -12,8 +12,26 @@ export default async function AdminOrderDetailPage({
   params: Promise<{ orderNumber: string }>;
 }) {
   const { orderNumber } = await params;
-  const order = await getAdminOrderDetail(orderNumber).catch(() => null);
-  if (!order) notFound();
+  // null is an order that doesn't exist; undefined is one that failed to load.
+  const order = await getAdminOrderDetail(orderNumber).catch((err) => {
+    console.error("[admin order] load failed:", err);
+    return undefined;
+  });
+  if (order === null) notFound();
+  if (!order) {
+    return (
+      <div>
+        <AdminPageHeader eyebrow="Commerce · orders" title={`order ${orderNumber}`} />
+        <div className="mt-6">
+          <AdminEmpty
+            title="Couldn't load this order"
+            description="Something went wrong reading it. The order itself is not affected."
+            cta={{ href: `/studio/orders/${encodeURIComponent(orderNumber)}`, label: "Try again" }}
+          />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div>
