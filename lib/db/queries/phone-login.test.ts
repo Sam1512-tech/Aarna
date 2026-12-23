@@ -12,6 +12,8 @@ const h = vi.hoisted(() => ({
   script: [] as Array<unknown | Error>,
   executed: [] as string[],
   txExecuted: [] as string[],
+  /** What the transaction's DELETE hands back: the account the number was taken from. */
+  released: [] as unknown[],
   inTransaction: 0,
   renderSql: null as null | ((q: unknown) => string),
 }));
@@ -28,8 +30,9 @@ vi.mock("@/lib/db", () => ({
       h.inTransaction++;
       return fn({
         execute: async (q: unknown) => {
-          h.txExecuted.push(h.renderSql!(q));
-          return [];
+          const text = h.renderSql!(q);
+          h.txExecuted.push(text);
+          return /DELETE/.test(text) ? h.released : [];
         },
       });
     },
@@ -48,6 +51,7 @@ beforeEach(() => {
   h.script = [];
   h.executed = [];
   h.txExecuted = [];
+  h.released = [];
   h.inTransaction = 0;
 });
 
@@ -90,5 +94,14 @@ describe("saveVerifiedPhone", () => {
     expect(h.txExecuted[1]).toMatch(/customer_id <> /); // never deletes the caller's own row
     expect(h.txExecuted[2]).toMatch(/INSERT INTO customer_verified_phones/);
     expect(h.txExecuted[2]).toMatch(/ON CONFLICT \(customer_id\) DO UPDATE/);
+  });
+
+  it("reports the account the number was taken from, so its owner can be told", async () => {
+    h.released = [{ email: "old@example.com", full_name: "Asha Rao" }];
+    expect(await saveVerifiedPhone(A, "9876543210")).toEqual({ email: "old@example.com", fullName: "Asha Rao" });
+  });
+
+  it("reports nobody when the number was free, or already this customer's", async () => {
+    expect(await saveVerifiedPhone(A, "9876543210")).toBeNull();
   });
 });

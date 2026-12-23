@@ -57,6 +57,8 @@ const h = vi.hoisted(() => {
       rateKeys: [] as string[],
       saved: [] as Array<{ customerId: string; phone: string }>,
       removed: [] as string[],
+      /** Every call to notifyPhoneMoved — `previous` is who the number was taken from (null = nobody). */
+      notified: [] as Array<{ previous: unknown; phone: string }>,
     },
   };
 });
@@ -99,6 +101,10 @@ vi.mock("@/lib/actions/auth", () => ({
   getCurrentCustomer: async () => h.state.customer,
 }));
 
+vi.mock("@/lib/auth/phone-moved", () => ({
+  notifyPhoneMoved: (previous: unknown, phone: string) => void h.calls.notified.push({ previous, phone }),
+}));
+
 vi.mock("@/lib/db/queries/phone-login", () => ({
   isAdminAccount: async (id: string) => h.state.admins.has(id),
   saveVerifiedPhone: async (customerId: string, phone: string) => {
@@ -106,11 +112,13 @@ vi.mock("@/lib/db/queries/phone-login", () => ({
     if (h.state.dbError) throw h.state.dbError;
     // Same contract as the real query: the number moves to the proving account,
     // and an account holds one number.
+    const before = h.state.verified[phone];
     for (const [p, owner] of Object.entries(h.state.verified)) {
       if (owner === customerId) delete h.state.verified[p];
     }
     h.state.verified[phone] = customerId;
     h.calls.saved.push({ customerId, phone });
+    return before && before !== customerId ? { email: `${before}@example.com`, fullName: null } : null;
   },
   removeVerifiedPhone: async (customerId: string) => {
     h.calls.removed.push(customerId);
@@ -178,6 +186,7 @@ beforeEach(() => {
   h.calls.rateKeys = [];
   h.calls.saved = [];
   h.calls.removed = [];
+  h.calls.notified = [];
   errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
 });
 
@@ -451,6 +460,17 @@ describe("verifyPhoneLinkOtp", () => {
     expect(r).toMatchObject({ ok: true });
     expect(h.state.verified[PHONE]).toBe(ME);
     expect(h.calls.saved).toEqual([{ customerId: ME, phone: PHONE }]);
+    // ...and that account's owner is told.
+    expect(h.calls.notified).toEqual([{ previous: { email: `${OTHER}@example.com`, fullName: null }, phone: PHONE }]);
+  });
+
+  it("a wrong code moves nothing and emails nobody", async () => {
+    const code = await sendAndGetCode();
+    h.state.verified[PHONE] = OTHER;
+    const wrong = code === "000000" ? "111111" : "000000";
+    expect(await verifyPhoneLinkOtp({ phone: PHONE, code: wrong })).toMatchObject({ ok: false, code: "bad_code" });
+    expect(h.state.verified[PHONE]).toBe(OTHER);
+    expect(h.calls.notified).toEqual([]);
   });
 
   it("a database failure is logged WITHOUT the number it was carrying", async () => {
