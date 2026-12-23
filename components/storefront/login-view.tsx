@@ -25,6 +25,7 @@ import {
   useFocusPanelOnSelect,
   type AuthMethod,
 } from "@/components/storefront/auth-method-tabs";
+import { useCartCount } from "@/store/cart-count";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MIN_PASSWORD = 8;
@@ -48,7 +49,11 @@ type Mode = "password" | "otp";
 const AUTH_CALLBACK_ERRORS: Record<string, string> = {
   missing_code: "That link looks incomplete. Please try again.",
   verification_failed:
-    "That link has expired or was already used — please request a new one.",
+    "That link has expired or was already used. If you've already confirmed your email, just sign in — otherwise please request a new one.",
+  other_browser:
+    "Your email link opened in a different browser, so we couldn't sign you in automatically. Your email is confirmed — just sign in below.",
+  reset_other_browser:
+    "Please open the password reset link in the same browser you asked for it from, or use the forgot password link below to get a new one.",
 };
 
 export function LoginView({
@@ -120,6 +125,7 @@ export function LoginView({
             }
             return;
           }
+          useCartCount.getState().invalidate();
           router.push(nextPath);
         } catch {
           setError("Couldn't sign in. Please try again.");

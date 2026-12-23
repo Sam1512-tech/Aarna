@@ -26,6 +26,7 @@ import {
 } from "@/lib/actions/account";
 import { formatINR } from "@/lib/utils";
 import { optimizedImageUrl } from "@/lib/media";
+import { isSignInRequired } from "@/lib/action-error";
 
 interface SearchProduct {
   id: string;
@@ -195,15 +196,19 @@ export function SearchView({
         await addToWishlist(variantId);
         flashToast("Saved to wishlist");
       }
-    } catch {
+    } catch (err) {
       setWished((prev) => {
         const next = new Set(prev);
         if (wasWished) next.add(variantId);
         else next.delete(variantId);
         return next;
       });
+      if (!isSignInRequired(err)) {
+        flashToast("Couldn't update your wishlist — please try again");
+        return;
+      }
       flashToast("Sign in to save to wishlist");
-      router.push(`/login/otp?next=${encodeURIComponent("/search")}`);
+      router.push(`/login?next=${encodeURIComponent("/search")}`);
     }
   }
 

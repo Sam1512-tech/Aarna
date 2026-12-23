@@ -14,6 +14,7 @@ import {
   removeFromWishlist,
 } from "@/lib/actions/account";
 import { useModalLock } from "@/hooks/use-modal-lock";
+import { isSignInRequired } from "@/lib/action-error";
 
 export type SortOption = "newest" | "price_asc" | "price_desc";
 
@@ -91,18 +92,18 @@ export function PlpView({
       return next;
     });
     (wasWished ? removeFromWishlist(variantId) : addToWishlist(variantId)).catch(
-      () => {
-        // Most likely not signed in — revert and send them to sign in,
-        // same pattern PDP/search/cart already use for this exact failure.
+      (err) => {
+        // Put the heart back. Only a "please sign in" refusal goes to the
+        // sign-in page — a passing failure must not send a signed-in customer.
         setWished((prev) => {
           const next = new Set(prev);
           if (wasWished) next.add(variantId);
           else next.delete(variantId);
           return next;
         });
-        router.push(
-          `/login/otp?next=${encodeURIComponent(basePath)}`,
-        );
+        if (isSignInRequired(err)) {
+          router.push(`/login?next=${encodeURIComponent(basePath)}`);
+        }
       },
     );
   }

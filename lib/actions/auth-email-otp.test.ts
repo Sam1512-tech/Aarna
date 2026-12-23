@@ -108,17 +108,30 @@ describe("sendEmailOtp — the Create account screen may create", () => {
 });
 
 describe("sendEmailOtp — everything else behaves as before", () => {
-  it("a different Supabase failure (mail hook down, send limit) still gets the generic 'check your inbox' reply — only the no-account answer is new", async () => {
-    h.forcedError = { code: "unexpected_failure", message: "hook returned 404" };
-    expect(await sendEmailOtp("asha@example.com")).toEqual({
-      ok: true,
-      message: "Check your inbox — we've sent you a login code.",
-    });
+  it.each([
+    ["the mail hook is down", { code: "unexpected_failure", message: "hook returned 404" }],
+    ["the project's hourly send limit is reached", { code: "over_email_send_rate_limit", message: "email rate limit exceeded" }],
+  ])("when %s nothing was sent — and the person is told so, not to check their inbox", async (_label, error) => {
+    h.forcedError = error;
+    const result = await sendEmailOtp("asha@example.com");
+    expect(result.ok).toBe(false);
+    expect(result.code).toBeUndefined();
+    expect(result.message).toMatch(/couldn't send the code/i);
   });
 
-  it("the no-account answer is only for the sign-in case: with creation on, an otp_disabled error is still the generic reply", async () => {
+  it("asked again within Supabase's minute, the code already sent still works — so carry on to the code step", async () => {
+    h.forcedError = {
+      code: "over_email_send_rate_limit",
+      message: "For security purposes, you can only request this after 43 seconds.",
+    };
+    expect(await sendEmailOtp("asha@example.com")).toMatchObject({ ok: true });
+  });
+
+  it("the no-account answer is only for the sign-in case: with creation on, an otp_disabled error is an ordinary failure", async () => {
     h.forcedError = { code: "otp_disabled", message: "Signups not allowed for otp" };
-    expect(await sendEmailOtp("new@example.com", { createAccount: true })).toMatchObject({ ok: true });
+    const result = await sendEmailOtp("new@example.com", { createAccount: true });
+    expect(result).toMatchObject({ ok: false });
+    expect(result.code).toBeUndefined();
   });
 
   it("a rate-limited caller is refused before Supabase is asked anything — so the no-account answer can't be probed faster than the limits allow", async () => {
