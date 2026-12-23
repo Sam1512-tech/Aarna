@@ -14,7 +14,7 @@ import { applyCoupon } from "@/lib/actions/cart";
 import { clearStoredCoupon, getStoredCoupon } from "@/lib/cart/coupon-storage";
 import { COD_CONVENIENCE_FEE_PAISE } from "@/lib/checkout/cod";
 import { fetchIndiaPostal } from "@/lib/checkout/india-postal";
-import { clearCheckoutDraft, readCheckoutDraft, writeCheckoutDraft } from "@/lib/checkout/draft";
+import { clearCheckoutDraft, openingAddress, readCheckoutDraft, writeCheckoutDraft } from "@/lib/checkout/draft";
 import { INDIA_STATES } from "@/lib/checkout/india-states";
 import type { AddressRow, CartState } from "@/lib/types";
 import { formatINR } from "@/lib/utils";
@@ -101,8 +101,7 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
   // marked default) so the form opens already filled in for a returning
   // customer. `addresses` is server-rendered, not client-fetched, so this
   // is safe to compute once up front rather than in an effect.
-  const initialAddress =
-    addresses.find((a) => a.isDefault) ?? addresses[0] ?? null;
+  const initialAddress = openingAddress(addresses);
   const [selectedAddressId, setSelectedAddressId] = useState<string | null>(
     initialAddress?.id ?? null,
   );
@@ -235,8 +234,8 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
     }
   }
 
-  // Restore this customer's draft on mount. What may come back, and why a saved
-  // address never does from the draft, is decided in lib/checkout/draft.ts.
+  // Restore this customer's draft on mount. What may come back is decided in
+  // lib/checkout/draft.ts.
   useEffect(() => {
     const draft = readCheckoutDraft(customerId, addresses);
     if (!draft) return;
@@ -254,10 +253,10 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
   // full form re-render per keystroke just to write localStorage.
   useEffect(() => {
     const sub = watch((values) => {
-      writeCheckoutDraft(customerId, selectedAddressIdRef.current, values);
+      writeCheckoutDraft(customerId, addresses, selectedAddressIdRef.current, values);
     });
     return () => sub.unsubscribe();
-  }, [watch, customerId]);
+  }, [watch, customerId, addresses]);
 
   // Pincode serviceability — debounced check on change.
   //

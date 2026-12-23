@@ -28,7 +28,10 @@ export function AccountProfileView({
 
   const trimmedName = fullName.trim();
   // Blank is fine (it removes the number); anything else has to be a real mobile.
-  const phoneOk = phone.trim() === "" || normalizeIndianMobile(phone) !== null;
+  // One saved before that rule is left alone until it's edited, so it can't stop
+  // someone changing their name or the WhatsApp switch.
+  const phoneEdited = phone !== initialPhone;
+  const phoneOk = !phoneEdited || phone.trim() === "" || normalizeIndianMobile(phone) !== null;
   // Same minimum as Create account, so nobody's own name is refused here.
   const nameOk = trimmedName.length >= 2;
   const canSave = nameOk && phoneOk && !pending;
@@ -44,10 +47,11 @@ export function AccountProfileView({
           fullName: trimmedName,
           // "" removes the saved number — leaving it out used to keep the old
           // one while the page said "Saved".
-          phone: phone.trim(),
+          phone: phoneEdited ? phone.trim() : undefined,
           whatsappOptIn,
         });
-        setPhone(normalizeIndianMobile(phone) ?? "");
+        // Show it as stored — unless they've carried on typing meanwhile.
+        if (phoneEdited) setPhone((now) => (now === phone ? (normalizeIndianMobile(phone) ?? "") : now));
         setSaved(true);
         // The "Welcome back, {name}" header lives in the server-rendered
         // account layout — refresh so it picks up the name we just saved.

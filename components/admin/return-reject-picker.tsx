@@ -7,7 +7,6 @@ import {
   type RejectReason,
 } from "@/lib/returns/reject-reasons";
 import { useModalLock } from "@/hooks/use-modal-lock";
-import { actionErrorMessage } from "@/lib/action-error";
 
 export interface ReturnRejectPickerProps {
   onReject: (payload: { reason: RejectReason; note?: string }) => Promise<void>;
@@ -44,7 +43,7 @@ export function ReturnRejectPicker({
       try {
         await onReject({ reason, note: note.trim() || undefined });
       } catch (err) {
-        setError(actionErrorMessage(err, "Couldn't reject"));
+        setError(err instanceof Error ? err.message : "Couldn't reject");
       }
     });
   }

@@ -3,7 +3,6 @@
 import { useState, useTransition } from "react";
 import { CheckCircle2, XCircle } from "lucide-react";
 import { formatINR } from "@/lib/utils";
-import { actionErrorMessage } from "@/lib/action-error";
 
 export interface ReturnQcPanelProps {
   refundAmount: number;
@@ -79,7 +78,7 @@ export function ReturnQcPanel({
           note: note.trim() || undefined,
         });
       } catch (err) {
-        setError(actionErrorMessage(err, "Couldn't submit QC"));
+        setError(err instanceof Error ? err.message : "Couldn't submit QC");
       }
     });
   }
