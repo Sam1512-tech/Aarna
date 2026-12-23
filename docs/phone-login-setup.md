@@ -12,8 +12,9 @@ until every step below is done and `PHONE_LOGIN_ENABLED=true` is set.
 | Header | **`AARNLB` — Active** (`AARNAA` and `AARNAL` weren't available, see step 1.3) |
 | Link in the SMS (CTA whitelisting) | **Done** — `https://aarnalabel.shopaarna.in/login` registered as CTA `Aarna Label Login` (ID `1714128822691325406`), Active. The site forwards that address to `https://shopaarna.in/login` (see "The link in the SMS" below) |
 | Content template `Aarna Login OTP 6` | **Active, approved 23 Dec 2026 17:36 IST** (applied 16:00 the same day, no remarks) — **Template ID `1777179802184463900`**, reference `11-2FJEBMXZZS6FZ`. The first five attempts were rejected, see step 1.5 |
-| MSG91: map entity + header, OTP template, Authkey | **not started** — next step. Everything it needs is above |
-| Vercel env vars, `customer_verified_phones` table, test on production, flag on | not started |
+| MSG91 (workspace `aarna9`): account verified, sender ID `AARNLB` mapped to the entity, OTP template `Aarna_Login_OTP` (**MSG91 template ID `6b2bbe9fd6c55aa37908f584`**, "Approved by MSG91"), Authkey `aarnawebsite` created (rule User, IP Security off) | **Done 23 Dec 2026** — see step 2. No SMS has been sent yet |
+| Vercel env vars | **not started** — the account holder pastes `MSG91_AUTH_KEY` (copy icon next to the key in MSG91 → Settings → Authkey); step 3 lists the rest |
+| `customer_verified_phones` table, merge of the code (#349, #350), test on production, flag on | not started |
 
 The wording of the DLT template **cannot be edited once approved** — a different
 sentence means a new template and a fresh approval. The wording in step 1.5 is the
@@ -206,28 +207,61 @@ how it turned out; no published rule says so.) Pieces, all of which have to stay
   *future* template is rejected for the page not showing the entity name, putting
   "Aarna Label" on the login page is the next thing to try.
 
-### 2. MSG91 account
-1. Sign up at msg91.com (Aarna Label's details), add credit (₹500 lasts a long time at
-   about ₹0.15–0.20 per delivered OTP).
-2. **Map the DLT entity to the header:** *SMS → Sender ID → Create Sender ID* —
-   Destination India, the approved header, and paste the **Entity / PE ID** into the
-   field labelled "DLT Template ID" (a misleading label — it wants the Entity ID,
-   not the Header ID and not the template ID).
-3. **Create the OTP template** in MSG91's OTP section. Paste the approved wording,
-   replacing the DLT placeholder with MSG91's `##OTP##` variable (the SendOTP API
-   requires that variable in the template):
+### 2. MSG91 account — **steps 1–4 done 23 Dec 2026** (control.msg91.com, workspace `aarna9`)
+
+1. **Account and verification.** The account exists (workspace `aarna9`; wallet
+   ₹50.00 on 23 Dec — a test balance, add credit before real use: ₹500 lasts a long
+   time at about ₹0.15–0.20 per delivered OTP). **The SMS section is locked until the
+   account is verified** — opening it shows "KYC or Manual verification needs to be
+   completed". *Manual verification* asks for company and personal documents (each
+   file under 1 MB; types offered: driving licence/passport, trade licence/business
+   registration, NOC/declaration); an *e-KYC* route is offered too. It was completed
+   on 23 Dec and SMS then opened. The OTP section's template page opens without it,
+   but the sender ID mapping below needs it.
+2. **Map the DLT entity to the header — done.** *SMS → Sender Id → Create Sender ID*:
+   Destination Country **India**, Sender ID (Header) **`AARNLB`**, and **DLT Entity/PE
+   ID `1701179709056925552`** (the Entity ID — not the header and not the template ID).
+   Ticking *I confirm that my PE-TM has been registered on the DLT portal* opens a
+   "PE-TM Confirmation" question; answer **PE-TM Done on DLT** or the tick doesn't
+   stay. (Check the chain really is Active first: SmartPing → PE-TM Chain →
+   Registered.) Result: "Sender id saved!", status **Added**.
+3. **Create the OTP template — done.** *OTP → SendOTP → Templates → Add Template*:
+   Template Name `Aarna Login OTP` (MSG91 stores it as `Aarna_Login_OTP`), sender
+   `AARNLB`, **DLT Template ID `1777179802184463900`**, language English, and the
+   approved wording with MSG91's `##OTP##` variable in place of the code (the SendOTP
+   API requires that variable in the template):
 
    ```
    Your Aarna Label login code is ##OTP##. It is valid for 10 minutes. Do not share it with anyone. Login at https://aarnalabel.shopaarna.in/login - Aarna Label
    ```
 
    Everything except `##OTP##` must match the DLT text character for character — a
-   difference is what makes carriers drop the SMS. Enter the DLT **Template ID** and
-   the approved header, save, and if it shows Pending refresh until approved, then
-   mark it as the default / active version. Copy the resulting **template ID**.
-4. Create (or copy) the account's **Authkey** in the MSG91 dashboard. New Authkeys
-   have **IP whitelisting on** by default; Vercel's servers have no fixed IP, so
-   turn it **off** for this key or every send will be refused.
+   difference is what makes carriers drop the SMS (the text in MSG91's box was checked
+   against the wording above and matched exactly). The form also
+   lists "Message Variables" (OTP → OTP); **leave it alone, and don't turn on any link
+   shortening** — it would rewrite the login link the template is approved for.
+   Result: "Otp template created successfully", shown as **Approved by MSG91**, with
+   **MSG91 template ID `6b2bbe9fd6c55aa37908f584`** — that is the value for
+   `MSG91_OTP_TEMPLATE_ID`. The row has a *Test DLT* button; it sends a real SMS, so
+   it was not used.
+4. **Authkey — done.** *Settings → Authkey* (the page first asks you to verify a
+   mobile number by SMS code; that is the account holder's to do). It was empty;
+   **`aarnawebsite`** was created on 23 Dec: rule **User** (the narrowest of Owner /
+   Admin / User — a guess that it is allowed to send OTPs, see below), status active.
+   Notes:
+   - A key name may only contain letters and digits (no hyphens or spaces).
+   - **IP Security is on by default and then demands at least one whitelisted IP.
+     Vercel's servers have no fixed IP, so it was switched OFF for this key** (MSG91
+     asks you to confirm: "System will accept request from any IP"). That means
+     anyone who obtains the key can send SMS from the account's balance: keep it only
+     in Vercel's environment variables (and gitignored `.env.local` if needed), never
+     in the repo or chat. The account-wide *Enable Additional Security* switch
+     (company whitelist) was already off and was left alone.
+   - The page shows only a masked key with a copy icon; the full value is copied from
+     there and pasted into Vercel as `MSG91_AUTH_KEY` by the account holder.
+   - **If the first test send is refused as unauthorised**, the likely cause is the
+     User rule lacking permission: create a second key with the **Admin** rule (same
+     settings), swap it into Vercel, and delete the first.
 
 Sources: MSG91 help — *DLT Process*, *Entity Registration on DLT Platform*,
 *PE-TM Chain Binding on DLT*, *Suffix in SMS Sender Id*, *Get Approval for your SMS
@@ -239,8 +273,8 @@ fees change — if something here disagrees with the portal, trust the portal.
 
 | Variable | Value |
 |---|---|
-| `MSG91_AUTH_KEY` | the Authkey from step 2.4 |
-| `MSG91_OTP_TEMPLATE_ID` | the template ID from step 2.3 |
+| `MSG91_AUTH_KEY` | the Authkey `aarnawebsite` from step 2.4 (copy icon in MSG91 → Settings → Authkey). **Secret** — paste it straight into Vercel; never into the repo or chat |
+| `MSG91_OTP_TEMPLATE_ID` | `6b2bbe9fd6c55aa37908f584` (from step 2.3; MSG91's own ID, not the DLT one) |
 | `PHONE_OTP_SECRET` | any new random string, ≥ 32 chars — `openssl rand -hex 32`. Don't reuse another secret. |
 | `SUPABASE_SERVICE_ROLE_KEY` | Supabase → Project Settings → API → `service_role` (**secret** — also in `.env.local`). **Check it exists in Vercel Production** — nothing else in the app used it before this feature. |
 | `PHONE_LOGIN_ENABLED` | leave **unset** until the test in step 5 passes, then set to `true` |
@@ -333,7 +367,7 @@ page disappear; nothing else is affected.
 | Symptom | Likely cause |
 |---|---|
 | Button/page not showing | `PHONE_LOGIN_ENABLED` isn't exactly `true`, or a variable above is missing/empty, or `PHONE_OTP_SECRET` is under 32 chars. |
-| "We couldn't send the code right now" | MSG91 refused it — check the Vercel logs for `[phone-login] SMS send failed` (the reason MSG91 gave is logged, never the code). Usual causes: wrong `MSG91_OTP_TEMPLATE_ID`, template not mapped to the DLT template, no credit, sender header not linked. |
+| "We couldn't send the code right now" | MSG91 refused it — check the Vercel logs for `[phone-login] SMS send failed` (the reason MSG91 gave is logged, never the code). Usual causes: wrong `MSG91_OTP_TEMPLATE_ID`, template not mapped to the DLT template, no credit, sender header not linked, or the Authkey's rule (`User`) not being allowed to send — see the fallback at the end of step 2.4. |
 | Customer says the SMS never arrived | MSG91 accepted it but the carrier dropped it — almost always a DLT template/wording mismatch. MSG91 dashboard → *OTP logs* shows delivery status. |
 | Customer says phone sign-in "stopped working" for a number that used to | Someone else verified that number under their own profile since (it moves to the latest proof). They can sign in with email / Google, or verify the number again under Your profile. |
 | "linked to more than one account" | The number is on two different customers (shared family number). By design it won't pick one — use email or Google. |
