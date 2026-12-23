@@ -2,6 +2,7 @@
 
 import Image from "next/image";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 import { Truck, Package, FileDown, Mail, RefreshCw, Banknote } from "lucide-react";
 import { StatusPill } from "@/components/admin/admin-primitives";
@@ -16,6 +17,8 @@ import {
 import { formatINR } from "@/lib/utils";
 import { actionErrorMessage } from "@/lib/action-error";
 import { optimizedImageUrl } from "@/lib/media";
+import { isCalledOff, refundNote } from "@/lib/orders/called-off";
+import { whyNoNewShipment, whyNotAttachable } from "@/lib/orders/shipping-rules";
 
 type FulfillmentStatus =
   | "pending"
@@ -106,7 +109,16 @@ function toneForFulfillment(s: FulfillmentStatus) {
 }
 
 export function OrderDetailView({ order: initial }: { order: Order }) {
+  const router = useRouter();
   const [order, setOrder] = useState(initial);
+  // Every refresh of the page brings a new `initial`. Take it over, so what's
+  // shown is always the saved order. Done while rendering, same as
+  // ReturnStatusSelect.
+  const [prevInitial, setPrevInitial] = useState(initial);
+  if (initial !== prevInitial) {
+    setPrevInitial(initial);
+    setOrder(initial);
+  }
   // "PENDING" is an internal sentinel (createDelhiveryShipment's in-flight
   // claim), never a real AWB to show/resubmit — start the input blank for
   // that case rather than literally pre-filling the word "PENDING".
@@ -133,6 +145,7 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
     area: "shipment" | "page";
   } | null>(null);
   const [pending, startTransition] = useTransition();
+  const [confirmingCancel, setConfirmingCancel] = useState(false);
 
   const hasRealAwb = !!order.awbNumber && order.awbNumber !== "PENDING";
   // A manually-recorded shipment (order.ship_manually — e.g. handed to
@@ -146,29 +159,13 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
 
   const shipping = order.shippingAddress as Address | null;
 
-  // Mirrors createDelhiveryShipment's own server-side gate exactly — a COD
-  // order has to ship BEFORE cash can ever be collected, so cod_pending is
-  // its normal shippable state, same role "paid" plays for prepaid.
-  const orderIsPayable =
-    order.paymentStatus === "paid" ||
-    (order.paymentMethod === "cod" && order.paymentStatus === "cod_pending");
+  // The same rules the server actions enforce (lib/orders/shipping-rules.ts).
+  const shipmentReason = whyNoNewShipment(order);
+  const canCreateShipment = shipmentReason === null;
+  const canAttachAwb = whyNotAttachable(order) === null;
 
-  const canCreateShipment =
-    orderIsPayable &&
-    !order.awbNumber &&
-    (order.fulfillmentStatus === "processing" ||
-      order.fulfillmentStatus === "pending");
-
-  const shipmentReason = !order.awbNumber
-    ? !orderIsPayable
-      ? "Order is not paid yet"
-      : order.fulfillmentStatus !== "processing" &&
-          order.fulfillmentStatus !== "pending"
-        ? `Order is ${order.fulfillmentStatus.replace(/_/g, " ")}`
-        : null
-    : order.awbNumber === "PENDING"
-      ? "Shipment creation is already in progress for this order"
-      : `Already has AWB ${order.awbNumber}`;
+  const calledOff = isCalledOff(order.fulfillmentStatus);
+  const refund = refundNote(order);
 
   function announce(
     msg: string,
@@ -178,19 +175,37 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
     setMessage({ text: msg, isError, area });
   }
 
+  // An action is usually refused because the order changed since this page
+  // loaded, so load it again along with saying why.
+  function announceError(err: unknown, fallback: string, area: "shipment" | "page" = "page") {
+    announce(actionErrorMessage(err, fallback), true, area);
+    router.refresh();
+  }
+
   function handleStatusChange(next: FulfillmentStatus) {
     if (next === order.fulfillmentStatus) return;
+    // Cancelling can't be undone, and the customer's money needs a decision.
+    if (next === "cancelled") {
+      setConfirmingCancel(true);
+      return;
+    }
+    saveStatus(next);
+  }
+
+  function saveStatus(next: FulfillmentStatus) {
     startTransition(async () => {
       try {
         const updated = await updateOrderFulfillmentStatus(order.id, next);
-        setOrder((o) => ({ ...o, fulfillmentStatus: updated.fulfillmentStatus }));
+        setOrder((o) => ({
+          ...o,
+          fulfillmentStatus: updated.fulfillmentStatus,
+          paymentStatus: updated.paymentStatus,
+        }));
         announce(`Status set to ${next.replace(/_/g, " ")}.`);
       } catch (err) {
-        announce(
-          actionErrorMessage(err, "Couldn't update status"),
-          true,
-        );
+        announceError(err, "Couldn't update status");
       }
+      setConfirmingCancel(false);
     });
   }
 
@@ -219,7 +234,7 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
           "shipment",
         );
       } catch (err) {
-        announce(actionErrorMessage(err, "Couldn't attach AWB"), true, "shipment");
+        announceError(err, "Couldn't attach AWB", "shipment");
       }
     });
   }
@@ -243,13 +258,23 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
           "shipment",
         );
       } catch (err) {
-        announce(
-          actionErrorMessage(err, "Couldn't create shipment"),
-          true,
-          "shipment",
-        );
+        announceError(err, "Couldn't create shipment", "shipment");
       }
     });
+  }
+
+  // ShipOrderManuallyTrigger shows its own errors; once recorded, the form goes
+  // away with the rest of the "not shipped yet" controls.
+  function handleManualShipmentRecorded(updated: {
+    awbNumber: string | null;
+    fulfillmentStatus: FulfillmentStatus;
+  }) {
+    setOrder((o) => ({
+      ...o,
+      awbNumber: updated.awbNumber,
+      fulfillmentStatus: updated.fulfillmentStatus,
+    }));
+    announce("Shipment recorded — order moved to shipped.", false, "shipment");
   }
 
   // Almost always redundant by the time an admin sees this button —
@@ -270,7 +295,7 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
         setOrder((o) => ({ ...o, paymentStatus: "paid" }));
         announce("Cash collection confirmed — order marked paid.");
       } catch (err) {
-        announce(actionErrorMessage(err, "Couldn't confirm cash collection"), true);
+        announceError(err, "Couldn't confirm cash collection");
       }
     });
   }
@@ -281,7 +306,7 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
         await resendOrderConfirmationEmail(order.id);
         announce(`Confirmation email resent to ${order.email}.`);
       } catch (err) {
-        announce(actionErrorMessage(err, "Couldn't resend confirmation email"), true);
+        announceError(err, "Couldn't resend confirmation email");
       }
     });
   }
@@ -291,13 +316,26 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
   // to wait behind), so it's eligible for a resend the same as
   // paid/partially_refunded.
   const canResendConfirmation =
-    (orderIsPayable || order.paymentStatus === "partially_refunded") &&
+    (order.paymentStatus === "paid" ||
+      order.paymentStatus === "partially_refunded" ||
+      (order.paymentMethod === "cod" && order.paymentStatus === "cod_pending")) &&
+    !calledOff &&
     Boolean(order.invoiceNumber);
 
   return (
     <div className="mt-6 grid gap-6 lg:grid-cols-[1.55fr_0.9fr]">
       {/* Items + address column */}
       <div className="space-y-6">
+        {calledOff && refund.due ? (
+          <Card>
+            <div className="flex flex-wrap items-center gap-3">
+              <StatusPill label="refund due" tone="bad" />
+              <p className="text-sm text-charcoal/80">
+                {refund.text} This note goes away once the refund is done.
+              </p>
+            </div>
+          </Card>
+        ) : null}
         {order.isFourthOrder ? (
           <Card>
             <div className="flex flex-wrap items-center gap-3">
@@ -464,6 +502,42 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
                 : "Only shows moves that are actually valid from here."}
             </p>
           </label>
+          {confirmingCancel &&
+          FORWARD_TRANSITIONS[order.fulfillmentStatus].includes("cancelled") ? (
+            <div className="mt-3 rounded-xl border border-cocoa/16 bg-cream px-4 py-4">
+              <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-charcoal/55">
+                Cancel this order
+              </p>
+              <p className="mt-1 text-xs leading-5 text-charcoal/60">
+                The pieces held for it go back on sale. The customer isn&apos;t
+                told automatically, and this can&apos;t be undone.
+              </p>
+              <p
+                className={`mt-2 text-xs leading-5 ${refund.due ? "text-burnt-red" : "text-charcoal/60"}`}
+              >
+                {refund.due ? "Cancelling doesn't refund the customer. " : ""}
+                {refund.text}
+              </p>
+              <div className="mt-3 flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => saveStatus("cancelled")}
+                  disabled={pending}
+                  className="inline-flex items-center gap-2 rounded-2xl bg-cocoa px-5 py-2.5 text-[11px] font-medium uppercase tracking-[0.24em] text-cream shadow-[0_18px_40px_rgba(43,38,35,0.14)] transition duration-500 hover:bg-cocoa/90 disabled:opacity-50"
+                >
+                  {pending ? "Cancelling…" : "Cancel order"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmingCancel(false)}
+                  disabled={pending}
+                  className="text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/55 hover:text-cocoa disabled:opacity-50"
+                >
+                  Keep order
+                </button>
+              </div>
+            </div>
+          ) : null}
         </Card>
 
         <Card>
@@ -493,85 +567,95 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
             </p>
           )}
 
-          <div className="mt-5 border-t border-cocoa/10 pt-4">
-            {hasRealAwb && !replacingAwb ? (
-              <>
-                <span className="block text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/55">
-                  {isManualAwb ? "shipped via" : "awb number"}
-                </span>
-                <p className="mt-1.5 rounded-xl border border-cocoa/20 bg-cocoa/5 px-4 py-2.5 text-sm text-charcoal">
-                  {awbDisplay}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAwbInput("");
-                    setReplacingAwb(true);
-                  }}
-                  className="soft-link mt-2 text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/55"
-                >
-                  Replace shipment…
-                </button>
-                <p className="mt-1 text-xs text-charcoal/50">
-                  {isManualAwb
-                    ? "A shipment is already recorded. Only replace it to correct a mistake."
-                    : "A shipment is already attached. Only replace it to correct a mistake — this doesn't cancel any real shipment already booked with Delhivery under the old AWB."}
-                </p>
-              </>
-            ) : (
-              <label className="block">
-                <span className="block text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/55">
-                  {replacingAwb ? "new awb number" : "awb number"}
-                </span>
-                {replacingAwb ? (
-                  <p className="mt-1 text-xs text-burnt-red">
-                    Replacing the existing {isManualAwb ? "record" : "AWB"} (
-                    {awbDisplay}) — updates Aarna&apos;s record only.
+          {hasRealAwb || canAttachAwb ? (
+            <div className="mt-5 border-t border-cocoa/10 pt-4">
+              {hasRealAwb && !(replacingAwb && canAttachAwb) ? (
+                <>
+                  <span className="block text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/55">
+                    {isManualAwb ? "shipped via" : "awb number"}
+                  </span>
+                  <p className="mt-1.5 rounded-xl border border-cocoa/20 bg-cocoa/5 px-4 py-2.5 text-sm text-charcoal">
+                    {awbDisplay}
                   </p>
-                ) : null}
-                <div className="mt-1.5 grid grid-cols-[1fr_auto] gap-2">
-                  <input
-                    value={awbInput}
-                    onChange={(e) => setAwbInput(e.target.value)}
-                    placeholder="Paste AWB from Delhivery"
-                    className="rounded-xl border border-cocoa/20 bg-cream px-4 py-2.5 text-sm text-charcoal outline-none transition duration-500 focus:border-cocoa"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => handleAttachAwb(replacingAwb)}
-                    disabled={
-                      pending ||
-                      awbInput.trim().length === 0 ||
-                      (!replacingAwb && awbInput.trim() === order.awbNumber)
-                    }
-                    className="rounded-full border border-cocoa/22 bg-cream px-4 text-[11px] font-medium uppercase tracking-[0.18em] text-cocoa transition duration-500 hover:border-cocoa disabled:opacity-50"
-                  >
-                    {replacingAwb ? "replace" : "attach"}
-                  </button>
-                </div>
-                {replacingAwb ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setReplacingAwb(false);
-                      setAwbInput("");
-                    }}
-                    className="mt-2 text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/45 transition duration-500 hover:text-charcoal/70"
-                  >
-                    cancel
-                  </button>
-                ) : (
-                  <>
+                  {canAttachAwb ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAwbInput("");
+                          setReplacingAwb(true);
+                        }}
+                        className="soft-link mt-2 text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/55"
+                      >
+                        Replace shipment…
+                      </button>
+                      <p className="mt-1 text-xs text-charcoal/50">
+                        {isManualAwb
+                          ? "A shipment is already recorded. Only replace it to correct a mistake."
+                          : "A shipment is already attached. Only replace it to correct a mistake — this doesn't cancel any real shipment already booked with Delhivery under the old AWB."}
+                      </p>
+                    </>
+                  ) : null}
+                </>
+              ) : canAttachAwb ? (
+                <label className="block">
+                  <span className="block text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/55">
+                    {replacingAwb ? "new awb number" : "awb number"}
+                  </span>
+                  {replacingAwb ? (
+                    <p className="mt-1 text-xs text-burnt-red">
+                      Replacing the existing {isManualAwb ? "record" : "AWB"} (
+                      {awbDisplay}) — updates Aarna&apos;s record only.
+                    </p>
+                  ) : null}
+                  <div className="mt-1.5 grid grid-cols-[1fr_auto] gap-2">
+                    <input
+                      value={awbInput}
+                      onChange={(e) => setAwbInput(e.target.value)}
+                      placeholder="Paste AWB from Delhivery"
+                      className="rounded-xl border border-cocoa/20 bg-cream px-4 py-2.5 text-sm text-charcoal outline-none transition duration-500 focus:border-cocoa"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleAttachAwb(replacingAwb)}
+                      disabled={
+                        pending ||
+                        awbInput.trim().length === 0 ||
+                        (!replacingAwb && awbInput.trim() === order.awbNumber)
+                      }
+                      className="rounded-full border border-cocoa/22 bg-cream px-4 text-[11px] font-medium uppercase tracking-[0.18em] text-cocoa transition duration-500 hover:border-cocoa disabled:opacity-50"
+                    >
+                      {replacingAwb ? "replace" : "attach"}
+                    </button>
+                  </div>
+                  {replacingAwb ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReplacingAwb(false);
+                        setAwbInput("");
+                      }}
+                      className="mt-2 text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/45 transition duration-500 hover:text-charcoal/70"
+                    >
+                      cancel
+                    </button>
+                  ) : (
                     <p className="mt-1 text-xs text-charcoal/50">
                       Use this when the shipment was created manually.
                       Auto-advances to shipped when currently processing.
                     </p>
-                    <ShipOrderManuallyTrigger orderId={order.id} />
-                  </>
-                )}
-              </label>
-            )}
-          </div>
+                  )}
+                </label>
+              ) : null}
+              {canCreateShipment ? (
+                <ShipOrderManuallyTrigger
+                  orderId={order.id}
+                  onRecorded={handleManualShipmentRecorded}
+                  onRefused={() => router.refresh()}
+                />
+              ) : null}
+            </div>
+          ) : null}
         </Card>
 
         {order.paymentMethod === "cod" ? (
@@ -589,9 +673,11 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
             <p className="mt-2 text-xs text-charcoal/55">
               {order.paymentStatus === "paid"
                 ? "Already confirmed — cash collection is marked paid."
-                : order.fulfillmentStatus !== "delivered"
-                  ? "Confirms automatically once Delhivery reports this order delivered — needs delivered status first."
-                  : "Delivered, but cash collection hasn't auto-confirmed yet. Use this to confirm it by hand."}
+                : calledOff
+                  ? refund.text
+                  : order.fulfillmentStatus !== "delivered"
+                    ? "Confirms automatically once Delhivery reports this order delivered — needs delivered status first."
+                    : "Delivered, but cash collection hasn't auto-confirmed yet. Use this to confirm it by hand."}
             </p>
           </Card>
         ) : null}

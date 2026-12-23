@@ -3,6 +3,7 @@ import { AdminEmpty, AdminPageHeader } from "@/components/admin/admin-primitives
 import { AutoSubmitForm } from "@/components/admin/auto-submit-form";
 import { Pagination } from "@/components/admin/pagination";
 import { getAdminOrders } from "@/lib/actions/admin/orders";
+import { buildPaginationHref } from "@/lib/admin/pagination";
 import { OrdersTable } from "./orders-table";
 
 export const metadata: Metadata = { title: "Admin · orders" };
@@ -54,9 +55,13 @@ export default async function AdminOrdersPage({
     search,
     page,
     pageSize: 30,
-  }).catch(() => ({ items: [], total: 0, page: 1, pageSize: 30 }));
+  }).catch((err) => {
+    console.error("[admin orders] list failed:", err);
+    return null;
+  });
 
-  const totalPages = Math.max(1, Math.ceil(result.total / result.pageSize));
+  const totalPages = result ? Math.max(1, Math.ceil(result.total / result.pageSize)) : 1;
+  const filterParams = { payment: paymentStatus, fulfillment: fulfillmentStatus, search };
 
   return (
     <div>
@@ -121,7 +126,16 @@ export default async function AdminOrdersPage({
       </AutoSubmitForm>
 
       <div className="mt-6">
-        {result.items.length === 0 ? (
+        {result === null ? (
+          <AdminEmpty
+            title="Couldn't load orders"
+            description="Something went wrong reading the order list. No orders are lost."
+            cta={{
+              href: buildPaginationHref("/studio/orders", page, filterParams),
+              label: "Try again",
+            }}
+          />
+        ) : result.items.length === 0 ? (
           <AdminEmpty
             title="No orders match"
             description="Try widening the filters or clearing the search."
@@ -132,10 +146,10 @@ export default async function AdminOrdersPage({
       </div>
 
       <Pagination
-        page={result.page}
+        page={result?.page ?? page}
         totalPages={totalPages}
         basePath="/studio/orders"
-        params={{ payment: paymentStatus, fulfillment: fulfillmentStatus, search }}
+        params={filterParams}
       />
     </div>
   );

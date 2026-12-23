@@ -40,18 +40,37 @@ function fmtDate(d: Date | string | null) {
     day: "numeric",
     month: "short",
     year: "numeric",
+    timeZone: "Asia/Kolkata",
   });
 }
 
 export default async function AccountOrdersPage() {
   const [orders, reviewableItems, existingReturns] = await Promise.all([
-    getMyOrders().catch(() => []),
+    getMyOrders().catch((err) => {
+      console.error("[account orders] load failed:", err);
+      return null;
+    }),
     getReviewableItems().catch(() => []),
     getMyReturns().catch(() => []),
   ]);
 
+  if (orders === null) {
+    return (
+      <OrdersMessage
+        title="Your orders didn't load"
+        text="Something went wrong on our side. Your orders are safe — please try again."
+        action={{ href: "/account/orders", label: "Try again" }}
+      />
+    );
+  }
   if (orders.length === 0) {
-    return <OrdersEmpty />;
+    return (
+      <OrdersMessage
+        title="No orders yet"
+        text="Pieces you order will live here — with tracking, invoices, and returns."
+        action={{ href: "/shop", label: "Enter the wardrobe" }}
+      />
+    );
   }
 
   const reviewableByItemId = new Map(
@@ -256,23 +275,32 @@ function StatusPill({
   );
 }
 
-function OrdersEmpty() {
+/** Shown in place of the list: no orders yet, or they couldn't be loaded. */
+function OrdersMessage({
+  title,
+  text,
+  action,
+}: {
+  title: string;
+  text: string;
+  action: { href: string; label: string };
+}) {
   return (
     <div className="flex flex-col items-center px-4 py-14 text-center">
       <span className="inline-flex h-16 w-16 items-center justify-center rounded-full border border-cocoa/20 text-cocoa">
         <PackageOpen className="h-6 w-6" aria-hidden="true" />
       </span>
       <h2 className="mt-6 font-display text-[32px] leading-[1.1] text-maroon md:text-4xl">
-        No orders yet
+        {title}
       </h2>
       <p className="mt-3 max-w-sm text-sm leading-7 text-charcoal/60">
-        Pieces you order will live here — with tracking, invoices, and returns.
+        {text}
       </p>
       <Link
-        href="/shop"
+        href={action.href}
         className="mt-7 inline-flex items-center gap-2 border border-cocoa/24 bg-cream px-7 py-3 text-[11px] font-bold uppercase tracking-[0.24em] text-cocoa shadow-[0_14px_34px_rgba(140,106,90,0.14)] transition duration-1000 hover:bg-cocoa/12"
       >
-        Enter the wardrobe
+        {action.label}
         <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
       </Link>
     </div>

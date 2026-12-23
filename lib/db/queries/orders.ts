@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, lt, ne, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, lt, ne, notLike, sql, type SQL } from "drizzle-orm";
 import { after } from "next/server";
 import { db, schema } from "@/lib/db";
 import type { GstLineResult, GstRateBreakdown, InvoiceData } from "@/lib/invoice/generate";
@@ -10,10 +10,12 @@ import {
   isInterStateOrder,
 } from "@/lib/invoice/generate";
 import { applyStockMovement } from "@/lib/db/queries/inventory";
+import { MANUAL_SHIPMENT_LIKE } from "@/lib/returns/manual-shipment";
 import { orderRefundStatus, returnShippingFeeKept } from "@/lib/returns/shipping-fee";
 import { fetchRazorpayOrderStatus } from "@/lib/razorpay";
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
 import { mapDelhiveryStatus, trackShipment } from "@/lib/delhivery";
+import { refundNote } from "@/lib/orders/called-off";
 import { canTransitionFulfillment } from "@/lib/orders/fulfillment-transitions";
 import { notifyWhatsApp, firstNameFromAddress } from "@/lib/whatsapp/notify";
 import { notifyIfFourthOrder } from "@/lib/loyalty/notify";
@@ -1430,59 +1432,89 @@ export async function applyDelhiveryStatus(
   const next = mapDelhiveryStatus(statusLabel, statusType);
   if (!next) return { matched: false, applied: false, newlyDelivered: false };
 
-  const [order] = await db
-    .select()
-    .from(orders)
-    .where(eq(orders.awbNumber, awb))
-    .limit(1);
-  if (!order) return { matched: false, applied: false, newlyDelivered: false };
+  const { found, changes } = await db.transaction(async (tx) => {
+    // Locked before deciding anything: the webhook, the sync cron and an admin
+    // can all move the same order at once. Each waits its turn and decides from
+    // what the one before it left, so a delivery is announced once and an older
+    // scan can't overwrite it. An AWB belongs to one order (attachAwbNumber
+    // refuses a second), but an older duplicate must not leave one of them stuck.
+    const found = await tx
+      .select()
+      .from(orders)
+      .where(eq(orders.awbNumber, awb))
+      .orderBy(orders.id)
+      .for("update");
 
-  if (!canTransitionFulfillment(order.fulfillmentStatus, next)) {
-    return { matched: true, applied: false, newlyDelivered: false, orderNumber: order.orderNumber };
-  }
+    const changes: DeliveryChange[] = [];
+    for (const order of found) {
+      if (!canTransitionFulfillment(order.fulfillmentStatus, next)) continue;
+      const isNew = order.fulfillmentStatus !== next;
 
-  const newlyDelivered = next === "delivered" && order.fulfillmentStatus !== "delivered";
-  const newlyReturned = next === "returned" && order.fulfillmentStatus !== "returned";
-
-  // Whether THIS call is the one that flips a COD order's cash-collected
-  // status — a courier "Delivered" scan is our proxy for "cash was
-  // collected" (see lib/checkout/cod.ts's design notes), the same way a
-  // Razorpay capture is trusted as "paid" without waiting for bank
-  // settlement. Computed from a guarded conditional UPDATE inside the same
-  // transaction as the fulfillment write below, not from the `order`
-  // snapshot read above — that snapshot can be stale under concurrency
-  // (the real-time webhook and the 5-minute sync cron can both observe the
-  // same delivery near-simultaneously), and a stale-snapshot decision here
-  // is exactly the class of bug markOrderPaid's own comment warns about:
-  // it would risk both calls believing they need to run the paid-order side
-  // effects (coupon usage) and double-counting a redemption.
-  let codJustCollected = false;
-
-  await db.transaction(async (tx) => {
-    await tx
-      .update(orders)
-      .set({
-        fulfillmentStatus: next,
-        updatedAt: new Date(),
-        // coalesce, not an unconditional set — Delhivery can push "delivered"
-        // more than once (retries), and a repeat push must not push the
-        // return window's start date forward.
-        ...(next === "delivered"
-          ? { deliveredAt: sql`coalesce(${orders.deliveredAt}, now())` }
-          : {}),
-      })
-      .where(eq(orders.awbNumber, awb));
-
-    if (newlyDelivered && order.paymentMethod === "cod") {
-      const flipped = await tx
+      await tx
         .update(orders)
-        .set({ paymentStatus: "paid" })
-        .where(and(eq(orders.awbNumber, awb), eq(orders.paymentStatus, "cod_pending")))
-        .returning({ id: orders.id });
-      codJustCollected = flipped.length > 0;
+        .set({
+          fulfillmentStatus: next,
+          updatedAt: new Date(),
+          // coalesce, not an unconditional set — Delhivery can push "delivered"
+          // more than once (retries), and a repeat push must not push the
+          // return window's start date forward.
+          ...(next === "delivered"
+            ? { deliveredAt: sql`coalesce(${orders.deliveredAt}, now())` }
+            : {}),
+        })
+        .where(eq(orders.id, order.id));
+
+      // Whether THIS call is the one that flips a COD order's cash-collected
+      // status — a courier "Delivered" scan is our proxy for "cash was
+      // collected" (see lib/checkout/cod.ts's design notes), the same way a
+      // Razorpay capture is trusted as "paid" without waiting for bank
+      // settlement. The paid-order side effects (coupon usage) hang on it, so
+      // it comes from the row this UPDATE really changed.
+      let codJustCollected = false;
+      if (isNew && next === "delivered" && order.paymentMethod === "cod") {
+        const flipped = await tx
+          .update(orders)
+          .set({ paymentStatus: "paid" })
+          .where(and(eq(orders.id, order.id), eq(orders.paymentStatus, "cod_pending")))
+          .returning({ id: orders.id });
+        codJustCollected = flipped.length > 0;
+      }
+
+      changes.push({
+        order,
+        newlyDelivered: isNew && next === "delivered",
+        newlyReturned: isNew && next === "returned",
+        codJustCollected,
+      });
     }
+    return { found, changes };
   });
 
+  if (found.length === 0) return { matched: false, applied: false, newlyDelivered: false };
+
+  for (const change of changes) announceDeliveryChange(change, awb);
+
+  return {
+    matched: true,
+    applied: changes.length > 0,
+    newlyDelivered: changes.some((c) => c.newlyDelivered),
+    orderNumber: found[0].orderNumber,
+  };
+}
+
+interface DeliveryChange {
+  /** The order as it was just before this change. */
+  order: OrderRow;
+  newlyDelivered: boolean;
+  newlyReturned: boolean;
+  codJustCollected: boolean;
+}
+
+/** The messages and coupon counting that follow a delivery status change. */
+function announceDeliveryChange(
+  { order, newlyDelivered, newlyReturned, codJustCollected }: DeliveryChange,
+  awb: string,
+): void {
   if (newlyDelivered) {
     after(() =>
       notifyWhatsApp({
@@ -1564,14 +1596,12 @@ export async function applyDelhiveryStatus(
     after(() =>
       alertAdminSuspiciousActivity({
         event: "Shipment returned to origin — needs inspection before restocking",
-        detail: `Order ${order.orderNumber} (AWB ${awb}) was returned to origin by Delhivery. Stock was NOT automatically restocked — inspect the parcel for transit damage or tampering first, then add it back via /studio/inventory if it's sellable.`,
+        detail: `Order ${order.orderNumber} (AWB ${awb}) was returned to origin by Delhivery. Stock was NOT automatically restocked — inspect the parcel for transit damage or tampering first, then add it back via /studio/inventory if it's sellable. ${refundNote(order).text}`,
       }).catch((err) => {
         console.error("[delhivery status sync] RTO alert failed:", awb, err);
       }),
     );
   }
-
-  return { matched: true, applied: true, newlyDelivered, orderNumber: order.orderNumber };
 }
 
 /**
@@ -1608,13 +1638,12 @@ export async function syncInFlightShipmentStatuses(): Promise<{
       and(
         inArray(orders.fulfillmentStatus, ["shipped", "out_for_delivery"]),
         isNotNull(orders.awbNumber),
-        // A manually-recorded shipment (markOrderShippedManually — e.g.
-        // handed to Porter, or hand-delivered) has no real Delhivery
-        // waybill to poll. Without this, every one of those would sit
-        // "shipped" forever and this loop would call trackShipment() on a
-        // fake AWB every 5 minutes indefinitely, erroring every single
-        // time — Delhivery will never recognize it.
-        sql`${orders.awbNumber} NOT LIKE 'MANUAL:%'`,
+        // Neither of these is a waybill, so Delhivery has nothing to say about
+        // them: a shipment sent some other way (markOrderShippedManually), and
+        // the claim left on an order whose AWB wasn't saved
+        // (createDelhiveryShipment).
+        notLike(orders.awbNumber, MANUAL_SHIPMENT_LIKE),
+        ne(orders.awbNumber, "PENDING"),
       ),
     );
 

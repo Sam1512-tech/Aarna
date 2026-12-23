@@ -40,9 +40,13 @@ export async function alertAdminSuspiciousActivity(context: {
     }
 
     const recipients = await db.select({ email: admins.email }).from(admins);
-    if (recipients.length === 0) return;
+    if (recipients.length === 0) {
+      console.error("[alert-admin] no admins to email — alert not sent:", context.event);
+      return;
+    }
 
-    await resend.emails.send({
+    // Resend reports a refused send in `error`; it doesn't throw.
+    const { error } = await resend.emails.send({
       from: process.env.RESEND_FROM_ADDRESS ?? "Aarna <hello@shopaarna.in>",
       to: recipients.map((r) => r.email),
       subject: `[Aarna security] ${context.event}`,
@@ -52,6 +56,7 @@ export async function alertAdminSuspiciousActivity(context: {
         <p style="color:#888;font-size:12px;">Automated security alert from shopaarna.in.</p>
       `,
     });
+    if (error) console.error("[alert-admin] alert not sent:", context.event, error);
   } catch (err) {
     console.error("[alert-admin] failed to send alert:", err);
   }
@@ -87,14 +92,17 @@ export async function emailAdmins(message: {
       message.to && message.to.length > 0
         ? message.to
         : (await db.select({ email: admins.email }).from(admins)).map((r) => r.email);
-    if (recipientEmails.length === 0) return;
+    if (recipientEmails.length === 0) {
+      console.error("[alert-admin] no admins to email — admin email not sent:", message.subject);
+      return;
+    }
 
     const paragraphs = message.lines.map((l) => `<p>${escapeHtml(l)}</p>`).join("");
     const link = message.link
       ? `<p><a href="${escapeHtml(message.link.href)}">${escapeHtml(message.link.label)}</a></p>`
       : "";
 
-    await resend.emails.send({
+    const { error } = await resend.emails.send({
       from: process.env.RESEND_FROM_ADDRESS ?? "Aarna <hello@shopaarna.in>",
       to: recipientEmails,
       subject: message.subject,
@@ -105,6 +113,7 @@ export async function emailAdmins(message: {
         <p style="color:#888;font-size:12px;">Automated message from shopaarna.in.</p>
       `,
     });
+    if (error) console.error("[alert-admin] admin email not sent:", message.subject, error);
   } catch (err) {
     console.error("[alert-admin] failed to send admin email:", err);
   }
