@@ -44,6 +44,9 @@ interface PlpViewProps {
   categories: PlpCategory[];
   /** When set, the matching sidebar category is highlighted */
   activeCategorySlug?: string | null;
+  /** What the order is called when no sort is picked. Collections come in the
+   *  order the admin arranged, so "Newest" would be wrong there. */
+  defaultSortLabel?: string;
 }
 
 const SORT_LABELS: Record<SortOption, string> = {
@@ -63,6 +66,7 @@ export function PlpView({
   basePath,
   categories,
   activeCategorySlug = null,
+  defaultSortLabel = SORT_LABELS.newest,
 }: PlpViewProps) {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -175,7 +179,11 @@ export function PlpView({
                 <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
                 Filters
               </button>
-              <SortDropdown value={currentSort} onChange={changeSort} />
+              <SortDropdown
+                value={currentSort}
+                onChange={changeSort}
+                defaultLabel={defaultSortLabel}
+              />
             </div>
           </div>
 
@@ -246,9 +254,11 @@ export function PlpView({
 function SortDropdown({
   value,
   onChange,
+  defaultLabel,
 }: {
   value: SortOption;
   onChange: (next: SortOption) => void;
+  defaultLabel: string;
 }) {
   return (
     <label className="flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.18em] text-cocoa">
@@ -260,7 +270,7 @@ function SortDropdown({
       >
         {(Object.keys(SORT_LABELS) as SortOption[]).map((k) => (
           <option key={k} value={k}>
-            {SORT_LABELS[k]}
+            {k === "newest" ? defaultLabel : SORT_LABELS[k]}
           </option>
         ))}
       </select>

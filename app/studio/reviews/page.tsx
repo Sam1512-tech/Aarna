@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Star } from "lucide-react";
 import {
   AdminEmpty,
+  AdminLoadError,
   AdminPageHeader,
   tableClasses,
 } from "@/components/admin/admin-primitives";
@@ -10,6 +11,7 @@ import { DeleteButton } from "@/components/admin/delete-button";
 import { Pagination } from "@/components/admin/pagination";
 import { ReviewStatusSelect } from "@/components/admin/review-status-select";
 import { deleteReview, getAdminReviews } from "@/lib/actions/admin/reviews";
+import { loadFailed } from "@/lib/admin/load";
 
 export const metadata: Metadata = { title: "Admin · reviews" };
 
@@ -44,11 +46,11 @@ export default async function AdminReviewsPage({
     : undefined;
 
   const result = await getAdminReviews({ status, page, pageSize: 30 }).catch(
-    () => ({ items: [], total: 0, page: 1, pageSize: 30 }),
+    loadFailed("reviews"),
   );
 
   const t = tableClasses();
-  const totalPages = Math.max(1, Math.ceil(result.total / result.pageSize));
+  const totalPages = result ? Math.max(1, Math.ceil(result.total / result.pageSize)) : 1;
 
   return (
     <div>
@@ -76,10 +78,18 @@ export default async function AdminReviewsPage({
             ))}
           </select>
         </label>
+        <button
+          type="submit"
+          className="rounded-full bg-cocoa px-4 py-2 text-[11px] font-medium uppercase tracking-[0.16em] text-cream transition duration-500 hover:bg-cocoa/90"
+        >
+          filter
+        </button>
       </AutoSubmitForm>
 
       <div className="mt-6">
-        {result.items.length === 0 ? (
+        {result === null ? (
+          <AdminLoadError what="reviews" />
+        ) : result.items.length === 0 ? (
           <AdminEmpty
             title="No reviews match"
             description="The moderation queue is empty for this filter."
@@ -107,9 +117,9 @@ export default async function AdminReviewsPage({
                         <span className="tabular-nums">{r.rating}</span>
                       </span>
                     </td>
-                    <td className={`${t.td} max-w-md truncate`}>
+                    <td className={`${t.td} min-w-72 max-w-md`}>
                       {r.body ? (
-                        <p className="truncate text-charcoal/85" title={r.body}>
+                        <p className="whitespace-pre-line break-words text-charcoal/85">
                           {r.body}
                         </p>
                       ) : (
@@ -144,7 +154,7 @@ export default async function AdminReviewsPage({
       </div>
 
       <Pagination
-        page={result.page}
+        page={page}
         totalPages={totalPages}
         basePath="/studio/reviews"
         params={{ status }}

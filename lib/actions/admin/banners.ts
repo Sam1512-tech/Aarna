@@ -31,7 +31,10 @@ function revalidateBannerConsumers() {
 
 export async function getAdminBanners(): Promise<Banner[]> {
   await requireAdmin();
-  return db.select().from(banners).orderBy(asc(banners.sortOrder));
+  return db
+    .select()
+    .from(banners)
+    .orderBy(asc(banners.sortOrder), asc(banners.createdAt), asc(banners.id));
 }
 
 export async function getAdminBannerDetail(id: string): Promise<Banner | null> {

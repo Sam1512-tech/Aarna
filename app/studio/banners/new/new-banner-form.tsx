@@ -14,6 +14,7 @@ import {
 import { CloudinaryImagePicker } from "@/components/admin/cloudinary-image-picker";
 import { createBanner } from "@/lib/actions/admin/banners";
 import { actionErrorMessage } from "@/lib/action-error";
+import { parseSortOrder } from "@/lib/admin/sort-order";
 import { uploadAdminImage } from "@/lib/cloudinary/upload-client";
 
 function toDateOrNull(v: string): Date | null {
@@ -30,7 +31,7 @@ export function NewBannerForm() {
   const [mobileImageUrl, setMobileImageUrl] = useState("");
   const [ctaLabel, setCtaLabel] = useState("");
   const [ctaHref, setCtaHref] = useState("");
-  const [sortOrder, setSortOrder] = useState("0");
+  const [sortOrder, setSortOrder] = useState("");
   const [startsAt, setStartsAt] = useState("");
   const [endsAt, setEndsAt] = useState("");
   const [isActive, setIsActive] = useState(true);
@@ -53,7 +54,7 @@ export function NewBannerForm() {
           mobileImageUrl: mobileImageUrl.trim() || undefined,
           ctaLabel: ctaLabel.trim() || undefined,
           ctaHref: ctaHref.trim() || undefined,
-          sortOrder: Number.parseInt(sortOrder, 10) || 0,
+          sortOrder: parseSortOrder(sortOrder),
           startsAt: toDateOrNull(startsAt),
           endsAt: toDateOrNull(endsAt),
           isActive,
@@ -152,7 +153,7 @@ export function NewBannerForm() {
             onChange={(e) => setEndsAt(e.target.value)}
           />
         </Field>
-        <Field label="Sort order" hint="Lower shows first.">
+        <Field label="Sort order" hint="Lower shows first. Blank = last.">
           <TextInput
             inputMode="numeric"
             value={sortOrder}

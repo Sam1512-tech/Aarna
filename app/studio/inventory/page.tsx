@@ -1,11 +1,13 @@
 import type { Metadata } from "next";
 import {
   AdminEmpty,
+  AdminLoadError,
   AdminPageHeader,
 } from "@/components/admin/admin-primitives";
 import { AutoSubmitForm } from "@/components/admin/auto-submit-form";
 import { Pagination } from "@/components/admin/pagination";
 import { getInventory } from "@/lib/actions/admin/inventory";
+import { loadFailed } from "@/lib/admin/load";
 import { releaseExpiredCheckoutHolds } from "@/lib/db/queries/orders";
 import { InventoryTable } from "./inventory-table";
 import { ReprintScanPanel } from "./reprint-scan-panel";
@@ -52,9 +54,9 @@ export default async function AdminInventoryPage({
     page,
     pageSize: 50,
     lowStockThreshold: LOW_STOCK_THRESHOLD,
-  }).catch(() => ({ items: [], total: 0, page: 1, pageSize: 50 }));
+  }).catch(loadFailed("inventory"));
 
-  const totalPages = Math.max(1, Math.ceil(result.total / result.pageSize));
+  const totalPages = result ? Math.max(1, Math.ceil(result.total / result.pageSize)) : 1;
 
   return (
     <div>
@@ -112,7 +114,9 @@ export default async function AdminInventoryPage({
       </AutoSubmitForm>
 
       <div className="mt-6">
-        {result.items.length === 0 ? (
+        {result === null ? (
+          <AdminLoadError what="inventory" />
+        ) : result.items.length === 0 ? (
           <AdminEmpty
             title="No variants match"
             description="Try widening the filters or clearing the search."
@@ -132,7 +136,7 @@ export default async function AdminInventoryPage({
       </div>
 
       <Pagination
-        page={result.page}
+        page={page}
         totalPages={totalPages}
         basePath="/studio/inventory"
         params={{ search, low: onlyLowStock ? "1" : undefined, out: onlyOutOfStock ? "1" : undefined }}

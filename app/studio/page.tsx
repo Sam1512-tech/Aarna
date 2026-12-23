@@ -10,6 +10,7 @@ import {
 import { getLowStockVariants } from "@/lib/actions/admin/inventory";
 import { getOrderStats } from "@/lib/actions/admin/orders";
 import { getPendingReviewCount } from "@/lib/actions/admin/reviews";
+import { loadFailed } from "@/lib/admin/load";
 import { formatINR } from "@/lib/utils";
 
 export const metadata = {
@@ -33,6 +34,8 @@ const RANGES = [
 type RangeKey = (typeof RANGES)[number]["key"];
 const DEFAULT_RANGE: RangeKey = "30d";
 
+const COULD_NOT_LOAD = "Couldn't load. Refresh to try again.";
+
 function resolveRange(raw: string | undefined) {
   return RANGES.find((r) => r.key === raw) ?? RANGES.find((r) => r.key === DEFAULT_RANGE)!;
 }
@@ -46,17 +49,13 @@ export default async function AdminDashboardPage({
   const range = resolveRange(params.range);
 
   const [stats, lowStock, pendingReviews] = await Promise.all([
-    getOrderStats(range.daysBack).catch(() => null),
-    getLowStockVariants(5).catch(() => []),
-    getPendingReviewCount().catch(() => 0),
+    getOrderStats(range.daysBack).catch(loadFailed("order stats")),
+    getLowStockVariants(5).catch(loadFailed("low stock")),
+    getPendingReviewCount().catch(loadFailed("pending reviews")),
   ]);
 
-  const totalOrders = stats?.totalOrders ?? 0;
-  const paidOrders = stats?.paidOrders ?? 0;
-  const revenue = stats?.totalRevenue ?? 0;
-  const prepaidRevenue = stats?.prepaidRevenue ?? 0;
-  const codRevenue = stats?.codRevenue ?? 0;
   const counts = stats?.byFulfillmentStatus ?? null;
+  const soldOut = lowStock?.filter((v) => v.stock === 0).length ?? 0;
 
   return (
     <div>
@@ -94,41 +93,55 @@ export default async function AdminDashboardPage({
         <KpiCard
           Icon={ShoppingBag}
           label="Orders"
-          value={String(totalOrders)}
+          value={stats ? String(stats.totalOrders) : "—"}
           hint={
-            totalOrders > 0
-              ? `${paidOrders} paid`
-              : "No orders yet in this window"
+            !stats
+              ? COULD_NOT_LOAD
+              : stats.totalOrders > 0
+                ? `${stats.paidOrders} paid`
+                : "No orders yet in this window"
           }
         />
         <KpiCard
           Icon={IndianRupee}
           label="Revenue"
-          value={formatINR(revenue)}
+          value={stats ? formatINR(stats.totalRevenue) : "—"}
           // Online is the only slice Razorpay ever sees — COD cash is
           // collected by the courier, never a Razorpay capture (see
           // order_payment_status's own schema comment). Switch to "All
           // time" above to check this figure against Razorpay's own
           // dashboard, which shows a lifetime total with no date filter.
-          hint={`${formatINR(prepaidRevenue)} online · ${formatINR(codRevenue)} COD · ${paidOrders} paid orders`}
+          hint={
+            stats
+              ? `${formatINR(stats.prepaidRevenue)} online · ${formatINR(stats.codRevenue)} COD · ${stats.paidOrders} paid orders`
+              : COULD_NOT_LOAD
+          }
         />
         <KpiCard
           Icon={AlertTriangle}
           label="Low stock"
-          value={String(lowStock.length)}
+          value={lowStock ? String(lowStock.length) : "—"}
           hint={
-            lowStock.length > 0
-              ? "Variants at or below threshold"
-              : "Everything comfortably stocked"
+            !lowStock
+              ? COULD_NOT_LOAD
+              : lowStock.length > 0
+                ? `${soldOut} sold out · ${lowStock.length - soldOut} running low`
+                : "Everything comfortably stocked"
           }
-          tone={lowStock.length > 0 ? "warn" : "ok"}
+          tone={lowStock?.length === 0 ? "ok" : "warn"}
         />
         <KpiCard
           Icon={Star}
           label="Reviews awaiting"
-          value={String(pendingReviews)}
-          hint={pendingReviews > 0 ? "Queued for moderation" : "Queue is clear"}
-          tone={pendingReviews > 0 ? "warn" : "ok"}
+          value={pendingReviews === null ? "—" : String(pendingReviews)}
+          hint={
+            pendingReviews === null
+              ? COULD_NOT_LOAD
+              : pendingReviews > 0
+                ? "Queued for moderation"
+                : "Queue is clear"
+          }
+          tone={pendingReviews === 0 ? "ok" : "warn"}
         />
       </div>
 
@@ -165,11 +178,11 @@ export default async function AdminDashboardPage({
 
       {/* Low-stock list — not range-scoped, current stock is current stock
           regardless of which order window is selected above. */}
-      {lowStock.length > 0 ? (
+      {lowStock && lowStock.length > 0 ? (
         <section className="mt-6 rounded-2xl border border-cocoa/12 bg-cream p-6 shadow-[0_10px_28px_rgba(43,38,35,0.04)]">
           <div className="flex flex-wrap items-baseline justify-between gap-3 border-b border-cocoa/10 pb-4">
             <h2 className="font-display text-2xl uppercase text-maroon">
-              Running low
+              Sold out or running low
             </h2>
             <Link
               href="/studio/inventory"
@@ -191,17 +204,22 @@ export default async function AdminDashboardPage({
                     {v.sku}
                   </p>
                 </div>
-                <span className="rounded-full border border-burnt-red/25 bg-burnt-red/8 px-2.5 py-1 text-[11px] font-medium uppercase tracking-[0.16em] text-burnt-red">
-                  {v.stock} left
+                <span className="shrink-0 rounded-full border border-burnt-red/25 bg-burnt-red/8 px-2.5 py-1 text-[11px] font-medium uppercase tracking-[0.16em] text-burnt-red">
+                  {v.stock === 0 ? "Sold out" : `${v.stock} left`}
                 </span>
               </li>
             ))}
           </ul>
+          {lowStock.length > 8 ? (
+            <p className="mt-3 text-xs text-charcoal/55">
+              and {lowStock.length - 8} more
+            </p>
+          ) : null}
         </section>
       ) : null}
 
       {/* Empty state */}
-      {totalOrders === 0 && lowStock.length === 0 && pendingReviews === 0 ? (
+      {stats?.totalOrders === 0 && lowStock?.length === 0 && pendingReviews === 0 ? (
         <section className="mt-8 flex flex-col items-center rounded-2xl border border-cocoa/12 bg-cream/70 py-14 text-center">
           <span className="inline-flex h-14 w-14 items-center justify-center rounded-full border border-cocoa/20 text-cocoa">
             <Box className="h-5 w-5" aria-hidden="true" />

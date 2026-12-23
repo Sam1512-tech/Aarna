@@ -2,6 +2,7 @@ import Link from "next/link";
 import type { Metadata } from "next";
 import {
   AdminEmpty,
+  AdminLoadError,
   AdminPageHeader,
   StatusPill,
   tableClasses,
@@ -10,22 +11,21 @@ import { AutoSubmitForm } from "@/components/admin/auto-submit-form";
 import { DeleteButton } from "@/components/admin/delete-button";
 import { Pagination } from "@/components/admin/pagination";
 import { deleteCoupon, getAdminCoupons } from "@/lib/actions/admin/coupons";
+import { loadFailed } from "@/lib/admin/load";
+import { couponEnd } from "@/lib/coupons/dates";
 import { formatINR } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Admin · coupons" };
 
 // Vercel functions default to UTC even in bom1 — pin every admin date to IST
-// so timestamps match the client's phone clock.
-function fmtDate(d: Date | string | null) {
-  if (!d) return "never";
-  const dt = typeof d === "string" ? new Date(d) : d;
-  return dt.toLocaleString("en-IN", {
+// so dates match the client's phone clock. The day alone: a coupon always runs
+// to the end of its last day.
+function fmtExpiry(end: Date | null) {
+  if (!end) return "never";
+  return end.toLocaleDateString("en-IN", {
     day: "numeric",
     month: "short",
     year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: true,
     timeZone: "Asia/Kolkata",
   });
 }
@@ -52,10 +52,10 @@ export default async function AdminCouponsPage({
     onlyExpired,
     page,
     pageSize: 30,
-  }).catch(() => ({ items: [], total: 0, page: 1, pageSize: 30 }));
+  }).catch(loadFailed("coupons"));
 
   const t = tableClasses();
-  const totalPages = Math.max(1, Math.ceil(result.total / result.pageSize));
+  const totalPages = result ? Math.max(1, Math.ceil(result.total / result.pageSize)) : 1;
   // Server component — Date.now() at request time is intentional.
   // eslint-disable-next-line react-hooks/purity
   const nowMs = Date.now();
@@ -98,7 +98,9 @@ export default async function AdminCouponsPage({
       </AutoSubmitForm>
 
       <div className="mt-6">
-        {result.items.length === 0 ? (
+        {result === null ? (
+          <AdminLoadError what="coupons" />
+        ) : result.items.length === 0 ? (
           <AdminEmpty
             title="No coupons yet"
             description="Add a code — flat amount or percentage — to offer at checkout."
@@ -120,9 +122,8 @@ export default async function AdminCouponsPage({
               </thead>
               <tbody>
                 {result.items.map((c) => {
-                  const expired = c.expiresAt
-                    ? new Date(c.expiresAt).getTime() < nowMs
-                    : false;
+                  const end = couponEnd(c.expiresAt);
+                  const expired = end ? end.getTime() < nowMs : false;
                   return (
                     <tr key={c.id} className={t.tr}>
                       <td className={`${t.td} font-medium text-maroon`}>
@@ -142,7 +143,7 @@ export default async function AdminCouponsPage({
                         {c.usedCount}
                         {c.usageLimit ? ` / ${c.usageLimit}` : ""}
                       </td>
-                      <td className={t.td}>{fmtDate(c.expiresAt)}</td>
+                      <td className={t.td}>{fmtExpiry(end)}</td>
                       <td className={t.td}>
                         {!c.isActive ? (
                           <StatusPill label="Inactive" tone="muted" />
@@ -178,7 +179,7 @@ export default async function AdminCouponsPage({
       </div>
 
       <Pagination
-        page={result.page}
+        page={page}
         totalPages={totalPages}
         basePath="/studio/coupons"
         params={{ search, active: onlyActive ? "1" : undefined, expired: onlyExpired ? "1" : undefined }}

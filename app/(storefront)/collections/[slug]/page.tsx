@@ -131,6 +131,7 @@ export default async function CollectionPage({
       pageSize={list.pageSize}
       basePath={`/collections/${slug}`}
       categories={categories.map((c) => ({ name: c.name, slug: c.slug }))}
+      defaultSortLabel="Featured"
     />
   );
 }

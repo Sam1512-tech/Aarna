@@ -34,7 +34,8 @@ export async function getActiveBanners(): Promise<Banner[]> {
         or(isNull(banners.endsAt), gte(banners.endsAt, now))!,
       ),
     )
-    .orderBy(asc(banners.sortOrder));
+    // Same tie-break as the admin list, so banners show in the order set there.
+    .orderBy(asc(banners.sortOrder), asc(banners.createdAt), asc(banners.id));
 }
 
 /**

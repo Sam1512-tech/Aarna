@@ -2,7 +2,7 @@
  * What a coupon is worth and who may use it. The database is a fake that answers
  * by table; the WHERE clauses it is asked with are the real ones.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFakeDb, type FakeQuery } from "@/lib/test-utils/fake-db";
 
 vi.mock("@/lib/db", async () => ({ db: {}, schema: await import("@/lib/db/schema") }));
@@ -86,6 +86,24 @@ describe("priceCoupon", () => {
   it("a guest isn't counted against anyone", async () => {
     mine = 99;
     expect(await price({ customerId: null })).toMatchObject({ ok: true });
+  });
+
+  describe("on its last day", () => {
+    afterEach(() => void vi.useRealTimers());
+
+    // How the old admin form saved "expires on 31 December": midnight UTC.
+    const lastDay = new Date("2026-12-31T00:00:00.000Z");
+
+    it.each([
+      ["the evening before the day it starts", "2026-12-30T18:29:00Z", "Coupon isn't active yet"],
+      ["just after midnight in India", "2026-12-30T18:31:00Z", null],
+      ["the last minute of the day in India", "2026-12-31T18:29:00Z", null],
+      ["just after that day ends in India", "2026-12-31T18:31:00Z", "Coupon has expired"],
+    ])("%s", async (_, now, refusal) => {
+      vi.useFakeTimers({ now: new Date(now) });
+      coupon = { ...COUPON, startsAt: lastDay, expiresAt: lastDay };
+      expect(await price()).toMatchObject(refusal ? { ok: false, message: refusal } : { ok: true });
+    });
   });
 
   it("refuses an unknown, switched-off or too-small-bag coupon", async () => {

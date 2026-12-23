@@ -5,6 +5,7 @@ import { revalidatePath } from "next/cache";
 import { db, schema } from "@/lib/db";
 import { requireAdmin } from "@/lib/actions/auth";
 import { ActionError } from "@/lib/action-error";
+import { revalidateProductConsumers } from "@/lib/admin/revalidate-product";
 import { logAdminAction } from "@/lib/audit/log-admin-action";
 
 const { productVariants, products, inventoryMovements, productImages } = schema;
@@ -92,7 +93,7 @@ export async function getInventory(
       .from(productVariants)
       .innerJoin(products, eq(products.id, productVariants.productId))
       .where(whereClause)
-      .orderBy(asc(productVariants.stock), asc(products.title))
+      .orderBy(asc(productVariants.stock), asc(products.title), asc(productVariants.id))
       .limit(pageSize)
       .offset(offset),
     db
@@ -176,17 +177,37 @@ export async function getVariantBySku(sku: string): Promise<VariantLookup | null
   return rows[0] ?? null;
 }
 
+export type LowStockVariant = Omit<VariantLookup, "productId">;
+
+/**
+ * Sizes a customer can see that are sold out or nearly so, emptiest first.
+ * Drafts, archived products and switched-off sizes are left out: nobody can
+ * buy those, so running out of them needs no action.
+ */
 export async function getLowStockVariants(
   threshold: number = DEFAULT_LOW_STOCK_THRESHOLD,
-): Promise<InventoryRow[]> {
+): Promise<LowStockVariant[]> {
   await requireAdmin();
 
-  const result = await getInventory({
-    onlyLowStock: true,
-    lowStockThreshold: threshold,
-    pageSize: 200,
-  });
-  return result.items;
+  return db
+    .select({
+      variantId: productVariants.id,
+      productTitle: products.title,
+      size: productVariants.size,
+      color: productVariants.color,
+      sku: productVariants.sku,
+      stock: productVariants.stock,
+    })
+    .from(productVariants)
+    .innerJoin(products, eq(products.id, productVariants.productId))
+    .where(
+      and(
+        lte(productVariants.stock, threshold),
+        eq(productVariants.isActive, true),
+        eq(products.status, "active"),
+      ),
+    )
+    .orderBy(asc(productVariants.stock), asc(products.title), asc(productVariants.id));
 }
 
 // ── Mutate ───────────────────────────────────────────────────────────────────
@@ -211,7 +232,7 @@ export async function adjustStock(input: AdjustStockInput) {
   // same stale stock and have the second silently overwrite the first.
   const result = await db.transaction(async (tx) => {
     const variant = await tx
-      .select({ id: productVariants.id, stock: productVariants.stock, sku: productVariants.sku })
+      .select({ productId: productVariants.productId, stock: productVariants.stock })
       .from(productVariants)
       .where(eq(productVariants.id, input.variantId))
       .limit(1)
@@ -239,10 +260,16 @@ export async function adjustStock(input: AdjustStockInput) {
       note: input.note ?? null,
     });
 
-    revalidatePath("/studio/inventory");
-    revalidatePath("/studio/products");
-    return { variantId: input.variantId, previousStock: variant[0].stock, newStock };
+    const [product] = await tx
+      .select({ slug: products.slug })
+      .from(products)
+      .where(eq(products.id, variant[0].productId));
+
+    return { slug: product?.slug, previousStock: variant[0].stock, newStock };
   });
+
+  revalidateProductConsumers(result.slug);
+  revalidatePath("/studio/inventory");
 
   await logAdminAction(admin.id, "inventory.adjust", "product_variant", input.variantId, {
     delta: input.delta,
@@ -251,7 +278,11 @@ export async function adjustStock(input: AdjustStockInput) {
     newStock: result.newStock,
   });
 
-  return result;
+  return {
+    variantId: input.variantId,
+    previousStock: result.previousStock,
+    newStock: result.newStock,
+  };
 }
 
 // ── Audit log ────────────────────────────────────────────────────────────────

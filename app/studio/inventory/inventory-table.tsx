@@ -268,13 +268,14 @@ function AdjustModal({
     setError(null);
     startTransition(async () => {
       try {
-        await adjustStock({
+        const { newStock } = await adjustStock({
           variantId: row.variantId,
           delta,
           reason,
           note: note.trim() || undefined,
         });
-        onAdjusted(row.variantId, projected);
+        // The saved number, not our own sum: something may have sold meanwhile.
+        onAdjusted(row.variantId, newStock);
       } catch (err) {
         setError(actionErrorMessage(err, "Couldn't adjust stock"));
       }

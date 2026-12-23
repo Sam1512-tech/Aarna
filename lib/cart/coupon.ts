@@ -1,5 +1,6 @@
 import { and, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
+import { couponEnd, couponStart } from "@/lib/coupons/dates";
 
 const { coupons, orders } = schema;
 
@@ -49,10 +50,13 @@ export async function priceCoupon(
 
   if (!c) return { ok: false, message: "Invalid coupon code" };
   if (!c.isActive) return { ok: false, message: "Coupon is not active" };
-  if (c.startsAt && new Date(c.startsAt) > new Date()) {
+  const now = new Date();
+  const start = couponStart(c.startsAt);
+  const end = couponEnd(c.expiresAt);
+  if (start && start > now) {
     return { ok: false, message: "Coupon isn't active yet" };
   }
-  if (c.expiresAt && new Date(c.expiresAt) < new Date()) {
+  if (end && end < now) {
     return { ok: false, message: "Coupon has expired" };
   }
 
