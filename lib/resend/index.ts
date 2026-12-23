@@ -252,27 +252,29 @@ function INR(paise: number): string {
 
 function orderReceiptHtml(data: Record<string, unknown>): string {
   const order = data.order as
-    | { orderNumber: string; total: number; paymentMethod?: string }
+    | { orderNumber: string; total: number; paymentMethod?: string; paymentStatus?: string }
     | undefined;
   const invoiceNumber = data.invoiceNumber as string | undefined;
   const orderNumber = order?.orderNumber ?? "";
   const total = order?.total ? INR(order.total) : "";
-  const isCod = order?.paymentMethod === "cod";
+  // Only while the cash is still to be collected: this email can be sent again
+  // after delivery, when the customer has already paid the courier.
+  const cashDue = order?.paymentMethod === "cod" && order.paymentStatus === "cod_pending";
 
   const table = detailsTable(`
     ${detailRow("Order Number", orderNumber)}
     ${invoiceNumber ? detailRow("Invoice", invoiceNumber) : ""}
-    ${detailRow(isCod ? "Amount Due on Delivery" : "Total Paid", total, true)}
+    ${detailRow(cashDue ? "Amount Due on Delivery" : "Total Paid", total, true)}
   `);
 
   return shell({
-    preheader: isCod
+    preheader: cashDue
       ? `Order ${orderNumber} confirmed — pay ${total} cash on delivery.`
       : `Order ${orderNumber} confirmed — your invoice is attached.`,
     bodyHtml: `
       ${heading("Thank you for your order")}
       ${lead(
-        isCod
+        cashDue
           ? `Your order is confirmed and being prepared with care. Please keep ${total} ready in cash for the courier at delivery.`
           : "Your order is confirmed and being prepared with care. We'll let you know the moment it's on its way.",
       )}
