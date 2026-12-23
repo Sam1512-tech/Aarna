@@ -55,11 +55,10 @@ import {
 import { notifyPhoneMoved } from "@/lib/auth/phone-moved";
 import {
   claimLoginCodeAttempt,
-  consumeLoginCode,
   isAdminAccount,
   issueLoginCode,
+  redeemCodeAndSavePhone,
   removeVerifiedPhone,
-  saveVerifiedPhone,
   voidLoginCode,
 } from "@/lib/db/queries/phone-login";
 import { sendOtpSms } from "@/lib/msg91";
@@ -232,13 +231,12 @@ export async function verifyPhoneLinkOtp(input: VerifyPhoneLinkInput): Promise<P
       return fail("bad_code");
     }
 
-    // Single use: if a concurrent request already redeemed this code, stop.
-    if (!(await consumeLoginCode(claimed.id))) return fail("expired");
-
     // Typing the right code proves the person holds this number right now, so
     // it becomes this account's — taking it from any account that had it.
-    const previous = await saveVerifiedPhone(who.customerId, phone);
-    notifyPhoneMoved(previous, phone);
+    // Single use: if a concurrent request already redeemed this code, stop.
+    const saved = await redeemCodeAndSavePhone(claimed.id, who.customerId, phone);
+    if (saved === "used") return fail("expired");
+    notifyPhoneMoved(saved.previous, phone);
 
     return { ok: true, maskedPhone: maskIndianMobile(phone) };
   } catch (err) {

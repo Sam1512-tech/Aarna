@@ -107,18 +107,24 @@ vi.mock("@/lib/auth/phone-moved", () => ({
 
 vi.mock("@/lib/db/queries/phone-login", () => ({
   isAdminAccount: async (id: string) => h.state.admins.has(id),
-  saveVerifiedPhone: async (customerId: string, phone: string) => {
-    h.calls.order.push("save");
+  // Same contract as the real transaction: the code is used up and the number
+  // saved together, or neither. The number moves to the proving account, and an
+  // account holds one number.
+  redeemCodeAndSavePhone: async (codeId: string, customerId: string, phone: string) => {
+    h.calls.order.push("redeem");
+    const c = h.state.codes.find((x) => x.id === codeId);
+    if (!c || c.consumed || h.state.consumeRace) return "used" as const;
     if (h.state.dbError) throw h.state.dbError;
-    // Same contract as the real query: the number moves to the proving account,
-    // and an account holds one number.
+    c.consumed = true;
     const before = h.state.verified[phone];
     for (const [p, owner] of Object.entries(h.state.verified)) {
       if (owner === customerId) delete h.state.verified[p];
     }
     h.state.verified[phone] = customerId;
     h.calls.saved.push({ customerId, phone });
-    return before && before !== customerId ? { email: `${before}@example.com`, fullName: null } : null;
+    return {
+      previous: before && before !== customerId ? { email: `${before}@example.com`, fullName: null } : null,
+    };
   },
   removeVerifiedPhone: async (customerId: string) => {
     h.calls.removed.push(customerId);
@@ -143,14 +149,6 @@ vi.mock("@/lib/db/queries/phone-login", () => ({
     if (!newest || newest.attempts >= h.state.maxAttempts) return null;
     newest.attempts += 1;
     return { id: newest.id, codeHash: newest.hash };
-  },
-  consumeLoginCode: async (id: string) => {
-    h.calls.order.push("consume");
-    if (h.state.consumeRace) return false;
-    const c = h.state.codes.find((x) => x.id === id);
-    if (!c || c.consumed) return false;
-    c.consumed = true;
-    return true;
   },
 }));
 
@@ -503,6 +501,15 @@ describe("verifyPhoneLinkOtp", () => {
     const r = await verifyPhoneLinkOtp({ phone: PHONE, code });
     expect(r).toMatchObject({ ok: false, code: "error" });
     expect(JSON.stringify(errorLog.mock.calls)).not.toContain(PHONE);
+  });
+
+  it("if saving fails, the same code still works on the next try", async () => {
+    const code = await sendAndGetCode();
+    h.state.dbError = new Error("connection dropped");
+    expect((await verifyPhoneLinkOtp({ phone: PHONE, code })).ok).toBe(false);
+    h.state.dbError = null;
+    expect((await verifyPhoneLinkOtp({ phone: PHONE, code })).ok).toBe(true);
+    expect(h.calls.saved).toEqual([{ customerId: ME, phone: PHONE }]);
   });
 });
 

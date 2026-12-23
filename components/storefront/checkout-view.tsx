@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Banknote, Check, ChevronDown, Lock, MapPin, Plus, ShieldCheck, Truck } from "lucide-react";
-import { forwardRef, useCallback, useEffect, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useId, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import {
   checkPincodeServiceability,
@@ -137,6 +137,9 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
   const [couponCode, setCouponCode] = useState<string | null>(null);
   const [discount, setDiscount] = useState(0);
   const [couponNotice, setCouponNotice] = useState<string | null>(null);
+  // Goes up when the server refuses an order, to check the coupon again.
+  const [refusals, setRefusals] = useState(0);
+  const [phoneError, setPhoneError] = useState<string | null>(null);
   const [paymentMethod, setPaymentMethod] = useState<"prepaid" | "cod">("prepaid");
 
   // COD is only actually selectable once the entered pincode is confirmed
@@ -160,33 +163,45 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
   }, [paymentMethod, codAvailableForPincode]);
 
   // Restore a coupon applied on /cart — re-validate rather than trust the
-  // stored discount, since stock/cart contents may have changed since.
+  // stored discount, since stock/cart contents may have changed since. Runs
+  // again whenever the bag's value changes or the server refused the order.
   useEffect(() => {
     const saved = getStoredCoupon();
     if (!saved) return;
     let cancelled = false;
-    applyCoupon(saved).then((res) => {
-      if (cancelled) return;
-      if (res.ok) {
-        setCouponCode(saved);
-        setDiscount(res.discount);
-      } else {
-        clearStoredCoupon();
-        setCouponNotice(
-          `Your coupon ${saved} is no longer valid and was removed.`,
-        );
-      }
-    });
+    applyCoupon(saved)
+      .catch(() => null)
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.ok) {
+          setCouponCode(saved);
+          setDiscount(res.discount);
+          setCouponNotice(null);
+          return;
+        }
+        setCouponCode(null);
+        setDiscount(0);
+        if (!res || res.tryLater) {
+          // Not a "no" — keep it for next time, and say it isn't in the total.
+          setCouponNotice(
+            `We couldn't check your coupon ${saved} just now, so it isn't applied. Refresh this page in a few minutes to try again.`,
+          );
+        } else {
+          clearStoredCoupon();
+          setCouponNotice(`Your coupon ${saved} was removed: ${res.message}`);
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [cart.subtotal, refusals]);
 
   const {
     register,
     handleSubmit,
     watch,
     setValue,
+    setFocus,
   } = useForm<ShippingForm>({
     defaultValues: {
       // The account's own name/phone are the fallback when there's no saved
@@ -221,6 +236,7 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
   // for future orders" (manual-entry mode only, see below) adds it as a new
   // saved address rather than silently overwriting the one they started from.
   function selectAddress(row: AddressRow | null) {
+    setPhoneError(null);
     setSelectedAddressId(row?.id ?? null);
     selectedAddressIdRef.current = row?.id ?? null;
     const fields: Array<[keyof ShippingForm, string]> = row
@@ -420,6 +436,7 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
     ) => {
       const Razorpay = window.Razorpay;
       if (!Razorpay) {
+        void releaseMyCheckoutHold(razorpay.orderNumber).catch(() => undefined);
         setSubmitError(
           "Payment couldn't open. Please refresh and try again.",
         );
@@ -463,6 +480,25 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
     [router],
   );
 
+  /**
+   * initCheckout, plus: when it refuses, whatever this page is showing is out of
+   * date (a price, the stock, the bag, the coupon), so load it again — otherwise
+   * the customer would press the same button and be refused the same way.
+   */
+  async function placeOrder(input: Parameters<typeof initCheckout>[0]) {
+    try {
+      return await initCheckout(input);
+    } catch (err) {
+      // Only for an answer from the server: refreshing over a dropped connection
+      // would swap this page for the browser's "you're offline" one.
+      if (actionErrorMessage(err, "")) {
+        setRefusals((n) => n + 1);
+        router.refresh();
+      }
+      throw err;
+    }
+  }
+
   async function onSubmit(data: ShippingForm) {
     // Belt-and-braces against a double-tap/double-submit racing ahead of
     // the disabled={submitting} button re-render (real on a slow
@@ -472,6 +508,12 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
     // in-flight request.
     if (submitting) return;
     setSubmitError(null);
+    // The server refuses these too; said here, next to the field it's about.
+    if (!normalizeIndianMobile(data.phone)) {
+      setPhoneError("Enter a valid 10-digit Indian mobile number");
+      setFocus("phone");
+      return;
+    }
     setSubmitting(true);
     // Trimmed explicitly — not a format check (nothing here gets rejected
     // for being untrimmed), just avoiding a repeat of the exact whitespace
@@ -554,7 +596,7 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
         pincode: trimmedPincode,
       };
 
-      const result = await initCheckout({
+      const result = await placeOrder({
         email: data.email,
         shippingAddress,
         billingSameAsShipping: true,
@@ -562,6 +604,7 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
         couponCode: couponCode ?? undefined,
         gstNumber: data.gstNumber || undefined,
         paymentMethod,
+        expectedTotal: previewTotal,
       });
 
       // Save to the address book if asked — only now that the server has
@@ -650,7 +693,8 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
               <Field
                 label="Phone number"
                 hint="10-digit Indian mobile"
-                {...register("phone")}
+                {...register("phone", { onChange: () => setPhoneError(null) })}
+                error={phoneError}
                 type="tel"
                 inputMode="numeric"
                 autoComplete="tel"
@@ -1075,11 +1119,13 @@ function Legend({ children }: { children: React.ReactNode }) {
 interface FieldProps extends React.InputHTMLAttributes<HTMLInputElement> {
   label: string;
   hint?: string;
+  error?: string | null;
 }
 const Field = forwardRef<HTMLInputElement, FieldProps>(function Field(
-  { label, hint, ...rest },
+  { label, hint, error, ...rest },
   ref,
 ) {
+  const errorId = useId();
   return (
     <label className="block">
       <span className="block text-[11px] font-medium uppercase tracking-[0.18em] text-charcoal/65">
@@ -1088,9 +1134,17 @@ const Field = forwardRef<HTMLInputElement, FieldProps>(function Field(
       <input
         ref={ref}
         {...rest}
-        className="mt-2 block w-full rounded-xl border border-cocoa/18 bg-cream px-4 py-3 text-base text-charcoal outline-none transition duration-500 placeholder:text-charcoal/35 focus:border-cocoa"
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? errorId : undefined}
+        className={`mt-2 block w-full rounded-xl border bg-cream px-4 py-3 text-base text-charcoal outline-none transition duration-500 placeholder:text-charcoal/35 focus:border-cocoa ${
+          error ? "border-burnt-red" : "border-cocoa/18"
+        }`}
       />
-      {hint ? (
+      {error ? (
+        <span id={errorId} role="alert" className="mt-1.5 block text-xs text-burnt-red">
+          {error}
+        </span>
+      ) : hint ? (
         <span className="mt-1.5 block text-xs text-charcoal/50">
           {hint}
         </span>

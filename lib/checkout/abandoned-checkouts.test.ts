@@ -1,0 +1,84 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const h = vi.hoisted(() => ({
+  unpaid: [] as Array<{ id: string; orderNumber: string; razorpayOrderId: string | null; createdAt: Date }>,
+  /** What Razorpay says per order: true = a payment is under way or done. */
+  live: {} as Record<string, boolean | "error" | "hang">,
+  released: [] as string[],
+}));
+
+vi.mock("@/lib/db/queries/orders", () => ({
+  getUnpaidOnlineOrders: async () => h.unpaid,
+  releaseOrderHold: async (id: string) => {
+    h.released.push(id);
+    return true;
+  },
+}));
+vi.mock("@/lib/razorpay", () => ({
+  hasLivePayment: async (id: string) => {
+    const answer = h.live[id];
+    if (answer === "error") throw new Error("Razorpay is down");
+    if (answer === "hang") return new Promise(() => undefined);
+    return answer;
+  },
+}));
+
+import { mayStillBePaid, releaseAbandonedCheckouts } from "./abandoned-checkouts";
+
+const order = (n: number, over: Partial<(typeof h.unpaid)[number]> = {}) => ({
+  id: `id-${n}`,
+  orderNumber: `AARNA-${n}`,
+  razorpayOrderId: `rzp-${n}`,
+  createdAt: new Date(),
+  ...over,
+});
+
+beforeEach(() => {
+  h.unpaid = [];
+  h.live = {};
+  h.released = [];
+  vi.useRealTimers();
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+});
+
+describe("releaseAbandonedCheckouts", () => {
+  it("gives back only what nobody is paying for", async () => {
+    h.unpaid = [order(1), order(2), order(3)];
+    h.live = { "rzp-1": false, "rzp-2": true, "rzp-3": "error" };
+    expect(await releaseAbandonedCheckouts("cust")).toBe(1);
+    expect(h.released).toEqual(["id-1"]);
+  });
+
+  it("touches just the one order when asked to", async () => {
+    h.unpaid = [order(1), order(2)];
+    h.live = { "rzp-1": false, "rzp-2": false };
+    await releaseAbandonedCheckouts("cust", "AARNA-2");
+    expect(h.released).toEqual(["id-2"]);
+  });
+
+  it("leaves an order that is still being set up, and clears one that never was", async () => {
+    h.unpaid = [
+      order(1, { razorpayOrderId: null }),
+      order(2, { razorpayOrderId: null, createdAt: new Date(Date.now() - 5 * 60 * 1000) }),
+    ];
+    await releaseAbandonedCheckouts("cust");
+    expect(h.released).toEqual(["id-2"]);
+  });
+});
+
+describe("mayStillBePaid", () => {
+  it("only a clear answer from Razorpay is a no", async () => {
+    h.live = { yes: true, no: false, down: "error" };
+    expect(await mayStillBePaid("yes")).toBe(true);
+    expect(await mayStillBePaid("no")).toBe(false);
+    expect(await mayStillBePaid("down")).toBe(true);
+  });
+
+  it("doesn't wait for ever", async () => {
+    vi.useFakeTimers();
+    h.live = { slow: "hang" };
+    const asked = mayStillBePaid("slow");
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(await asked).toBe(true);
+  });
+});

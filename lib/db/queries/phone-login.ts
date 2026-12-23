@@ -9,6 +9,7 @@ import { db } from "@/lib/db";
 import { PHONE_OTP_MAX_ATTEMPTS } from "@/lib/auth/phone";
 
 type Rows<T> = T[];
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 /**
  * Which customer has VERIFIED this mobile number — or null if nobody has?
@@ -129,8 +130,11 @@ export async function claimLoginCodeAttempt(phone: string): Promise<ClaimedCode 
  * Marks a code used. Returns false if someone else already used it — so two
  * simultaneous correct submissions can't both sign in on one code.
  */
-export async function consumeLoginCode(id: string): Promise<boolean> {
-  const rows = (await db.execute(sql`
+export async function consumeLoginCode(
+  id: string,
+  exec: Pick<Tx, "execute"> = db,
+): Promise<boolean> {
+  const rows = (await exec.execute(sql`
     UPDATE phone_login_codes SET consumed_at = now()
     WHERE id = ${id}::uuid AND consumed_at IS NULL AND expires_at > now()
     RETURNING id
@@ -191,22 +195,44 @@ export async function saveVerifiedPhone(
   customerId: string,
   phone: string,
 ): Promise<PreviousPhoneOwner | null> {
+  return db.transaction((tx) => saveVerifiedPhoneIn(tx, customerId, phone));
+}
+
+/**
+ * Uses up the SMS code and saves the number together, or neither: if the save
+ * fails the same code still works, instead of the customer having to pay for
+ * another text. "used" = the code had already been redeemed.
+ */
+export async function redeemCodeAndSavePhone(
+  codeId: string,
+  customerId: string,
+  phone: string,
+): Promise<"used" | { previous: PreviousPhoneOwner | null }> {
   return db.transaction(async (tx) => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`phone-verified:${phone}`}))`);
-    const released = (await tx.execute(sql`
-      DELETE FROM customer_verified_phones AS v
-      USING customers AS c
-      WHERE v.phone = ${phone} AND v.customer_id <> ${customerId}::uuid AND c.id = v.customer_id
-      RETURNING c.email, c.full_name
-    `)) as unknown as Rows<{ email: string; full_name: string | null }>;
-    await tx.execute(sql`
-      INSERT INTO customer_verified_phones (customer_id, phone)
-      VALUES (${customerId}::uuid, ${phone})
-      ON CONFLICT (customer_id) DO UPDATE SET phone = EXCLUDED.phone, verified_at = now()
-    `);
-    const previous = released[0];
-    return previous ? { email: previous.email, fullName: previous.full_name } : null;
+    if (!(await consumeLoginCode(codeId, tx))) return "used" as const;
+    return { previous: await saveVerifiedPhoneIn(tx, customerId, phone) };
   });
+}
+
+async function saveVerifiedPhoneIn(
+  tx: Tx,
+  customerId: string,
+  phone: string,
+): Promise<PreviousPhoneOwner | null> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`phone-verified:${phone}`}))`);
+  const released = (await tx.execute(sql`
+    DELETE FROM customer_verified_phones AS v
+    USING customers AS c
+    WHERE v.phone = ${phone} AND v.customer_id <> ${customerId}::uuid AND c.id = v.customer_id
+    RETURNING c.email, c.full_name
+  `)) as unknown as Rows<{ email: string; full_name: string | null }>;
+  await tx.execute(sql`
+    INSERT INTO customer_verified_phones (customer_id, phone)
+    VALUES (${customerId}::uuid, ${phone})
+    ON CONFLICT (customer_id) DO UPDATE SET phone = EXCLUDED.phone, verified_at = now()
+  `);
+  const previous = released[0];
+  return previous ? { email: previous.email, fullName: previous.full_name } : null;
 }
 
 /** Removes the customer's verified number. Returns whether there was one. */

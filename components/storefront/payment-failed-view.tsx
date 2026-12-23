@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { AlertCircle, ArrowLeft, ArrowRight, Check, Clock, RotateCw } from "lucide-react";
+import { PaymentStatusRefresher } from "@/components/storefront/payment-status-refresher";
 
 interface PaymentFailedViewProps {
   orderNumber: string | null;
@@ -87,6 +88,7 @@ export function PaymentFailedView({
 
   return (
     <section className="paper-grain min-h-screen bg-cream px-5 pb-24 pt-[128px] md:px-6 md:pt-36">
+      {isPending ? <PaymentStatusRefresher /> : null}
       <div className="mx-auto max-w-2xl">
         <header className="flex flex-col items-center text-center">
           {isPending ? (

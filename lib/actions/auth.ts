@@ -1,12 +1,21 @@
 "use server";
 
 import { eq } from "drizzle-orm";
+import { cookies } from "next/headers";
 import { db, schema } from "@/lib/db";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { mergeGuestCartOnLogin } from "@/lib/actions/cart";
 import { ActionError } from "@/lib/action-error";
 import { checkRateLimit, getClientIp, RATE_LIMITS } from "@/lib/security/rate-limit";
 import { findCustomerForAuthUser } from "@/lib/db/queries/customer-lookup";
+import {
+  AFTER_CONFIRM_COOKIE,
+  AFTER_CONFIRM_PATH,
+  AFTER_CONFIRM_SECONDS,
+  RESET_SENT_COOKIE,
+  RESET_SENT_SECONDS,
+} from "@/lib/auth/cookies";
+import { safeRedirectPath } from "@/lib/safe-redirect";
 
 const TOO_MANY_ATTEMPTS = "Too many attempts — please wait a few minutes and try again.";
 
@@ -17,6 +26,8 @@ export interface SignupInput {
   password: string;
   fullName: string;
   phone?: string;
+  /** Where they were heading, e.g. /checkout — used once the email is confirmed. */
+  next?: string;
 }
 
 export interface LoginInput {
@@ -49,6 +60,26 @@ export interface AuthResult {
 
 function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
+}
+
+/** Leaves this browser a short-lived note; a failure only loses a convenience. */
+async function rememberInBrowser(name: string, value: string, maxAge: number, path = "/") {
+  try {
+    (await cookies()).set(name, value, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      maxAge,
+      path,
+    });
+  } catch (err) {
+    console.error(`[auth] couldn't set ${name}:`, err);
+  }
+}
+
+/** Supabase's "one email a minute per address" refusal. */
+function isMailCooldown(error: { message: string }): boolean {
+  return /only request this after/i.test(error.message);
 }
 
 function passwordPolicyError(password: string): string | null {
@@ -106,6 +137,17 @@ export async function signup(input: SignupInput): Promise<AuthResult> {
         phone: input.phone ?? null,
       })
       .onConflictDoNothing();
+  }
+
+  // The confirmation link has to come back to a fixed address, so where they were
+  // heading is kept here instead of in the link.
+  if (!data.session) {
+    await rememberInBrowser(
+      AFTER_CONFIRM_COOKIE,
+      safeRedirectPath(input.next, "/account"),
+      AFTER_CONFIRM_SECONDS,
+      AFTER_CONFIRM_PATH,
+    );
   }
 
   return {
@@ -202,25 +244,36 @@ export async function requestPasswordReset(email: string): Promise<AuthResult> {
     return { ok: false, message: TOO_MANY_ATTEMPTS };
   }
 
-  // Route through /auth/callback (not directly to /reset-password) — Supabase's
-  // recovery link carries a PKCE ?code=... that must be exchanged for a session
-  // before /reset-password's updatePassword() call has anything to act on.
-  // /auth/callback already forwards type=recovery here after the exchange.
+  // The email itself links to /auth/confirm (app/api/auth/email-hook/route.ts);
+  // this address is where Supabase's own link, the fallback, comes back to.
   const supabase = await createSupabaseServerClient();
   const { error } = await supabase.auth.resetPasswordForEmail(normalized, {
     redirectTo: `${process.env.NEXT_PUBLIC_APP_URL}/auth/callback?next=/reset-password`,
   });
 
-  // Always return ok regardless — don't leak whether the email is registered
+  const sent: AuthResult = {
+    ok: true,
+    message: "If that email is registered, we've sent a reset link. Please check your inbox.",
+  };
+
+  // An unknown email is not an error to Supabase, so an error means a real one
+  // wasn't sent — saying "check your inbox" left people waiting for nothing.
   if (error) {
-    console.error("[auth] reset password error:", error.message);
+    if (isMailCooldown(error)) {
+      const justAsked = (await cookies()).get(RESET_SENT_COOKIE)?.value === normalized;
+      return justAsked
+        ? sent
+        : { ok: false, message: "We emailed you a moment ago. Please wait a minute and try again." };
+    }
+    console.error("[auth] reset password error:", error.code, error.message);
+    return {
+      ok: false,
+      message: "We couldn't send the reset link just now. Please wait a minute and try again.",
+    };
   }
 
-  return {
-    ok: true,
-    message:
-      "If that email is registered, we've sent a reset link. Please check your inbox.",
-  };
+  await rememberInBrowser(RESET_SENT_COOKIE, normalized, RESET_SENT_SECONDS);
+  return sent;
 }
 
 /**
@@ -419,10 +472,16 @@ export async function sendEmailOtp(
       };
     }
     // Supabase mails one address at most once a minute. Refused for that reason,
-    // the code it sent moments ago still works, so carry on to the code step.
-    // (If that last email was a password reset there is no such code; Resend on
-    // the code step sends one once the minute is up.)
-    if (/only request this after/i.test(error.message)) {
+    // the code it sent moments ago still works, so carry on to the code step —
+    // unless what was sent moments ago was a password reset, which has no code.
+    if (isMailCooldown(error)) {
+      if ((await cookies()).get(RESET_SENT_COOKIE)?.value === normalized) {
+        return {
+          ok: false,
+          message:
+            "We've just emailed you a password reset link. To get a code instead, please wait a minute and try again.",
+        };
+      }
       return { ok: true, message: "We sent you a code a moment ago — please use that one." };
     }
     console.error("[auth] sendEmailOtp error:", error.code, error.message);

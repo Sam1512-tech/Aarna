@@ -5,7 +5,9 @@ import { db, schema } from "@/lib/db";
 import { createRazorpayOrder, razorpayApiErrorDetail } from "@/lib/razorpay";
 import { checkServiceability } from "@/lib/delhivery";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-import { getCart, applyCoupon } from "@/lib/actions/cart";
+import { getCart } from "@/lib/actions/cart";
+import { priceCoupon } from "@/lib/cart/coupon";
+import { checkRateLimit, RATE_LIMITS } from "@/lib/security/rate-limit";
 import {
   buildInvoiceData,
   ensureInvoiceSequence,
@@ -32,7 +34,11 @@ import { COD_CONVENIENCE_FEE_PAISE } from "@/lib/checkout/cod";
 import { fetchIndiaPostal } from "@/lib/checkout/india-postal";
 import { releaseAbandonedCheckouts } from "@/lib/checkout/abandoned-checkouts";
 
-const { orders, orderItems, productVariants, inventoryMovements, carts, cartItems } = schema;
+const { orders, orderItems, products, productVariants, inventoryMovements, carts, cartItems } =
+  schema;
+
+const BAG_CHANGED =
+  "Your bag, a price or your coupon changed while you were checking out. Please check the new total and try again.";
 
 export interface CheckoutInitInput {
   email: string;
@@ -44,6 +50,8 @@ export interface CheckoutInitInput {
   /** Buyer's GSTIN, optional — only set for a business/GST invoice. */
   gstNumber?: string;
   paymentMethod: "prepaid" | "cod";
+  /** The total (in paise) on the button the customer pressed. */
+  expectedTotal?: number;
 }
 
 export interface RazorpayOrderHandle {
@@ -99,7 +107,13 @@ export async function initCheckout(
     console.error("[checkout] releasing expired holds failed:", err);
   });
 
-  // 1. Get and validate cart
+  // 1. Must be signed in; the order is always tied to the account so it shows up
+  // in the dashboard (returns/exchanges).
+  const customer = await requireCheckoutCustomer();
+  const customerId = customer.id;
+  const orderEmail = customer.email || input.email;
+
+  // 1a. Get and validate cart
   const cart = await getCart();
   if (cart.lines.length === 0) throw new ActionError("Cart is empty");
 
@@ -162,10 +176,25 @@ export async function initCheckout(
   let discount = 0;
   let couponCode: string | null = null;
   if (input.couponCode) {
-    const result = await applyCoupon(input.couponCode);
-    if (!result.ok) throw new ActionError(result.message);
-    discount = result.discount;
-    couponCode = input.couponCode.trim().toUpperCase();
+    // Limited per account, not per connection: this is someone placing an order.
+    const { allowed } = await checkRateLimit(
+      `coupon-checkout:customer:${customerId}`,
+      RATE_LIMITS.couponCheckoutByCustomer,
+    );
+    if (!allowed) {
+      throw new ActionError(
+        "Too many attempts with a coupon — please wait a few minutes and try again.",
+      );
+    }
+    // Priced on the bag read above, which is the one that gets sold.
+    const priced = await priceCoupon({
+      code: input.couponCode,
+      subtotal: cart.subtotal,
+      customerId,
+    });
+    if (!priced.ok) throw new ActionError(priced.message);
+    discount = priced.discount;
+    couponCode = priced.code;
   }
 
   // 2b. GST number — optional, but if provided it must be a real GSTIN.
@@ -189,13 +218,15 @@ export async function initCheckout(
 
   if (total <= 0) throw new ActionError("Invalid order total");
 
-  // 4. Resolve customer — must be signed in; the order is always tied to the
-  // account email so it shows up in the dashboard (returns/exchanges).
-  const customer = await requireCheckoutCustomer();
-  const customerId = customer.id;
-  const orderEmail = customer.email || input.email;
+  // Never sell at a total the customer didn't see. A Cash on Delivery order is
+  // placed the moment the button is pressed, so without this a bag changed in
+  // another tab, or a price edited since the page loaded, went through unseen.
+  // (Not sent by a page opened before this existed — hence the undefined check.)
+  if (input.expectedTotal !== undefined && input.expectedTotal !== total) {
+    throw new ActionError(BAG_CHANGED);
+  }
 
-  // 4b. Trying again after closing the payment window (or the whole tab): the
+  // 4. Trying again after closing the payment window (or the whole tab): the
   // pieces the first try set aside are theirs to buy — without this, the last
   // piece in stock would read "sold out" to the very person holding it.
   await releaseAbandonedCheckouts(customerId);
@@ -256,15 +287,35 @@ export async function initCheckout(
         .from(carts)
         .where(eq(carts.customerId, customerId))
         .limit(1);
-      const freshCount = freshCart
+      const freshItems = freshCart
         ? await tx
-            .select({ id: cartItems.id })
+            .select({ variantId: cartItems.variantId, quantity: cartItems.quantity })
             .from(cartItems)
             .where(eq(cartItems.cartId, freshCart.id))
-            .limit(1)
         : [];
-      if (freshCount.length === 0) {
+      if (freshItems.length === 0) {
         throw new ActionError("Cart is empty");
+      }
+      const wanted = new Map(cart.lines.map((line) => [line.variantId, line.quantity]));
+      if (
+        freshItems.length !== wanted.size ||
+        freshItems.some((item) => wanted.get(item.variantId) !== item.quantity)
+      ) {
+        throw new ActionError(BAG_CHANGED);
+      }
+
+      // The coupon's limits, asked again now that no other COD order using it
+      // can be placed until this one is finished.
+      if (couponCode) {
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext(${`coupon:${couponCode}`}))`,
+        );
+        const again = await priceCoupon(
+          { code: couponCode, subtotal: cart.subtotal, customerId },
+          tx,
+        );
+        if (!again.ok) throw new ActionError(again.message);
+        if (again.discount !== discount) throw new ActionError(BAG_CHANGED);
       }
     }
 
@@ -276,13 +327,15 @@ export async function initCheckout(
           sku: productVariants.sku,
           stock: productVariants.stock,
           isActive: productVariants.isActive,
+          productStatus: products.status,
         })
         .from(productVariants)
+        .innerJoin(products, eq(products.id, productVariants.productId))
         .where(eq(productVariants.id, line.variantId))
-        .for("update");
+        .for("update", { of: productVariants });
 
       if (!variant) throw new ActionError(`Variant ${line.variantId} not found`);
-      if (!variant.isActive) {
+      if (!variant.isActive || variant.productStatus !== "active") {
         throw new ActionError(`"${line.productTitle}" is no longer available`);
       }
       if (variant.stock < line.quantity) {

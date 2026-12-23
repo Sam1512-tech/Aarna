@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   calculateOrderGst,
+  currentFinancialYear,
   invoiceSequenceName,
   isInterStateOrder,
   type GstLineInput,
@@ -196,5 +197,17 @@ describe("calculateOrderGst", () => {
     expect(result.lines).toEqual([]);
     expect(result.rateBreakdown).toEqual([]);
     expect(result.taxableAmount).toBe(0);
+  });
+});
+
+describe("currentFinancialYear — by the clock in India", () => {
+  it("turns over at midnight on 1 April in India, not five and a half hours later", () => {
+    expect(currentFinancialYear(new Date("2027-03-31T18:29:59Z"))).toBe("26-27");
+    expect(currentFinancialYear(new Date("2027-03-31T18:30:00Z"))).toBe("27-28");
+  });
+
+  it("covers April to March", () => {
+    expect(currentFinancialYear(new Date("2026-12-23T12:00:00Z"))).toBe("26-27");
+    expect(currentFinancialYear(new Date("2027-01-05T12:00:00Z"))).toBe("26-27");
   });
 });

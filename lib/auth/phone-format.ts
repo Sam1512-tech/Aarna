@@ -16,12 +16,17 @@ export const PHONE_OTP_LENGTH = 6;
  * code, a number with a stray digit, or anything that merely "looks long
  * enough" is refused rather than guessed at — a wrong guess here would send
  * a real SMS (which costs money) to the wrong person.
+ *
+ * Two cities' landlines also come to 10 digits starting 7 or 8 once the leading 0
+ * is gone: Bengaluru (080) and Ahmedabad (079). A landline there starts 2 or 4
+ * after the city code, which no mobile number does.
  */
 export function normalizeIndianMobile(input: string): string | null {
   const digits = input.replace(/\D/g, "");
   let national = digits;
   if (digits.length === 12 && digits.startsWith("91")) national = digits.slice(2);
   else if (digits.length === 11 && digits.startsWith("0")) national = digits.slice(1);
+  if (/^(80|79)[24]/.test(national)) return null;
   return /^[6-9]\d{9}$/.test(national) ? national : null;
 }
 

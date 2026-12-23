@@ -51,18 +51,26 @@ async function isAbandoned(order: {
   if (!order.razorpayOrderId) {
     return Date.now() - order.createdAt.getTime() > SETUP_GRACE_MS;
   }
+  return !(await mayStillBePaid(order.razorpayOrderId));
+}
+
+/**
+ * Whether Razorpay has (or may yet get) money for this order. Only a clear "no"
+ * is false: when Razorpay can't be reached in time the answer is "maybe", so
+ * nobody is told a payment failed, or loses their pieces, over a slow reply.
+ */
+export async function mayStillBePaid(razorpayOrderId: string): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const live = await Promise.race([
-      hasLivePayment(order.razorpayOrderId),
+    return await Promise.race([
+      hasLivePayment(razorpayOrderId),
       new Promise<true>((resolve) => {
         timer = setTimeout(() => resolve(true), RAZORPAY_WAIT_MS);
       }),
     ]);
-    return !live;
   } catch (err) {
-    console.error(`[checkout] couldn't check payments for ${order.orderNumber}:`, err);
-    return false;
+    console.error(`[checkout] couldn't check payments for ${razorpayOrderId}:`, err);
+    return true;
   } finally {
     clearTimeout(timer);
   }

@@ -88,6 +88,7 @@ export function SignupView({
           email,
           password,
           fullName: fullName.trim(),
+          next: nextPath,
         });
         if (!result.ok) {
           setError(result.message ?? "Couldn't create account. Please try again.");

@@ -18,6 +18,15 @@ const h = vi.hoisted(() => ({
   /** What successive findCustomerForAuthUser calls answer. */
   lookups: [] as Array<unknown>,
   lookupCalls: 0,
+  cookies: {} as Record<string, { value: string; options: Record<string, unknown> }>,
+}));
+
+vi.mock("next/headers", () => ({
+  cookies: async () => ({
+    get: (name: string) => h.cookies[name],
+    set: (name: string, value: string, options: Record<string, unknown>) =>
+      void (h.cookies[name] = { value, options }),
+  }),
 }));
 
 vi.mock("@/lib/db", () => ({
@@ -65,6 +74,7 @@ beforeEach(() => {
   h.sessionUser = null;
   h.lookups = [];
   h.lookupCalls = 0;
+  h.cookies = {};
   vi.spyOn(console, "error").mockImplementation(() => undefined);
 });
 
@@ -117,5 +127,24 @@ describe("getCurrentCustomer", () => {
     expect(await getCurrentCustomer()).toBe(created);
     expect(h.inserted).toHaveLength(1);
     expect(h.inserted[0]).toMatchObject({ id: "auth-id", email: "asha@example.com" });
+  });
+});
+
+describe("signup — where to go once the email is confirmed", () => {
+  it("remembers the page they were heading to, for an hour, only for the confirmation link", async () => {
+    h.signUpUser = { id: "real-user-id", identities: [{ provider: "email" }] };
+    await signup({ ...INPUT, next: "/checkout" });
+    expect(h.cookies.aarna_after_confirm).toMatchObject({
+      value: "/checkout",
+      options: { httpOnly: true, sameSite: "lax", maxAge: 3600, path: "/auth/callback" },
+    });
+  });
+
+  it("never remembers another website", async () => {
+    h.signUpUser = { id: "real-user-id", identities: [{ provider: "email" }] };
+    for (const next of ["https://evil.example", "//evil.example", "/\\evil.example"]) {
+      await signup({ ...INPUT, next });
+      expect(h.cookies.aarna_after_confirm.value).toBe("/account");
+    }
   });
 });

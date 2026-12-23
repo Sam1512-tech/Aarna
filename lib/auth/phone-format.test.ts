@@ -13,6 +13,8 @@ describe("normalizeIndianMobile", () => {
     ["  (98765) 43210  ", "9876543210"],
     ["6000000000", "6000000000"],
     ["7999999999", "7999999999"],
+    ["7975639485", "7975639485"], // starts 79 like an Ahmedabad landline, but is a mobile
+    ["8012345678", "8012345678"],
   ])("accepts %j as %s", (input, expected) => {
     expect(normalizeIndianMobile(input)).toBe(expected);
   });
@@ -27,6 +29,9 @@ describe("normalizeIndianMobile", () => {
     ["0876543210"], // 10 digits starting 0
     ["+1 415 555 2671"], // a US number
     ["+44 7911 123456"], // a UK mobile
+    ["080 2345 6789"], // a Bengaluru landline
+    ["+91 80 4123 4567"],
+    ["079 2658 1234"], // an Ahmedabad landline
   ])("rejects %j", (input) => {
     expect(normalizeIndianMobile(input)).toBeNull();
   });

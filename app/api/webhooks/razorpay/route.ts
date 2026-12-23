@@ -98,7 +98,7 @@ export async function POST(req: Request) {
           console.error("[razorpay webhook] coupon usage increment failed:", err);
         }
 
-        // Per-customer limit: applyCoupon's own pre-payment check only sees
+        // Per-customer limit: priceCoupon's pre-payment check only sees
         // ALREADY-PAID redemptions, so it's TOCTOU-racy against two
         // concurrent checkouts by the same customer — both can pass before
         // either finishes paying. Detected here, after the fact, same

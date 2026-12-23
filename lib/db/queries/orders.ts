@@ -293,8 +293,8 @@ export async function markOrderPaid(
  *
  * Returns false if the limit was already reached by other concurrent paid
  * orders. That race is real and not narrow: because the counter is no
- * longer touched at order-creation time, `applyCoupon`'s own limit check
- * (lib/actions/cart.ts) stays "not yet reached" for every order created
+ * longer touched at order-creation time, `priceCoupon`'s own limit check
+ * (lib/cart/coupon.ts) stays "not yet reached" for every order created
  * before ANY of them finishes paying — a window that spans the whole
  * checkout-to-payment-capture latency, up to CHECKOUT_HOLD_MINUTES for an
  * order that sits pending the whole time. For a heavily-publicized
@@ -324,9 +324,9 @@ export async function incrementCouponUsage(couponCode: string): Promise<boolean>
 
 /**
  * Detects (after the fact — never blocks) whether a customer's paid orders
- * against one coupon now exceed its perCustomerLimit. applyCoupon's own
- * pre-payment check (lib/actions/cart.ts) only sees redemptions that have
- * ALREADY landed as paid, so it closes the sequential-reuse case (apply,
+ * against one coupon now exceed its perCustomerLimit. priceCoupon's own
+ * pre-payment check (lib/cart/coupon.ts) only sees online redemptions that
+ * have ALREADY landed as paid, so it closes the sequential-reuse case (apply,
  * pay, try again later) but is genuinely TOCTOU-racy against two
  * concurrent checkouts for the same customer+coupon: both can see 0 prior
  * paid redemptions and both go on to pay, exactly mirroring the same class
@@ -1677,8 +1677,11 @@ export function buildInvoiceData(
     interState,
   );
 
+  // The date in India: servers run on UTC, which put yesterday's date on
+  // everything ordered between midnight and 5:30 AM.
   const fmt = (d: Date) =>
     d.toLocaleDateString("en-IN", {
+      timeZone: "Asia/Kolkata",
       day: "2-digit",
       month: "2-digit",
       year: "numeric",

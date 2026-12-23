@@ -22,6 +22,8 @@ import {
 } from "lucide-react";
 import { useTransition } from "react";
 import { logout } from "@/lib/actions/auth";
+import { clearStoredCoupon } from "@/lib/cart/coupon-storage";
+import { clearCheckoutDraft } from "@/lib/checkout/draft";
 
 interface NavItem {
   href: string;
@@ -59,6 +61,9 @@ export function AdminShell({ displayName, children }: AdminShellProps) {
   function handleSignOut() {
     startTransition(async () => {
       await logout();
+      // Same as the customer's sign-out: leave nothing for the next person here.
+      clearCheckoutDraft();
+      clearStoredCoupon();
       window.location.href = "/";
     });
   }

@@ -87,7 +87,12 @@ export async function POST(req: Request): Promise<Response> {
     case "recovery":
       templateKey = "password_reset";
       subject = "Reset your password — Aarna";
-      data = { resetUrl: actionUrl };
+      // Our own page, not Supabase's: see app/auth/confirm/route.ts.
+      data = {
+        resetUrl:
+          `${process.env.NEXT_PUBLIC_APP_URL}/auth/confirm` +
+          `?token_hash=${encodeURIComponent(email_data.token_hash)}&type=recovery`,
+      };
       break;
     case "signup": {
       // Supabase sends "signup" for TWO different things:

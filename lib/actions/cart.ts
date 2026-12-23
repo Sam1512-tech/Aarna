@@ -1,6 +1,6 @@
 "use server";
 
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { cookies } from "next/headers";
 import { db, schema } from "@/lib/db";
@@ -9,10 +9,7 @@ import type { CartLine, CartState } from "@/lib/types";
 import { ActionError } from "@/lib/action-error";
 import { checkRateLimit, getClientIp, RATE_LIMITS } from "@/lib/security/rate-limit";
 import { findCustomerForAuthUser } from "@/lib/db/queries/customer-lookup";
-
-// Razorpay's documented minimum chargeable amount for INR orders is ₹1.
-// Used to cap coupon discounts — see applyCoupon.
-const MIN_PAYABLE_AMOUNT_PAISE = 100;
+import { priceCoupon } from "@/lib/cart/coupon";
 
 const {
   carts,
@@ -20,8 +17,6 @@ const {
   productVariants,
   products,
   productImages,
-  coupons,
-  orders,
 } = schema;
 
 const GUEST_COOKIE = "aarna_cart";
@@ -143,11 +138,14 @@ async function hydrateCart(cartId: string): Promise<CartState> {
       unitPrice: productVariants.price,
       stock: productVariants.stock,
       isActive: productVariants.isActive,
+      productStatus: products.status,
     })
     .from(cartItems)
     .innerJoin(productVariants, eq(productVariants.id, cartItems.variantId))
     .innerJoin(products, eq(products.id, productVariants.productId))
-    .where(eq(cartItems.cartId, cartId));
+    .where(eq(cartItems.cartId, cartId))
+    // Without an order, lines could swap places after a quantity change.
+    .orderBy(asc(cartItems.addedAt), asc(cartItems.id));
 
   if (rows.length === 0) return EMPTY_CART;
 
@@ -170,10 +168,10 @@ async function hydrateCart(cartId: string): Promise<CartState> {
   }
 
   const lines: CartLine[] = rows.map((r) => {
-    // A deactivated variant is exactly as unavailable to buy as zero stock —
-    // collapse both into one honest number rather than a separate flag the
-    // UI has to remember to check too.
-    const stock = r.isActive ? r.stock : 0;
+    // A deactivated size, or a product taken off the shop, is exactly as
+    // unavailable to buy as zero stock — collapse them into one honest number
+    // rather than a separate flag the UI has to remember to check too.
+    const stock = r.isActive && r.productStatus === "active" ? r.stock : 0;
     return {
       variantId: r.variantId,
       productId: r.productId,
@@ -221,13 +219,14 @@ export async function addToCart(
       id: productVariants.id,
       stock: productVariants.stock,
       isActive: productVariants.isActive,
+      productStatus: products.status,
       title: products.title,
     })
     .from(productVariants)
     .innerJoin(products, eq(products.id, productVariants.productId))
     .where(eq(productVariants.id, variantId))
     .limit(1);
-  if (!variant[0] || !variant[0].isActive) {
+  if (!variant[0] || !variant[0].isActive || variant[0].productStatus !== "active") {
     throw new ActionError("This item is no longer available");
   }
 
@@ -253,7 +252,9 @@ export async function addToCart(
     const remaining = Math.max(0, variant[0].stock - alreadyInCart);
     throw new ActionError(
       remaining <= 0
-        ? `"${variant[0].title}" just sold out`
+        ? alreadyInCart > 0 && variant[0].stock > 0
+          ? `You already have the last ${variant[0].stock} of "${variant[0].title}" in your bag`
+          : `"${variant[0].title}" just sold out`
         : `Only ${remaining} more of "${variant[0].title}" available${alreadyInCart > 0 ? ` — you already have ${alreadyInCart} in your bag` : ""}`,
     );
   }
@@ -305,9 +306,14 @@ export async function removeFromCart(variantId: string): Promise<CartState> {
   return hydrateCart(cartId);
 }
 
-export async function applyCoupon(
-  code: string,
-): Promise<{ ok: boolean; message: string; cart: CartState; discount: number }> {
+export async function applyCoupon(code: string): Promise<{
+  ok: boolean;
+  message: string;
+  cart: CartState;
+  discount: number;
+  /** The coupon wasn't judged at all (too many tries) — don't throw it away. */
+  tryLater?: boolean;
+}> {
   const cart = await getCart();
 
   const ip = await getClientIp();
@@ -318,107 +324,18 @@ export async function applyCoupon(
       message: "Too many coupon attempts — please wait a few minutes and try again.",
       cart,
       discount: 0,
+      tryLater: true,
     };
   }
 
-  const coupon = await db
-    .select()
-    .from(coupons)
-    .where(eq(coupons.code, code.trim().toUpperCase()))
-    .limit(1);
-
-  if (!coupon[0]) {
-    return { ok: false, message: "Invalid coupon code", cart, discount: 0 };
-  }
-
-  const c = coupon[0];
-
-  if (!c.isActive) {
-    return { ok: false, message: "Coupon is not active", cart, discount: 0 };
-  }
-  if (c.startsAt && new Date(c.startsAt) > new Date()) {
-    return { ok: false, message: "Coupon isn't active yet", cart, discount: 0 };
-  }
-  if (c.expiresAt && new Date(c.expiresAt) < new Date()) {
-    return { ok: false, message: "Coupon has expired", cart, discount: 0 };
-  }
-  if (c.usageLimit !== null && c.usedCount >= c.usageLimit) {
-    return { ok: false, message: "Coupon usage limit reached", cart, discount: 0 };
-  }
-
-  // Per-customer redemption limit. Only enforceable for signed-in customers
-  // (guest carts have no stable identity to count redemptions against — but
-  // checkout requires sign-in anyway, see requireCheckoutCustomer in
-  // checkout.ts, so this always applies by the time an order is actually
-  // placed). Counts actual PAID redemptions, not abandoned/failed checkouts —
-  // matches how usage is counted at payment-confirmation time in
-  // incrementCouponUsage (lib/db/queries/orders.ts).
-  //
-  // This pre-payment check is a UX nicety, not the real enforcement — it
-  // only sees redemptions that have ALREADY landed as paid, so it closes
-  // the sequential-reuse case (apply, pay, try applying again on a later
-  // order) but is genuinely TOCTOU-racy against two concurrent checkouts
-  // for the same customer+coupon (two tabs, a retried request): both can
-  // see 0 prior paid redemptions here and both go on to pay. The real,
-  // atomic enforcement is checkCouponPerCustomerOverage
-  // (lib/db/queries/orders.ts), called from the payment.captured webhook
-  // once payment is actually confirmed — same "never block a captured
-  // payment, alert an admin instead" tradeoff as incrementCouponUsage's
-  // own handling of the coupon's global usageLimit, just detected here
-  // too so the overwhelmingly common non-racing case gets a real
-  // rejection message instead of only ever finding out after paying.
-  const customerId = await getCurrentCustomerId();
-  if (customerId) {
-    const priorRedemptions = await db
-      .select({ count: sql<number>`count(*)::int` })
-      .from(orders)
-      .where(
-        and(
-          eq(orders.customerId, customerId),
-          eq(orders.couponCode, c.code),
-          inArray(orders.paymentStatus, ["paid", "partially_refunded", "refunded"]),
-        ),
-      );
-    const timesUsed = priorRedemptions[0]?.count ?? 0;
-    if (timesUsed >= c.perCustomerLimit) {
-      return {
-        ok: false,
-        message: "You've already used this coupon the maximum number of times",
-        cart,
-        discount: 0,
-      };
-    }
-  }
-
-  if (cart.subtotal < c.minOrderAmount) {
-    return {
-      ok: false,
-      message: `Minimum order amount is ₹${c.minOrderAmount / 100}`,
-      cart,
-      discount: 0,
-    };
-  }
-
-  const rawDiscount =
-    c.type === "flat"
-      ? Math.min(c.value, cart.subtotal)
-      : Math.round((cart.subtotal * c.value) / 100);
-
-  // Cap the discount so at least MIN_PAYABLE_AMOUNT_PAISE remains payable.
-  // Before shipping became free site-wide, a flat shipping fee always kept
-  // the checkout total at ₹99+ even under a 100%-off coupon (or a flat
-  // coupon >= subtotal, both allowed by the admin coupon form — percent
-  // caps at 100, flat has no upper bound). Now that shipping is ₹0, that
-  // fee no longer pads the total, so a fully-offsetting coupon would zero
-  // it out exactly — which initCheckout's own "total <= 0" guard then
-  // rejects outright, hard-blocking checkout with no way to pay (this app
-  // has no zero-payment order path; Razorpay itself has a real minimum
-  // chargeable amount). Capping here, in the one function both the cart
-  // preview and initCheckout's server-side total both call, keeps a
-  // maximal coupon from making an order impossible to actually pay for.
-  const discount = Math.max(0, Math.min(rawDiscount, cart.subtotal - MIN_PAYABLE_AMOUNT_PAISE));
-
-  return { ok: true, message: "Coupon applied", cart, discount };
+  const priced = await priceCoupon({
+    code,
+    subtotal: cart.subtotal,
+    customerId: await getCurrentCustomerId(),
+  });
+  return priced.ok
+    ? { ok: true, message: "Coupon applied", cart, discount: priced.discount }
+    : { ok: false, message: priced.message, cart, discount: 0 };
 }
 
 export async function mergeGuestCartOnLogin(): Promise<CartState> {
@@ -479,28 +396,49 @@ export async function mergeGuestCartOnLogin(): Promise<CartState> {
           .limit(1);
   }
 
-  // Move all guest items into user cart — on conflict, sum quantities
-  const guestItems = await db
-    .select()
-    .from(cartItems)
-    .where(eq(cartItems.cartId, guestCart[0].id));
+  // Move the guest pieces over and drop the guest bag in one go, so a failure
+  // half-way can't leave some of them counted twice on the next sign-in. The
+  // lock makes a second sign-in at the same moment wait, then find nothing left.
+  await db.transaction(async (tx) => {
+    const [locked] = await tx
+      .select({ id: carts.id })
+      .from(carts)
+      .where(eq(carts.id, guestCart[0].id))
+      .for("update");
+    if (!locked) return;
 
-  for (const item of guestItems) {
-    await db
-      .insert(cartItems)
-      .values({
-        cartId: userCart[0].id,
-        variantId: item.variantId,
-        quantity: item.quantity,
+    const guestItems = await tx
+      .select({
+        variantId: cartItems.variantId,
+        quantity: cartItems.quantity,
+        addedAt: cartItems.addedAt,
+        stock: productVariants.stock,
       })
-      .onConflictDoUpdate({
-        target: [cartItems.cartId, cartItems.variantId],
-        set: { quantity: sql`${cartItems.quantity} + ${item.quantity}` },
-      });
-  }
+      .from(cartItems)
+      .innerJoin(productVariants, eq(productVariants.id, cartItems.variantId))
+      .where(eq(cartItems.cartId, guestCart[0].id));
 
-  // Delete guest cart and clear cookie
-  await db.delete(carts).where(eq(carts.id, guestCart[0].id));
+    for (const item of guestItems) {
+      // Both bags may hold the same piece, so the sum is capped at what's in
+      // stock — but never below what the account's own bag already had.
+      await tx
+        .insert(cartItems)
+        .values({
+          cartId: userCart[0].id,
+          variantId: item.variantId,
+          quantity: item.quantity,
+          addedAt: item.addedAt,
+        })
+        .onConflictDoUpdate({
+          target: [cartItems.cartId, cartItems.variantId],
+          set: {
+            quantity: sql`GREATEST(${cartItems.quantity}, LEAST(${cartItems.quantity} + ${item.quantity}::int, ${item.stock}::int))`,
+          },
+        });
+    }
+
+    await tx.delete(carts).where(eq(carts.id, guestCart[0].id));
+  });
   cookieStore.delete(GUEST_COOKIE);
 
   await touchCart(userCart[0].id);
