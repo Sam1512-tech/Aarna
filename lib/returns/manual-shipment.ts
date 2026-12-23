@@ -15,7 +15,12 @@
  * `orders.awb_number` (`markOrderShippedManually`).
  */
 
+import { OUTBOUND_AWB_MAX } from "./limits";
+
 export const MANUAL_SHIPMENT_PREFIX = "MANUAL:";
+
+/** Room left for "carrier · reference" once the prefix is in the column. */
+export const MANUAL_SHIPMENT_TEXT_MAX = OUTBOUND_AWB_MAX - MANUAL_SHIPMENT_PREFIX.length;
 
 /** The SQL LIKE pattern matching every manually-recorded shipment reference. */
 export const MANUAL_SHIPMENT_LIKE = `${MANUAL_SHIPMENT_PREFIX}%`;
@@ -23,4 +28,9 @@ export const MANUAL_SHIPMENT_LIKE = `${MANUAL_SHIPMENT_PREFIX}%`;
 /** True for a reference recorded by hand rather than a real Delhivery waybill. */
 export function isManualShipmentRef(ref: string | null | undefined): boolean {
   return typeof ref === "string" && ref.startsWith(MANUAL_SHIPMENT_PREFIX);
+}
+
+/** "Porter · ORD-9921", or just "Porter" when there's no tracking reference. */
+export function manualShipmentText(carrier: string, reference?: string | null): string {
+  return [carrier.trim(), reference?.trim()].filter(Boolean).join(" · ");
 }

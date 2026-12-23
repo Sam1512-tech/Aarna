@@ -3,6 +3,8 @@ import {
   isManualShipmentRef,
   MANUAL_SHIPMENT_LIKE,
   MANUAL_SHIPMENT_PREFIX,
+  MANUAL_SHIPMENT_TEXT_MAX,
+  manualShipmentText,
 } from "./manual-shipment";
 
 describe("manual shipment references", () => {
@@ -27,5 +29,16 @@ describe("manual shipment references", () => {
   it("builds the SQL pattern from the same prefix", () => {
     expect(MANUAL_SHIPMENT_LIKE).toBe(`${MANUAL_SHIPMENT_PREFIX}%`);
     expect(MANUAL_SHIPMENT_LIKE).toBe("MANUAL:%");
+  });
+
+  it("joins the courier and its reference, and drops an empty reference", () => {
+    expect(manualShipmentText(" Porter ", " ORD-9921 ")).toBe("Porter · ORD-9921");
+    expect(manualShipmentText("hand-delivered", "  ")).toBe("hand-delivered");
+    expect(manualShipmentText("hand-delivered")).toBe("hand-delivered");
+  });
+
+  it("leaves room for the prefix in the 60-character column", () => {
+    const longest = MANUAL_SHIPMENT_PREFIX + "x".repeat(MANUAL_SHIPMENT_TEXT_MAX);
+    expect(longest).toHaveLength(60);
   });
 });
