@@ -15,20 +15,11 @@ import {
 } from "@/components/admin/admin-form";
 import { createProduct } from "@/lib/actions/admin/products";
 import { actionErrorMessage } from "@/lib/action-error";
+import { RUPEE_INPUT_ERROR, parseRupeesToPaise } from "@/lib/money";
 
 interface CategoryOption {
   id: string;
   name: string;
-}
-
-/**
- * MRP and selling price live in the UI as rupees for readability, but the
- * backend action expects paise. Convert on submit.
- */
-function rupeesToPaise(v: string) {
-  const num = Number.parseFloat(v);
-  if (!Number.isFinite(num) || num < 0) return NaN;
-  return Math.round(num * 100);
 }
 
 export function NewProductForm({ categories }: { categories: CategoryOption[] }) {
@@ -50,23 +41,23 @@ export function NewProductForm({ categories }: { categories: CategoryOption[] })
   const suggestedSlug = useMemo(() => slugify(title), [title]);
   const effectiveSlug = slugEdited ? slug : suggestedSlug;
 
-  const priceValid = priceRupees.length > 0 && !Number.isNaN(rupeesToPaise(priceRupees));
-  const mrpValid = mrpRupees.length === 0 || !Number.isNaN(rupeesToPaise(mrpRupees));
+  const basePrice = parseRupeesToPaise(priceRupees);
+  const mrp = mrpRupees.trim() ? parseRupeesToPaise(mrpRupees) : null;
+  const priceError = priceRupees.trim() && basePrice === null ? RUPEE_INPUT_ERROR : undefined;
+  const mrpError = mrpRupees.trim() && mrp === null ? RUPEE_INPUT_ERROR : undefined;
   const canSubmit =
     title.trim().length >= 2 &&
     effectiveSlug.length >= 2 &&
-    priceValid &&
-    mrpValid &&
+    basePrice !== null &&
+    !mrpError &&
     !pending;
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!canSubmit) return;
+    if (!canSubmit || basePrice === null) return;
     setError(null);
     startTransition(async () => {
       try {
-        const basePrice = rupeesToPaise(priceRupees);
-        const mrp = mrpRupees.length > 0 ? rupeesToPaise(mrpRupees) : undefined;
         const product = await createProduct({
           title: title.trim(),
           slug: effectiveSlug,
@@ -74,7 +65,7 @@ export function NewProductForm({ categories }: { categories: CategoryOption[] })
           fabric: fabric.trim() || undefined,
           washCare: washCare.trim() || undefined,
           basePrice,
-          mrp,
+          mrp: mrp ?? undefined,
           categoryId: categoryId || undefined,
           status: publishNow ? "active" : "draft",
         });
@@ -143,7 +134,7 @@ export function NewProductForm({ categories }: { categories: CategoryOption[] })
         title="Pricing"
         description="Enter amounts in rupees. Both selling price and MRP show on the hang tag."
       >
-        <Field label="Selling price (₹)" required>
+        <Field label="Selling price (₹)" required error={priceError}>
           <TextInput
             inputMode="decimal"
             value={priceRupees}
@@ -154,6 +145,7 @@ export function NewProductForm({ categories }: { categories: CategoryOption[] })
         <Field
           label="MRP (₹)"
           hint="Required by legal metrology if selling at a discount. Leave blank if same as selling price."
+          error={mrpError}
         >
           <TextInput
             inputMode="decimal"

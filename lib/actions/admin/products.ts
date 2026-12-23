@@ -8,8 +8,11 @@ import { sortBySize } from "@/lib/sizes";
 import type { Product, ProductWithVariants } from "@/lib/types";
 import { ActionError } from "@/lib/action-error";
 import { logAdminAction } from "@/lib/audit/log-admin-action";
+import type { VariantChanges } from "@/lib/admin/variant-changes";
+import { inLockOrder } from "@/lib/db/queries/inventory";
 import { applyProductImageOrder } from "@/lib/db/queries/product-images";
 import { isUniqueViolation } from "@/lib/db/pg-error";
+import { formatINR } from "@/lib/utils";
 
 const {
   products,
@@ -25,11 +28,9 @@ const {
 /**
  * Throws a friendly error if any variant has been ordered — order_items has
  * no cascade on variantId (by design, preserves order history), so a hard
- * delete would otherwise surface as a raw FK-violation error. Stale cart_items
- * referencing these variants are cleared here too: unlike orders, a cart is
- * not a historical record, so it shouldn't block deleting a variant/product.
+ * delete would otherwise surface as a raw FK-violation error.
  */
-async function clearCartsAndGuardOrders(variantIds: string[]): Promise<void> {
+async function guardOrderedVariants(variantIds: string[]): Promise<void> {
   if (variantIds.length === 0) return;
 
   const ordered = await db
@@ -41,8 +42,6 @@ async function clearCartsAndGuardOrders(variantIds: string[]): Promise<void> {
       "Can't delete — this has already been ordered by a customer. Archive it instead to hide it from the storefront while keeping order history intact.",
     );
   }
-
-  await db.delete(cartItems).where(inArray(cartItems.variantId, variantIds));
 }
 
 /**
@@ -79,6 +78,7 @@ async function guardDesiredVariantReferences(variantIds: string[]): Promise<void
 }
 
 type ProductStatus = "draft" | "active" | "archived";
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -105,6 +105,26 @@ function validatePrice(value: number, label: string): number {
     throw new ActionError(`${label} must be a non-negative integer in paise`);
   }
   return value;
+}
+
+function validateStock(value: number): number {
+  if (!Number.isInteger(value) || value < 0) {
+    throw new ActionError("Stock must be a whole number, 0 or more");
+  }
+  return value;
+}
+
+/** No MRP on the product means the selling price is the MRP, so nothing to check. */
+function assertWithinMrp(price: number, mrp: number | null, what: string): void {
+  if (mrp !== null && price > mrp) {
+    throw new ActionError(
+      `${what} is priced at ${formatINR(price)}, above the MRP of ${formatINR(mrp)}. Lower that price or raise the MRP first.`,
+    );
+  }
+}
+
+function describeVariant(v: { size: string | null; color: string | null; sku: string }): string {
+  return v.size ? `Size ${[v.size, v.color].filter(Boolean).join(" / ")}` : v.sku;
 }
 
 function revalidateProductConsumers(slug?: string) {
@@ -246,12 +266,11 @@ async function insertVariantRetryingSku(
     sku = await generateUniqueSku(styleCode, input.color, input.size);
   }
 
-  await assertConsistentColorTagging(
-    productId,
-    null,
-    input.color?.trim() || null,
-    true,
-  );
+  const siblings = await db
+    .select({ color: productVariants.color })
+    .from(productVariants)
+    .where(and(eq(productVariants.productId, productId), eq(productVariants.isActive, true)));
+  assertConsistentColorTagging([input.color?.trim() || null, ...siblings.map((s) => s.color)]);
 
   const maxAttempts = isGenerated ? MAX_UNIQUE_RETRY_ATTEMPTS : 1;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -328,7 +347,7 @@ export async function getAdminProducts(
       .select()
       .from(products)
       .where(whereClause)
-      .orderBy(desc(products.createdAt))
+      .orderBy(desc(products.createdAt), desc(products.id))
       .limit(pageSize)
       .offset(offset),
     db
@@ -459,72 +478,144 @@ export interface UpdateProductInput {
   status?: ProductStatus;
 }
 
+export interface UpdateProductResult {
+  product: Product;
+  /** Sizes whose price followed the new selling price. */
+  movedVariantIds: string[];
+  /** Sizes left alone because they were priced on their own. */
+  keptOwnPrice: number;
+}
+
+/**
+ * Customers are charged the size's own price, not the product's selling price,
+ * so a new selling price has to reach the sizes: the ones still on the old
+ * selling price follow it, the ones priced differently on purpose stay. Stock is
+ * never touched here.
+ */
 export async function updateProduct(
   id: string,
   input: UpdateProductInput,
-): Promise<Product> {
+): Promise<UpdateProductResult> {
   const admin = await requireAdmin();
 
-  const existing = await db
-    .select()
-    .from(products)
-    .where(eq(products.id, id))
-    .limit(1);
-  if (!existing[0]) throw new ActionError("Product not found");
+  const result = await db.transaction(async (tx) => {
+    // Locked, so "the old selling price" is the one in the database and not
+    // whatever this admin's screen still shows.
+    const [current] = await tx
+      .select()
+      .from(products)
+      .where(eq(products.id, id))
+      .for("update");
+    if (!current) throw new ActionError("Product not found");
 
-  const patch: Partial<typeof products.$inferInsert> = { updatedAt: new Date() };
+    const patch: Partial<typeof products.$inferInsert> = { updatedAt: new Date() };
 
-  if (input.title !== undefined) {
-    const trimmed = input.title.trim();
-    if (!trimmed) throw new ActionError("Product title cannot be empty");
-    patch.title = trimmed;
-  }
-
-  if (input.slug !== undefined) {
-    const newSlug = validateSlug(input.slug);
-    if (newSlug !== existing[0].slug) {
-      const collision = await db
-        .select({ id: products.id })
-        .from(products)
-        .where(eq(products.slug, newSlug))
-        .limit(1);
-      if (collision[0]) throw new ActionError(`Slug "${newSlug}" is already taken`);
+    if (input.title !== undefined) {
+      const trimmed = input.title.trim();
+      if (!trimmed) throw new ActionError("Product title cannot be empty");
+      patch.title = trimmed;
     }
-    patch.slug = newSlug;
-  }
 
-  if (input.description !== undefined) patch.description = input.description;
-  if (input.fabric !== undefined) patch.fabric = input.fabric;
-  if (input.washCare !== undefined) patch.washCare = input.washCare;
+    if (input.slug !== undefined) {
+      const newSlug = validateSlug(input.slug);
+      if (newSlug !== current.slug) {
+        const collision = await tx
+          .select({ id: products.id })
+          .from(products)
+          .where(eq(products.slug, newSlug))
+          .limit(1);
+        if (collision[0]) throw new ActionError(`Slug "${newSlug}" is already taken`);
+      }
+      patch.slug = newSlug;
+    }
 
-  if (input.basePrice !== undefined) {
-    patch.basePrice = validatePrice(input.basePrice, "Selling price");
-  }
+    if (input.description !== undefined) patch.description = input.description;
+    if (input.fabric !== undefined) patch.fabric = input.fabric;
+    if (input.washCare !== undefined) patch.washCare = input.washCare;
+    if (input.categoryId !== undefined) patch.categoryId = input.categoryId;
+    if (input.status !== undefined) patch.status = input.status;
 
-  if (input.mrp !== undefined) {
-    patch.mrp = input.mrp === null ? null : validatePrice(input.mrp, "MRP");
-  }
+    if (input.basePrice !== undefined) {
+      patch.basePrice = validatePrice(input.basePrice, "Selling price");
+    }
+    if (input.mrp !== undefined) {
+      patch.mrp = input.mrp === null ? null : validatePrice(input.mrp, "MRP");
+    }
 
-  const finalBase = patch.basePrice ?? existing[0].basePrice;
-  const finalMrp = patch.mrp === undefined ? existing[0].mrp : patch.mrp;
-  if (finalMrp !== null && finalMrp < finalBase) {
-    throw new ActionError("MRP cannot be lower than the selling price");
-  }
+    const basePrice = patch.basePrice ?? current.basePrice;
+    const mrp = patch.mrp === undefined ? current.mrp : patch.mrp;
+    if (mrp !== null && mrp < basePrice) {
+      throw new ActionError("MRP cannot be lower than the selling price");
+    }
 
-  if (input.categoryId !== undefined) patch.categoryId = input.categoryId;
-  if (input.status !== undefined) patch.status = input.status;
+    let movedVariantIds: string[] = [];
+    let keptOwnPrice = 0;
+    const priceChanged = basePrice !== current.basePrice;
+    if (priceChanged || mrp !== current.mrp) {
+      // Locked in id order, the order a checkout locks sizes in, so the two
+      // wait for each other instead of deadlocking.
+      const sizes = await tx
+        .select({
+          id: productVariants.id,
+          size: productVariants.size,
+          color: productVariants.color,
+          sku: productVariants.sku,
+          price: productVariants.price,
+        })
+        .from(productVariants)
+        .where(eq(productVariants.productId, id))
+        .orderBy(asc(productVariants.id))
+        .for("update");
 
-  const [updated] = await db
-    .update(products)
-    .set(patch)
-    .where(eq(products.id, id))
-    .returning();
+      const ownPrice = sizes.filter((v) => v.price !== current.basePrice);
+      for (const v of ownPrice) assertWithinMrp(v.price, mrp, describeVariant(v));
 
-  revalidateProductConsumers(updated.slug);
+      if (priceChanged) {
+        movedVariantIds = sizes.filter((v) => v.price === current.basePrice).map((v) => v.id);
+        keptOwnPrice = ownPrice.filter((v) => v.price !== basePrice).length;
+        if (movedVariantIds.length > 0) {
+          await tx
+            .update(productVariants)
+            .set({ price: basePrice })
+            .where(inArray(productVariants.id, movedVariantIds));
+        }
+      }
+    }
+
+    const [product] = await tx
+      .update(products)
+      .set(patch)
+      .where(eq(products.id, id))
+      .returning();
+    return { product, movedVariantIds, keptOwnPrice };
+  });
+
+  revalidateProductConsumers(result.product.slug);
   await logAdminAction(admin.id, "product.update", "product", id, {
     changes: input,
+    ...(result.movedVariantIds.length > 0
+      ? { sizePricesChanged: result.movedVariantIds.length }
+      : {}),
   });
-  return updated;
+  return result;
+}
+
+/**
+ * Deletes sizes (or their whole product) together with the bag lines holding
+ * them. Unlike an order, a bag is not a record, so it doesn't block a delete.
+ * It is only cleared once every check has passed and in the same transaction:
+ * a refused delete must not empty customers' bags.
+ */
+async function deleteWithCartLines(
+  variantIds: string[],
+  remove: (tx: Tx) => Promise<unknown>,
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    if (variantIds.length > 0) {
+      await tx.delete(cartItems).where(inArray(cartItems.variantId, variantIds));
+    }
+    await remove(tx);
+  });
 }
 
 export async function deleteProduct(id: string): Promise<{ ok: true }> {
@@ -542,11 +633,11 @@ export async function deleteProduct(id: string): Promise<{ ok: true }> {
     .from(productVariants)
     .where(eq(productVariants.productId, id));
   const variantIds = variants.map((v) => v.id);
-  await clearCartsAndGuardOrders(variantIds);
+  await guardOrderedVariants(variantIds);
   await guardDesiredVariantReferences(variantIds);
 
   // Variants + images cascade-delete via FK ON DELETE CASCADE in schema
-  await db.delete(products).where(eq(products.id, id));
+  await deleteWithCartLines(variantIds, (tx) => tx.delete(products).where(eq(products.id, id)));
 
   revalidateProductConsumers(existing[0].slug);
   await logAdminAction(admin.id, "product.delete", "product", id);
@@ -562,41 +653,13 @@ export async function deleteProduct(id: string): Promise<{ ok: true }> {
  * against that selection; one stray non-null colour on an otherwise
  * colourless product silently makes every other size look sold out despite
  * having stock (this exact bug shipped on Floral Corset Dress — a single
- * variant's colour field held "1" while its siblings were all null). Called
- * before any write that could change a variant's colour or active state,
- * with the state that write would leave the product looking like.
+ * variant's colour field held "1" while its siblings were all null). Pass the
+ * colours of every active size as the write would leave them.
  */
-async function assertConsistentColorTagging(
-  productId: string,
-  excludeVariantId: string | null,
-  resultingColor: string | null,
-  resultingIsActive: boolean,
-): Promise<void> {
-  if (!resultingIsActive) return; // inactive variants never render, don't count
-
-  const siblings = await db
-    .select({ color: productVariants.color })
-    .from(productVariants)
-    .where(
-      excludeVariantId
-        ? and(
-            eq(productVariants.productId, productId),
-            eq(productVariants.isActive, true),
-            ne(productVariants.id, excludeVariantId),
-          )
-        : and(
-            eq(productVariants.productId, productId),
-            eq(productVariants.isActive, true),
-          ),
-    );
-
-  const colors = [resultingColor, ...siblings.map((s) => s.color)];
-  const hasTagged = colors.some((c) => c !== null);
-  const hasUntagged = colors.some((c) => c === null);
-
-  if (hasTagged && hasUntagged) {
+function assertConsistentColorTagging(activeColors: (string | null)[]): void {
+  if (activeColors.some((c) => c !== null) && activeColors.some((c) => c === null)) {
     throw new ActionError(
-      "This product would mix tagged and untagged variants — some active sizes have a colour tag, others don't. A single mismatched tag silently hides every other size from customers on the storefront. Add a colour tag to every active size, or remove tags from all of them, so they're consistent.",
+      "Some active sizes would have a colour tag and others wouldn't, and customers would then see the untagged ones as sold out. Give every active size a colour, or clear them all, then press Save all changes.",
     );
   }
 }
@@ -617,6 +680,7 @@ export async function createVariant(
   const admin = await requireAdmin();
 
   const price = validatePrice(input.price, "Variant price");
+  validateStock(input.stock ?? 0);
 
   // Verify product exists
   const product = await db
@@ -624,6 +688,7 @@ export async function createVariant(
       id: products.id,
       slug: products.slug,
       styleCode: products.styleCode,
+      mrp: products.mrp,
       categoryName: categories.name,
     })
     .from(products)
@@ -631,6 +696,7 @@ export async function createVariant(
     .where(eq(products.id, productId))
     .limit(1);
   if (!product[0]) throw new ActionError("Product not found");
+  assertWithinMrp(price, product[0].mrp, input.size?.trim() ? `Size ${input.size.trim()}` : "This tag");
 
   // Legacy products created before style codes existed — backfill lazily.
   let styleCode = product[0].styleCode;
@@ -650,150 +716,168 @@ export async function createVariant(
   return created;
 }
 
-export interface UpdateVariantInput {
-  size?: string | null;
-  color?: string | null;
-  sku?: string;
-  price?: number;
-  stock?: number;
-  weightGrams?: number | null;
-  isActive?: boolean;
+export interface VariantUpdate {
+  id: string;
+  changes: VariantChanges;
 }
 
-export async function updateVariant(
-  variantId: string,
-  input: UpdateVariantInput,
-) {
+/**
+ * Saves one or more sizes of a product, all or none. They go together because
+ * the colour rule looks at the product as a whole: tagging sizes one by one is
+ * refused at the first one, tagging them all at once is fine.
+ *
+ * Only the fields sent are written. A stock change also carries the stock the
+ * admin was looking at, and is refused if a sale has moved it since: writing the
+ * typed number would bring the sold pieces back.
+ */
+export async function updateVariants(updates: VariantUpdate[]) {
   const admin = await requireAdmin();
+  if (updates.length === 0) return [];
+  const inOrder = inLockOrder(updates.map((u) => ({ variantId: u.id, changes: u.changes })));
 
-  const existing = await db
-    .select()
-    .from(productVariants)
-    .where(eq(productVariants.id, variantId))
-    .limit(1);
-  if (!existing[0]) throw new ActionError("Variant not found");
-
-  const patch: Partial<typeof productVariants.$inferInsert> = {};
-  if (input.size !== undefined) patch.size = input.size;
-  // Normalize the same way createVariant does — an empty/whitespace string
-  // must land as null, not "", or it'd read as "tagged" to the consistency
-  // check below (and to the storefront) despite looking blank in the UI.
-  if (input.color !== undefined) {
-    patch.color = input.color === null ? null : input.color.trim() || null;
-  }
-  if (input.sku !== undefined) {
-    const sku = input.sku.trim();
-    if (!sku) throw new ActionError("SKU cannot be empty");
-    if (sku !== existing[0].sku) {
-      const skuClash = await db
-        .select({ id: productVariants.id })
-        .from(productVariants)
-        .where(eq(productVariants.sku, sku))
-        .limit(1);
-      if (skuClash[0]) throw new ActionError(`SKU "${sku}" is already taken`);
-    }
-    patch.sku = sku;
-  }
-  if (input.price !== undefined) patch.price = validatePrice(input.price, "Variant price");
-  if (input.weightGrams !== undefined) patch.weightGrams = input.weightGrams;
-  if (input.isActive !== undefined) patch.isActive = input.isActive;
-
-  if (input.color !== undefined || input.isActive !== undefined) {
-    const resultingColor =
-      input.color !== undefined ? patch.color! : existing[0].color;
-    const resultingIsActive =
-      input.isActive !== undefined ? input.isActive : existing[0].isActive;
-    await assertConsistentColorTagging(
-      existing[0].productId,
-      variantId,
-      resultingColor,
-      resultingIsActive,
-    );
-  }
-
-  // Stock is edited on this same form alongside price/SKU/etc, but a stock
-  // change must leave the same audit trail as the dedicated Adjust Stock
-  // action on /studio/inventory — otherwise a correction made from this
-  // screen is invisible to inventory_movements, which the whole inventory
-  // system (including physical stock-take reconciliation) treats as the
-  // source of truth. Row-locked so a concurrent adjustStock() on the same
-  // variant can't read the same stale stock and have one write clobber the
-  // other, mirroring adjustStock's own locking pattern.
-  let updated: typeof productVariants.$inferSelect;
-  try {
-    updated = await db.transaction(async (tx) => {
-      const [locked] = await tx
-        .select({ stock: productVariants.stock })
+  const { saved, slug } = await db.transaction(async (tx) => {
+    const rows = new Map<string, typeof productVariants.$inferSelect>();
+    for (const { variantId } of inOrder) {
+      const [row] = await tx
+        .select()
         .from(productVariants)
         .where(eq(productVariants.id, variantId))
         .for("update");
-      if (!locked) throw new ActionError("Variant not found");
+      if (!row) throw new ActionError("That size no longer exists. Refresh the page.");
+      rows.set(variantId, row);
+    }
 
-      if (input.stock !== undefined) {
-        const newStock = Math.max(0, input.stock);
-        const delta = newStock - locked.stock;
-        patch.stock = newStock;
-        if (delta !== 0) {
-          await tx.insert(inventoryMovements).values({
-            variantId,
-            delta,
-            reason: "adjustment",
-            note: "Edited via product form (stock field)",
-          });
+    const productIds = new Set([...rows.values()].map((r) => r.productId));
+    if (productIds.size > 1) throw new ActionError("Save one product at a time");
+    const [productId] = productIds;
+
+    const [product] = await tx
+      .select({ slug: products.slug, mrp: products.mrp })
+      .from(products)
+      .where(eq(products.id, productId))
+      .limit(1);
+
+    const patches = new Map<string, Partial<typeof productVariants.$inferInsert>>();
+    for (const { variantId, changes } of inOrder) {
+      const row = rows.get(variantId)!;
+      const patch: Partial<typeof productVariants.$inferInsert> = {};
+      // Blank must land as null, not "", or it'd read as "tagged" to the
+      // colour check (and to the storefront) despite looking blank here.
+      if (changes.color !== undefined) patch.color = changes.color?.trim() || null;
+      if (changes.sku !== undefined) {
+        patch.sku = changes.sku.trim();
+        if (!patch.sku) throw new ActionError("SKU cannot be empty");
+      }
+      if (changes.price !== undefined) {
+        patch.price = validatePrice(changes.price, "Variant price");
+        assertWithinMrp(patch.price, product?.mrp ?? null, describeVariant(row));
+      }
+      if (changes.isActive !== undefined) patch.isActive = changes.isActive;
+      if (changes.stock !== undefined) {
+        patch.stock = validateStock(changes.stock);
+        if (changes.expectedStock !== row.stock) {
+          throw new ActionError(
+            `Stock of ${describeVariant(row)} is now ${row.stock}. It changed while this page was open, so nothing was saved. Refresh the page and enter the stock again.`,
+          );
         }
       }
+      patches.set(variantId, patch);
+    }
 
-      const [row] = await tx
-        .update(productVariants)
-        .set(patch)
-        .where(eq(productVariants.id, variantId))
-        .returning();
-      return row;
+    // Switching a size off can't create a mix, so only a size that ends up on
+    // with a changed colour or state calls for the check.
+    const needsColorCheck = inOrder.some(({ variantId }) => {
+      const patch = patches.get(variantId)!;
+      const touched = patch.color !== undefined || patch.isActive !== undefined;
+      return touched && { ...rows.get(variantId)!, ...patch }.isActive;
     });
-  } catch (err) {
-    if (isUniqueViolation(err, "variant_product_size_color_idx")) {
-      throw new ActionError(
-        "A variant with this size and color already exists for this product.",
+    if (needsColorCheck) {
+      const all = await tx
+        .select({
+          id: productVariants.id,
+          color: productVariants.color,
+          isActive: productVariants.isActive,
+        })
+        .from(productVariants)
+        .where(eq(productVariants.productId, productId));
+      assertConsistentColorTagging(
+        all
+          .map((v) => ({ ...v, ...patches.get(v.id) }))
+          .filter((v) => v.isActive)
+          .map((v) => v.color),
       );
     }
-    throw err;
-  }
 
-  const product = await db
-    .select({ slug: products.slug })
-    .from(products)
-    .where(eq(products.id, updated.productId))
-    .limit(1);
-  revalidateProductConsumers(product[0]?.slug);
-  if (input.stock !== undefined) revalidatePath("/studio/inventory");
-  await logAdminAction(admin.id, "variant.update", "product_variant", variantId, {
-    changes: input,
+    const saved = [];
+    for (const [variantId, patch] of patches) {
+      const row = rows.get(variantId)!;
+      if (Object.keys(patch).length === 0) {
+        saved.push(row);
+        continue;
+      }
+      // The same trail Adjust stock leaves on /studio/inventory, which treats
+      // inventory_movements as the record of every stock change.
+      const delta = (patch.stock ?? row.stock) - row.stock;
+      if (delta !== 0) {
+        await tx.insert(inventoryMovements).values({
+          variantId,
+          delta,
+          reason: "adjustment",
+          note: "Edited via product form (stock field)",
+        });
+      }
+      try {
+        const [updated] = await tx
+          .update(productVariants)
+          .set(patch)
+          .where(eq(productVariants.id, variantId))
+          .returning();
+        saved.push(updated);
+      } catch (err) {
+        if (isUniqueViolation(err, "variant_product_size_color_idx")) {
+          throw new ActionError(
+            "A variant with this size and color already exists for this product.",
+          );
+        }
+        if (isUniqueViolation(err, "product_variants_sku_unique")) {
+          throw new ActionError(`SKU "${patch.sku}" is already taken`);
+        }
+        throw err;
+      }
+    }
+    return { saved, slug: product?.slug };
   });
-  return updated;
+
+  revalidateProductConsumers(slug);
+  if (updates.some((u) => u.changes.stock !== undefined)) revalidatePath("/studio/inventory");
+  for (const { id, changes } of updates) {
+    await logAdminAction(admin.id, "variant.update", "product_variant", id, { changes });
+  }
+  return saved;
 }
 
-export async function deleteVariant(variantId: string): Promise<{ ok: true }> {
+/** Deletes sizes, all or none: removing a size never leaves half its tags behind. */
+export async function deleteVariants(variantIds: string[]): Promise<{ ok: true }> {
   const admin = await requireAdmin();
+  if (variantIds.length === 0) return { ok: true };
 
   const existing = await db
-    .select({ productId: productVariants.productId })
+    .select({ id: productVariants.id, slug: products.slug })
     .from(productVariants)
-    .where(eq(productVariants.id, variantId))
-    .limit(1);
-  if (!existing[0]) throw new ActionError("Variant not found");
+    .innerJoin(products, eq(products.id, productVariants.productId))
+    .where(inArray(productVariants.id, variantIds));
+  if (existing.length === 0) throw new ActionError("Variant not found");
 
-  await clearCartsAndGuardOrders([variantId]);
-  await guardDesiredVariantReferences([variantId]);
+  await guardOrderedVariants(variantIds);
+  await guardDesiredVariantReferences(variantIds);
+  await deleteWithCartLines(variantIds, (tx) =>
+    tx.delete(productVariants).where(inArray(productVariants.id, variantIds)),
+  );
 
-  await db.delete(productVariants).where(eq(productVariants.id, variantId));
-
-  const product = await db
-    .select({ slug: products.slug })
-    .from(products)
-    .where(eq(products.id, existing[0].productId))
-    .limit(1);
-  revalidateProductConsumers(product[0]?.slug);
-  await logAdminAction(admin.id, "variant.delete", "product_variant", variantId);
+  for (const slug of new Set(existing.map((v) => v.slug))) revalidateProductConsumers(slug);
+  for (const { id } of existing) {
+    await logAdminAction(admin.id, "variant.delete", "product_variant", id);
+  }
   return { ok: true };
 }
 

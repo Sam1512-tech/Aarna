@@ -32,18 +32,26 @@ import {
 } from "@/components/admin/admin-form";
 import { CloudinaryImagePicker } from "@/components/admin/cloudinary-image-picker";
 import { optimizedImageUrl } from "@/lib/media";
+import { changedFields } from "@/lib/admin/changed-fields";
 import { moveItem } from "@/lib/admin/image-order";
+import {
+  sizePriceNote,
+  variantChanges,
+  variantFields,
+  type VariantFields,
+} from "@/lib/admin/variant-changes";
 import {
   addProductImage,
   createVariant,
-  deleteVariant,
+  deleteVariants,
   removeProductImage,
   reorderProductImages,
   updateProduct,
-  updateVariant,
+  updateVariants,
 } from "@/lib/actions/admin/products";
 import { actionErrorMessage } from "@/lib/action-error";
 import { uploadAdminImage } from "@/lib/cloudinary/upload-client";
+import { RUPEE_INPUT_ERROR, paiseToRupeesInput, parseRupeesToPaise } from "@/lib/money";
 
 type ProductStatus = "draft" | "active" | "archived";
 
@@ -81,15 +89,6 @@ interface ProductDraft {
   images: Img[];
 }
 
-function paiseToRupees(p: number) {
-  return (p / 100).toString();
-}
-function rupeesToPaise(v: string) {
-  const num = Number.parseFloat(v);
-  if (!Number.isFinite(num) || num < 0) return NaN;
-  return Math.round(num * 100);
-}
-
 export function ProductEditView({
   product: initial,
   categories,
@@ -104,13 +103,21 @@ export function ProductEditView({
       <BasicsForm
         product={product}
         categories={categories}
-        onSaved={(p) => setProduct((prev) => ({ ...prev, ...p }))}
+        onSaved={(p, movedVariantIds) =>
+          setProduct((prev) => ({
+            ...prev,
+            ...p,
+            variants: prev.variants.map((v) =>
+              movedVariantIds.includes(v.id) ? { ...v, price: p.basePrice } : v,
+            ),
+          }))
+        }
       />
       <VariantsSection
         productId={product.id}
         styleCode={product.styleCode}
         variants={product.variants}
-        onChange={(variants) => setProduct((p) => ({ ...p, variants }))}
+        onChange={(update) => setProduct((p) => ({ ...p, variants: update(p.variants) }))}
       />
       <ImagesSection
         productId={product.id}
@@ -131,16 +138,19 @@ function BasicsForm({
 }: {
   product: ProductDraft;
   categories: { id: string; name: string }[];
-  onSaved: (fields: Partial<ProductDraft>) => void;
+  onSaved: (
+    fields: Omit<ProductDraft, "id" | "styleCode" | "variants" | "images">,
+    movedVariantIds: string[],
+  ) => void;
 }) {
   const [title, setTitle] = useState(product.title);
   const [slug, setSlug] = useState(product.slug);
   const [description, setDescription] = useState(product.description);
   const [fabric, setFabric] = useState(product.fabric);
   const [washCare, setWashCare] = useState(product.washCare);
-  const [priceRupees, setPriceRupees] = useState(paiseToRupees(product.basePrice));
+  const [priceRupees, setPriceRupees] = useState(paiseToRupeesInput(product.basePrice));
   const [mrpRupees, setMrpRupees] = useState(
-    product.mrp !== null ? paiseToRupees(product.mrp) : "",
+    product.mrp !== null ? paiseToRupeesInput(product.mrp) : "",
   );
   const [categoryId, setCategoryId] = useState(product.categoryId ?? "");
   const [status, setStatus] = useState<ProductStatus>(product.status);
@@ -148,39 +158,71 @@ function BasicsForm({
   const [saved, setSaved] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
 
-  const priceValid = priceRupees.length > 0 && !Number.isNaN(rupeesToPaise(priceRupees));
-  const mrpValid = mrpRupees.length === 0 || !Number.isNaN(rupeesToPaise(mrpRupees));
-  const canSubmit = title.trim().length >= 2 && slug.length >= 2 && priceValid && mrpValid && !pending;
+  const basePrice = parseRupeesToPaise(priceRupees);
+  const mrp = mrpRupees.trim() ? parseRupeesToPaise(mrpRupees) : null;
+  const priceError = priceRupees.trim() && basePrice === null ? RUPEE_INPUT_ERROR : undefined;
+  const mrpError = mrpRupees.trim() && mrp === null ? RUPEE_INPUT_ERROR : undefined;
+  const canSubmit =
+    title.trim().length >= 2 && slug.length >= 2 && basePrice !== null && !mrpError && !pending;
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!canSubmit) return;
+    if (!canSubmit || basePrice === null) return;
     setError(null);
     setSaved(null);
+
+    const changes = changedFields(
+      {
+        title: product.title,
+        slug: product.slug,
+        description: product.description || null,
+        fabric: product.fabric || null,
+        washCare: product.washCare || null,
+        basePrice: product.basePrice,
+        mrp: product.mrp,
+        categoryId: product.categoryId,
+        status: product.status,
+      },
+      {
+        title: title.trim(),
+        slug,
+        description: description.trim() || null,
+        fabric: fabric.trim() || null,
+        washCare: washCare.trim() || null,
+        basePrice,
+        mrp,
+        categoryId: categoryId || null,
+        status,
+      },
+    );
+    if (Object.keys(changes).length === 0) {
+      setSaved("Nothing to save.");
+      return;
+    }
+
     startTransition(async () => {
       try {
-        const basePrice = rupeesToPaise(priceRupees);
-        const mrp = mrpRupees.length > 0 ? rupeesToPaise(mrpRupees) : null;
-        const updated = await updateProduct(product.id, {
-          title: title.trim(),
-          slug,
-          description: description.trim() || null,
-          fabric: fabric.trim() || null,
-          washCare: washCare.trim() || null,
-          basePrice,
-          mrp,
-          categoryId: categoryId || null,
-          status,
-        });
-        onSaved({
-          title: updated.title,
-          slug: updated.slug,
-          basePrice: updated.basePrice,
-          mrp: updated.mrp,
-          categoryId: updated.categoryId,
-          status: updated.status as ProductStatus,
-        });
-        setSaved("Basics saved.");
+        const {
+          product: updated,
+          movedVariantIds,
+          keptOwnPrice,
+        } = await updateProduct(product.id, changes);
+        onSaved(
+          {
+            title: updated.title,
+            slug: updated.slug,
+            description: updated.description ?? "",
+            fabric: updated.fabric ?? "",
+            washCare: updated.washCare ?? "",
+            basePrice: updated.basePrice,
+            mrp: updated.mrp,
+            categoryId: updated.categoryId,
+            status: updated.status as ProductStatus,
+          },
+          movedVariantIds,
+        );
+        const note = sizePriceNote(updated.basePrice, movedVariantIds.length, keptOwnPrice);
+        setSaved(["Basics saved.", note].filter(Boolean).join(" "));
       } catch (err) {
         setError(actionErrorMessage(err, "Couldn't save product."));
       }
@@ -219,11 +261,16 @@ function BasicsForm({
       </FormSection>
 
       <FormSection title="Pricing">
-        <Field label="Selling price (₹)" required>
+        <Field
+          label="Selling price (₹)"
+          required
+          hint="Sizes still on the old price change with it. Sizes with their own price stay."
+          error={priceError}
+        >
           <TextInput inputMode="decimal" value={priceRupees}
             onChange={(e) => setPriceRupees(e.target.value)} />
         </Field>
-        <Field label="MRP (₹)" hint="Blank = same as selling price">
+        <Field label="MRP (₹)" hint="Blank = same as selling price" error={mrpError}>
           <TextInput inputMode="decimal" value={mrpRupees}
             onChange={(e) => setMrpRupees(e.target.value)} />
         </Field>
@@ -271,6 +318,25 @@ function BasicsForm({
 
 const PRESET_SIZES = ["XS", "S", "M", "L", "XL", "XXL"];
 
+type SavedRow = Awaited<ReturnType<typeof updateVariants>>[number];
+
+function toVariant(row: SavedRow): Variant {
+  return {
+    id: row.id,
+    size: row.size ?? "",
+    color: row.color ?? "",
+    sku: row.sku,
+    price: row.price,
+    stock: row.stock,
+    weightGrams: row.weightGrams ?? null,
+    isActive: row.isActive,
+  };
+}
+
+function without<T>(record: Record<string, T>, ids: string[]): Record<string, T> {
+  return Object.fromEntries(Object.entries(record).filter(([id]) => !ids.includes(id)));
+}
+
 function VariantsSection({
   productId,
   styleCode,
@@ -280,8 +346,14 @@ function VariantsSection({
   productId: string;
   styleCode: string | null;
   variants: Variant[];
-  onChange: (v: Variant[]) => void;
+  /** Takes an updater, so two saves finishing together can't undo each other. */
+  onChange: (update: (prev: Variant[]) => Variant[]) => void;
 }) {
+  // What the admin has typed on each row but not saved, kept per field: a field
+  // nobody touched keeps following the saved value (e.g. a new selling price).
+  const [drafts, setDrafts] = useState<Record<string, Partial<VariantFields>>>({});
+  const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
+  const [busyIds, setBusyIds] = useState<string[]>([]);
   // Sizes explicitly opened by the admin that have no tags (variants) yet —
   // these exist only in local UI state until the first tag is added.
   const [draftSizes, setDraftSizes] = useState<string[]>([]);
@@ -305,6 +377,59 @@ function VariantsSection({
     return [...new Set([...fromVariants, ...draftSizes])];
   }, [sizeGroups, draftSizes]);
 
+  const rows = new Map(
+    variants.map((v) => {
+      const fields = { ...variantFields(v), ...drafts[v.id] };
+      return [v.id, { fields, ...variantChanges(v, fields) }];
+    }),
+  );
+  const unsaved = variants.filter((v) => rows.get(v.id)!.changes || rows.get(v.id)!.error);
+  const unsavedHasError = unsaved.some((v) => rows.get(v.id)!.error);
+
+  function editRow(id: string, edit: Partial<VariantFields>) {
+    setDrafts((d) => ({ ...d, [id]: { ...d[id], ...edit } }));
+    setRowErrors((e) => without(e, [id]));
+  }
+
+  function saveRows(ids: string[]) {
+    const updates = ids.flatMap((id) => {
+      const changes = rows.get(id)?.changes;
+      return changes ? [{ id, changes }] : [];
+    });
+    if (updates.length === 0) return;
+    setError(null);
+    setRowErrors({});
+    setBusyIds((busy) => [...busy, ...ids]);
+    startTransition(async () => {
+      try {
+        const saved = new Map((await updateVariants(updates)).map((v) => [v.id, toVariant(v)]));
+        onChange((prev) => prev.map((v) => saved.get(v.id) ?? v));
+        setDrafts((d) => without(d, ids));
+      } catch (err) {
+        const message = actionErrorMessage(err, "Couldn't save");
+        if (ids.length === 1) setRowErrors({ [ids[0]]: message });
+        else setError(message);
+      } finally {
+        setBusyIds((busy) => busy.filter((id) => !ids.includes(id)));
+      }
+    });
+  }
+
+  function deleteRow(v: Variant) {
+    if (!confirm(`Delete tag ${v.sku}? This cannot be undone.`)) return;
+    setBusyIds((busy) => [...busy, v.id]);
+    startTransition(async () => {
+      try {
+        await deleteVariants([v.id]);
+        onChange((prev) => prev.filter((x) => x.id !== v.id));
+      } catch (err) {
+        setRowErrors({ [v.id]: actionErrorMessage(err, "Couldn't delete") });
+      } finally {
+        setBusyIds((busy) => busy.filter((id) => id !== v.id));
+      }
+    });
+  }
+
   function addSize(size: string) {
     if (!size || activeSizes.includes(size)) return;
     setDraftSizes((s) => [...s, size]);
@@ -327,9 +452,9 @@ function VariantsSection({
     setRemoving(size);
     startTransition(async () => {
       try {
-        await Promise.all(existing.map((v) => deleteVariant(v.id)));
-        const ids = new Set(existing.map((v) => v.id));
-        onChange(variants.filter((v) => !ids.has(v.id)));
+        const ids = existing.map((v) => v.id);
+        await deleteVariants(ids);
+        onChange((prev) => prev.filter((v) => !ids.includes(v.id)));
         setDraftSizes((s) => s.filter((x) => x !== size));
       } catch (err) {
         setError(actionErrorMessage(err, "Couldn't remove size."));
@@ -396,8 +521,6 @@ function VariantsSection({
           add size
         </button>
       </form>
-      {error ? <p className="mt-2 text-xs text-burnt-red">{error}</p> : null}
-
       {activeSizes.length === 0 ? (
         <p className="mt-6 text-sm text-charcoal/55">
           No sizes added yet. Click a size above, then add tags under it so
@@ -413,15 +536,46 @@ function VariantsSection({
               size={size}
               tags={sizeGroups.get(size) ?? []}
               onRemoveSize={() => removeSize(size)}
-              onTagAdded={(v) => onChange([...variants, v])}
-              onTagUpdated={(v) =>
-                onChange(variants.map((x) => (x.id === v.id ? v : x)))
-              }
-              onTagDeleted={(id) => onChange(variants.filter((v) => v.id !== id))}
+              onTagAdded={(v) => onChange((prev) => [...prev, v])}
+              renderTag={(v) => {
+                const row = rows.get(v.id)!;
+                return (
+                  <TagRow
+                    key={v.id}
+                    sku={v.sku}
+                    fields={row.fields}
+                    error={row.error ?? rowErrors[v.id]}
+                    canSave={row.changes !== null}
+                    busy={busyIds.includes(v.id)}
+                    onEdit={(edit) => editRow(v.id, edit)}
+                    onSave={() => saveRows([v.id])}
+                    onDelete={() => deleteRow(v)}
+                  />
+                );
+              }}
             />
           ))}
         </div>
       )}
+
+      {error ? <p className="mt-4 text-xs text-burnt-red">{error}</p> : null}
+      {unsaved.length > 1 ? (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-cocoa/10 pt-4">
+          <p className="text-xs text-charcoal/60">
+            {unsavedHasError
+              ? "Fix the rows marked in red, then save them together."
+              : `${unsaved.length} rows have unsaved changes.`}
+          </p>
+          <button
+            type="button"
+            onClick={() => saveRows(unsaved.map((v) => v.id))}
+            disabled={unsavedHasError || busyIds.length > 0}
+            className="rounded-full bg-cocoa px-4 py-2 text-[11px] font-medium uppercase tracking-[0.16em] text-cream transition duration-500 hover:bg-cocoa/90 disabled:opacity-40"
+          >
+            {busyIds.length > 1 ? "saving…" : "save all changes"}
+          </button>
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -450,8 +604,7 @@ function SizeGroup({
   tags,
   onRemoveSize,
   onTagAdded,
-  onTagUpdated,
-  onTagDeleted,
+  renderTag,
 }: {
   productId: string;
   styleCode: string | null;
@@ -459,8 +612,7 @@ function SizeGroup({
   tags: Variant[];
   onRemoveSize: () => void;
   onTagAdded: (v: Variant) => void;
-  onTagUpdated: (v: Variant) => void;
-  onTagDeleted: (id: string) => void;
+  renderTag: (v: Variant) => React.ReactNode;
 }) {
   const [adding, setAdding] = useState(false);
 
@@ -511,16 +663,7 @@ function SizeGroup({
           No tags yet for this size. Add one so it&rsquo;s purchasable.
         </p>
       ) : (
-        <ul className="mt-3 divide-y divide-cocoa/10">
-          {tags.map((v) => (
-            <TagRow
-              key={v.id}
-              variant={v}
-              onUpdated={onTagUpdated}
-              onDeleted={onTagDeleted}
-            />
-          ))}
-        </ul>
+        <ul className="mt-3 divide-y divide-cocoa/10">{tags.map(renderTag)}</ul>
       )}
     </div>
   );
@@ -557,12 +700,12 @@ function AddTagRow({
     : styleCode
       ? previewSku(styleCode, color, size)
       : "";
-  const priceValid = priceRupees.length > 0 && !Number.isNaN(rupeesToPaise(priceRupees));
-  const canSubmit = priceValid && !pending;
+  const price = parseRupeesToPaise(priceRupees);
+  const canSubmit = price !== null && !pending;
 
   function handleAdd(e: React.FormEvent) {
     e.preventDefault();
-    if (!canSubmit) return;
+    if (!canSubmit || price === null) return;
     setError(null);
     startTransition(async () => {
       try {
@@ -570,19 +713,10 @@ function AddTagRow({
           size,
           color: color.trim() || undefined,
           sku: skuEdited ? sku.trim() : undefined,
-          price: rupeesToPaise(priceRupees),
+          price,
           stock: Number.parseInt(stock, 10) || 0,
         });
-        onAdded({
-          id: created.id,
-          size: created.size ?? "",
-          color: created.color ?? "",
-          sku: created.sku,
-          price: created.price,
-          stock: created.stock,
-          weightGrams: created.weightGrams ?? null,
-          isActive: created.isActive,
-        });
+        onAdded(toVariant(created));
       } catch (err) {
         setError(actionErrorMessage(err, "Couldn't add tag."));
       }
@@ -650,6 +784,9 @@ function AddTagRow({
       <p className="mt-1.5 text-[11px] text-charcoal/45">
         SKU auto-fills from the style code, tag, and size — edit it to override.
       </p>
+      {priceRupees.trim() && price === null ? (
+        <p className="mt-2 text-xs text-burnt-red">{RUPEE_INPUT_ERROR}</p>
+      ) : null}
       {error ? <p className="mt-2 text-xs text-burnt-red">{error}</p> : null}
       <div className="mt-3 flex items-center justify-end gap-2">
         <button type="button" onClick={onCancel}
@@ -666,108 +803,52 @@ function AddTagRow({
 }
 
 function TagRow({
-  variant: initial,
-  onUpdated,
-  onDeleted,
+  sku,
+  fields,
+  error,
+  canSave,
+  busy,
+  onEdit,
+  onSave,
+  onDelete,
 }: {
-  variant: Variant;
-  onUpdated: (v: Variant) => void;
-  onDeleted: (id: string) => void;
+  sku: string;
+  fields: VariantFields;
+  error?: string;
+  canSave: boolean;
+  busy: boolean;
+  onEdit: (edit: Partial<VariantFields>) => void;
+  onSave: () => void;
+  onDelete: () => void;
 }) {
-  const [v, setV] = useState(initial);
-  const [priceRupees, setPriceRupees] = useState(paiseToRupees(initial.price));
-  const [stockStr, setStockStr] = useState(String(initial.stock));
-  const [pending, startTransition] = useTransition();
-  const [error, setError] = useState<string | null>(null);
-
-  const dirty = useMemo(() => {
-    return (
-      v.color !== initial.color ||
-      v.sku !== initial.sku ||
-      priceRupees !== paiseToRupees(initial.price) ||
-      stockStr !== String(initial.stock) ||
-      v.isActive !== initial.isActive
-    );
-  }, [v, priceRupees, stockStr, initial]);
-
-  function handleSave() {
-    if (!dirty || pending) return;
-    setError(null);
-    const price = rupeesToPaise(priceRupees);
-    const stock = Number.parseInt(stockStr, 10);
-    if (Number.isNaN(price) || Number.isNaN(stock)) {
-      setError("Check price and stock");
-      return;
-    }
-    startTransition(async () => {
-      try {
-        const updated = await updateVariant(v.id, {
-          color: v.color || null,
-          sku: v.sku,
-          price,
-          stock,
-          isActive: v.isActive,
-        });
-        const next: Variant = {
-          id: updated.id,
-          size: updated.size ?? "",
-          color: updated.color ?? "",
-          sku: updated.sku,
-          price: updated.price,
-          stock: updated.stock,
-          weightGrams: updated.weightGrams ?? null,
-          isActive: updated.isActive,
-        };
-        setV(next);
-        setPriceRupees(paiseToRupees(next.price));
-        setStockStr(String(next.stock));
-        onUpdated(next);
-      } catch (err) {
-        setError(actionErrorMessage(err, "Couldn't save"));
-      }
-    });
-  }
-
-  function handleDelete() {
-    if (!confirm(`Delete tag ${v.sku}? This cannot be undone.`)) return;
-    startTransition(async () => {
-      try {
-        await deleteVariant(v.id);
-        onDeleted(v.id);
-      } catch (err) {
-        setError(actionErrorMessage(err, "Couldn't delete"));
-      }
-    });
-  }
-
   return (
     <li className="py-3">
       <div className="grid items-center gap-3 sm:grid-cols-[1.4fr_1.4fr_1fr_1fr_auto]">
-        <input value={v.color} onChange={(e) => setV({ ...v, color: e.target.value })}
+        <input value={fields.color} onChange={(e) => onEdit({ color: e.target.value })} disabled={busy}
           placeholder="tag (e.g. color)" aria-label="Tag / color" className={variantInputClass} />
-        <input value={v.sku} onChange={(e) => setV({ ...v, sku: e.target.value })}
+        <input value={fields.sku} onChange={(e) => onEdit({ sku: e.target.value })} disabled={busy}
           placeholder="SKU" aria-label="SKU" className={`${variantInputClass} font-mono`} />
-        <input inputMode="decimal" value={priceRupees}
-          onChange={(e) => setPriceRupees(e.target.value)}
+        <input inputMode="decimal" value={fields.price} disabled={busy}
+          onChange={(e) => onEdit({ price: e.target.value })}
           placeholder="price" aria-label="Price" className={variantInputClass} />
-        <input inputMode="numeric" value={stockStr}
-          onChange={(e) => setStockStr(e.target.value.replace(/\D/g, ""))}
+        <input inputMode="numeric" value={fields.stock} disabled={busy}
+          onChange={(e) => onEdit({ stock: e.target.value.replace(/\D/g, "") })}
           placeholder="stock" aria-label="Stock" className={variantInputClass} />
         <div className="flex items-center justify-end gap-2">
-          <button type="button" onClick={handleSave} disabled={!dirty || pending}
+          <button type="button" onClick={onSave} disabled={!canSave || busy}
             className="rounded-full bg-cocoa px-3 py-1.5 text-[10px] font-medium uppercase tracking-[0.16em] text-cream transition duration-500 hover:bg-cocoa/90 disabled:opacity-40">
-            {pending ? "…" : "save"}
+            {busy ? "…" : "save"}
           </button>
-          <button type="button" onClick={handleDelete} disabled={pending}
+          <button type="button" onClick={onDelete} disabled={busy}
             className="rounded-full border border-burnt-red/25 bg-cream p-1.5 text-burnt-red transition duration-500 hover:bg-burnt-red/10"
-            aria-label={`delete tag ${v.sku}`}>
+            aria-label={`delete tag ${sku}`}>
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
       </div>
       <label className="mt-2 inline-flex cursor-pointer items-center gap-2 text-xs text-charcoal/60">
-        <input type="checkbox" checked={v.isActive}
-          onChange={(e) => setV({ ...v, isActive: e.target.checked })}
+        <input type="checkbox" checked={fields.isActive} disabled={busy}
+          onChange={(e) => onEdit({ isActive: e.target.checked })}
           className="h-3.5 w-3.5 accent-cocoa" />
         Active
       </label>
