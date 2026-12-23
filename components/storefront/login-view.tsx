@@ -9,10 +9,9 @@ import {
   EyeOff,
   Lock,
   Mail,
-  Phone,
   ShieldCheck,
 } from "lucide-react";
-import { useEffect, useRef, useState, useTransition } from "react";
+import { useState, useTransition } from "react";
 import {
   login,
   resendSignupConfirmation,
@@ -20,6 +19,12 @@ import {
 } from "@/lib/actions/auth";
 import { GoogleSignInButton } from "@/components/storefront/google-signin-button";
 import { PhoneSignIn } from "@/components/storefront/phone-sign-in";
+import {
+  AuthMethodTabs,
+  authPanelProps,
+  useFocusPanelOnSelect,
+  type AuthMethod,
+} from "@/components/storefront/auth-method-tabs";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MIN_PASSWORD = 8;
@@ -35,11 +40,10 @@ interface LoginViewProps {
    *  configured and switched on — never a tab that leads nowhere. */
   phoneLoginEnabled?: boolean;
   /** Which tab to open first when mobile sign-in is on. */
-  initialMethod?: Method;
+  initialMethod?: AuthMethod;
 }
 
 type Mode = "password" | "otp";
-export type Method = "mobile" | "email";
 
 const AUTH_CALLBACK_ERRORS: Record<string, string> = {
   missing_code: "That link looks incomplete. Please try again.",
@@ -55,20 +59,12 @@ export function LoginView({
 }: LoginViewProps) {
   const router = useRouter();
   // Without mobile sign-in there is only the email form, exactly as before.
-  const [method, setMethod] = useState<Method>(
+  const [method, setMethod] = useState<AuthMethod>(
     phoneLoginEnabled ? initialMethod : "email",
   );
-  // Set when the person clicked a tab (not on first paint, and not when they
-  // only arrow between tabs) so the first field of that tab takes the cursor.
-  const focusPanelRef = useRef(false);
-  useEffect(() => {
-    if (!focusPanelRef.current) return;
-    focusPanelRef.current = false;
-    document
-      .getElementById(`login-panel-${method}`)
-      ?.querySelector<HTMLElement>("input")
-      ?.focus();
-  }, [method]);
+  // After a click on a tab (not on first paint, not when only arrowing between
+  // tabs) the first field of that tab takes the cursor.
+  const focusPanelOnSelect = useFocusPanelOnSelect("login", method);
   const [mode, setMode] = useState<Mode>("password");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -81,12 +77,12 @@ export function LoginView({
   // hunting for a lost/expired first email.
   const [showResend, setShowResend] = useState(false);
   const [resendNotice, setResendNotice] = useState<string | null>(null);
-  // Set on a generic invalid-credentials failure — a genuinely new person who
-  // lands on the password form gets nudged toward signup. Deliberately shown
-  // for BOTH wrong-password and no-account (we can't tell them apart, by
-  // design — see login() anti-enumeration), so it leaks nothing about whether
-  // the email is registered. Not shown for email_not_confirmed (that account
-  // exists — the resend action is the right affordance there).
+  // Offers "Create an account". Set on a generic invalid-credentials failure
+  // (shown for BOTH wrong-password and no-account — we can't tell them apart,
+  // by design, see login() anti-enumeration, so it leaks nothing) and on the
+  // one-time-code path's explicit "no account with that email". Not shown for
+  // email_not_confirmed (that account exists — the resend action is the right
+  // affordance there).
   const [showSignupNudge, setShowSignupNudge] = useState(false);
   // Only used with the tabs: a failed Google start shows right under the Google
   // button whichever tab is open. (Without the tabs it goes into `error`, as it
@@ -136,9 +132,12 @@ export function LoginView({
     if (!canSubmitOtp) return;
     startTransition(async () => {
       try {
+        // Signing in never creates an account: an email nobody has registered
+        // comes back as `no_account`, and the person is pointed to Create account.
         const result = await sendEmailOtp(email);
         if (!result.ok) {
           setError(result.message ?? "Couldn't send code. Please try again.");
+          if (result.code === "no_account") setShowSignupNudge(true);
           return;
         }
         // Take them to the OTP verification page prefilled with the email.
@@ -251,7 +250,7 @@ export function LoginView({
           <p className="text-center text-xs text-charcoal/60">
             New to Aarna?{" "}
             <Link
-              href={`/signup?next=${encodeURIComponent(nextPath)}`}
+              href={`/signup?method=email&next=${encodeURIComponent(nextPath)}`}
               className="soft-link text-cocoa"
             >
               Create an account
@@ -348,10 +347,12 @@ export function LoginView({
         <div className="mt-10 w-full space-y-6">
           {phoneLoginEnabled ? (
             <>
-              <MethodTabs
+              <AuthMethodTabs
+                idPrefix="login"
+                label="How would you like to sign in?"
                 method={method}
                 onSelect={(m) => {
-                  if (m !== method) focusPanelRef.current = true;
+                  if (m !== method) focusPanelOnSelect();
                   setMethod(m);
                   // Leave nothing from the other tab behind (a "resend
                   // verification" link or the sign-up nudge with no message).
@@ -363,22 +364,11 @@ export function LoginView({
                 }}
               />
 
-              <div
-                role="tabpanel"
-                id="login-panel-mobile"
-                aria-labelledby="login-tab-mobile"
-                hidden={method !== "mobile"}
-              >
-                <PhoneSignIn nextPath={nextPath} />
+              <div {...authPanelProps("login", "mobile", method)}>
+                <PhoneSignIn nextPath={nextPath} mode="signin" />
               </div>
 
-              <div
-                role="tabpanel"
-                id="login-panel-email"
-                aria-labelledby="login-tab-email"
-                hidden={method !== "email"}
-                className="space-y-6"
-              >
+              <div {...authPanelProps("login", "email", method)} className="space-y-6">
                 {emailSignIn}
               </div>
 
@@ -469,78 +459,5 @@ function SubmitButton({
         />
       </span>
     </button>
-  );
-}
-
-const METHOD_TABS: { id: Method; label: string; Icon: typeof Phone }[] = [
-  { id: "mobile", label: "Mobile", Icon: Phone },
-  { id: "email", label: "Email", Icon: Mail },
-];
-
-/** Choose how to sign in. Same underline-tab look as the account pages' tabs;
- *  arrow keys move between the tabs, Enter / Space picks one. */
-function MethodTabs({
-  method,
-  onSelect,
-}: {
-  method: Method;
-  onSelect: (m: Method) => void;
-}) {
-  function moveFocus(e: React.KeyboardEvent<HTMLDivElement>) {
-    // From whichever tab has focus now (it may not be the selected one yet).
-    const focused = METHOD_TABS.findIndex(
-      (t) => `login-tab-${t.id}` === document.activeElement?.id,
-    );
-    const i = focused < 0 ? METHOD_TABS.findIndex((t) => t.id === method) : focused;
-    const next =
-      e.key === "ArrowRight"
-        ? (i + 1) % METHOD_TABS.length
-        : e.key === "ArrowLeft"
-          ? (i - 1 + METHOD_TABS.length) % METHOD_TABS.length
-          : e.key === "Home"
-            ? 0
-            : e.key === "End"
-              ? METHOD_TABS.length - 1
-              : -1;
-    if (next < 0) return;
-    e.preventDefault();
-    document.getElementById(`login-tab-${METHOD_TABS[next].id}`)?.focus();
-  }
-
-  return (
-    <div
-      role="tablist"
-      aria-label="How would you like to sign in?"
-      onKeyDown={moveFocus}
-      className="grid grid-cols-2 border-b border-cocoa/12"
-    >
-      {METHOD_TABS.map(({ id, label, Icon }) => {
-        const active = method === id;
-        return (
-          <button
-            key={id}
-            type="button"
-            role="tab"
-            id={`login-tab-${id}`}
-            aria-selected={active}
-            aria-controls={`login-panel-${id}`}
-            tabIndex={active ? 0 : -1}
-            onClick={() => onSelect(id)}
-            className={`relative -mb-px flex items-center justify-center gap-2 px-4 py-3 text-[11px] font-medium uppercase tracking-[0.18em] transition duration-300 ${
-              active ? "text-maroon" : "text-charcoal/50 hover:text-charcoal/80"
-            }`}
-          >
-            <Icon className="h-4 w-4" aria-hidden="true" />
-            {label}
-            {active ? (
-              <span
-                aria-hidden="true"
-                className="absolute inset-x-3 -bottom-px h-0.5 rounded-full bg-maroon"
-              />
-            ) : null}
-          </button>
-        );
-      })}
-    </div>
   );
 }

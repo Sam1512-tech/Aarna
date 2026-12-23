@@ -23,7 +23,11 @@ const h = vi.hoisted(() => ({
   jar: new Map<string, string>(),
   order: [] as string[],
   state: {
-    sendResult: { ok: true, message: "Check your inbox" } as { ok: boolean; message?: string },
+    sendResult: { ok: true, message: "Check your inbox" } as {
+      ok: boolean;
+      message?: string;
+      code?: "no_account";
+    },
     /** What verifyEmailOtp answers — the account whose email code was just verified. */
     verifyResult: { ok: true, userId: "c1c1c1c1-0000-4000-8000-000000000001", email: "asha@example.com" } as {
       ok: boolean;
@@ -39,6 +43,8 @@ const h = vi.hoisted(() => ({
   },
   calls: {
     sendEmailOtp: [] as string[],
+    /** The `options` argument of each sendEmailOtp call, in order. */
+    sendEmailOtpOptions: [] as Array<{ createAccount?: boolean } | undefined>,
     verifyEmailOtp: [] as Array<{ email: string; code: string }>,
     saved: [] as Array<{ customerId: string; phone: string }>,
   },
@@ -53,9 +59,10 @@ vi.mock("next/headers", () => ({
 }));
 
 vi.mock("@/lib/actions/auth", () => ({
-  sendEmailOtp: async (email: string) => {
+  sendEmailOtp: async (email: string, options?: { createAccount?: boolean }) => {
     h.order.push("sendEmailOtp");
     h.calls.sendEmailOtp.push(email);
+    h.calls.sendEmailOtpOptions.push(options);
     return h.state.sendResult;
   },
   verifyEmailOtp: async (input: { email: string; code: string }) => {
@@ -106,6 +113,7 @@ beforeEach(() => {
   h.state.admins = new Set();
   h.state.saveThrows = false;
   h.calls.sendEmailOtp = [];
+  h.calls.sendEmailOtpOptions = [];
   h.calls.verifyEmailOtp = [];
   h.calls.saved = [];
   errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -145,6 +153,38 @@ describe("sendEmailCodeForPhone", () => {
     holdProof();
     await sendEmailCodeForPhone(EMAIL);
     expect(h.jar.has(PHONE_PROOF_COOKIE)).toBe(true);
+  });
+
+  it("SIGN-IN mode never asks for an account to be created — that is the default, and anything but exactly \"signup\" means the same", async () => {
+    holdProof();
+    await sendEmailCodeForPhone(EMAIL);
+    await sendEmailCodeForPhone(EMAIL, "signin");
+    // A hand-made request with some other value must not switch creation on.
+    await sendEmailCodeForPhone(EMAIL, "SIGNUP" as unknown as "signup");
+    await sendEmailCodeForPhone(EMAIL, { createAccount: true } as unknown as "signup");
+    expect(h.calls.sendEmailOtpOptions).toEqual([
+      { createAccount: false },
+      { createAccount: false },
+      { createAccount: false },
+      { createAccount: false },
+    ]);
+  });
+
+  it("only the Create account screen's \"signup\" mode lets a new email become an account", async () => {
+    holdProof();
+    await sendEmailCodeForPhone(EMAIL, "signup");
+    expect(h.calls.sendEmailOtpOptions).toEqual([{ createAccount: true }]);
+  });
+
+  it("an email with no account is reported as no_account (so the screen can offer Create account), and the proof is kept", async () => {
+    holdProof();
+    h.state.sendResult = { ok: false, code: "no_account", message: "We couldn't find an Aarna account with that email. Create an account first." };
+    expect(await sendEmailCodeForPhone("new@example.com")).toEqual({
+      ok: false,
+      code: "no_account",
+      message: "We couldn't find an Aarna account with that email. Create an account first.",
+    });
+    expect(h.jar.has(PHONE_PROOF_COOKIE)).toBe(true); // they can fix a typo without a new SMS
   });
 
   it("passes a refusal from email sign-in (invalid address, rate limit) back to the person", async () => {

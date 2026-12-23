@@ -15,6 +15,13 @@ import {
 import { useEffect, useState, useTransition } from "react";
 import { resendSignupConfirmation, signup } from "@/lib/actions/auth";
 import { GoogleSignInButton } from "@/components/storefront/google-signin-button";
+import { PhoneSignIn } from "@/components/storefront/phone-sign-in";
+import {
+  AuthMethodTabs,
+  authPanelProps,
+  useFocusPanelOnSelect,
+  type AuthMethod,
+} from "@/components/storefront/auth-method-tabs";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MIN_PASSWORD = 8;
@@ -22,10 +29,28 @@ const MIN_PASSWORD = 8;
 interface SignupViewProps {
   /** Where to land after successful sign-up. */
   nextPath: string;
+  /** Offer "Mobile" next to "Email" for creating an account. Server-decided
+   *  (see isPhoneLoginEnabled), same switch as the Sign in page. */
+  phoneLoginEnabled?: boolean;
+  /** Which tab to open first when mobile sign-up is on. */
+  initialMethod?: AuthMethod;
 }
 
-export function SignupView({ nextPath }: SignupViewProps) {
+export function SignupView({
+  nextPath,
+  phoneLoginEnabled = false,
+  initialMethod = "mobile",
+}: SignupViewProps) {
   const router = useRouter();
+  // Without mobile sign-up there is only the email form, exactly as before.
+  const [method, setMethod] = useState<AuthMethod>(
+    phoneLoginEnabled ? initialMethod : "email",
+  );
+  const focusPanelOnSelect = useFocusPanelOnSelect("signup", method);
+  // Only used with the tabs: a failed Google start shows right under the Google
+  // button whichever tab is open (without the tabs it goes into `error`, as it
+  // always has).
+  const [googleError, setGoogleError] = useState<string | null>(null);
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -82,6 +107,91 @@ export function SignupView({ nextPath }: SignupViewProps) {
       }
     });
   }
+
+  const google = (
+    <GoogleSignInButton
+      nextPath={nextPath}
+      label="Sign up with Google"
+      disabled={pending}
+      onError={phoneLoginEnabled ? setGoogleError : setError}
+    />
+  );
+
+  const emailSignup = (
+    <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+      <Field
+        label="Full name"
+        Icon={User}
+        inputProps={{
+          type: "text",
+          autoComplete: "name",
+          value: fullName,
+          onChange: (e) => setFullName(e.target.value),
+          placeholder: "How should we address you?",
+          autoFocus: true,
+          "aria-label": "Full name",
+        }}
+      />
+      <Field
+        label="Email address"
+        Icon={Mail}
+        inputProps={{
+          type: "email",
+          inputMode: "email",
+          autoComplete: "email",
+          value: email,
+          onChange: (e) => setEmail(e.target.value),
+          placeholder: "you@example.com",
+          "aria-label": "Email address",
+        }}
+      />
+      <div>
+        <Field
+          label="Password"
+          Icon={Lock}
+          inputProps={{
+            type: showPassword ? "text" : "password",
+            autoComplete: "new-password",
+            value: password,
+            onChange: (e) => setPassword(e.target.value),
+            placeholder: "••••••••",
+            "aria-label": "Password",
+          }}
+          rightSlot={
+            <button
+              type="button"
+              onClick={() => setShowPassword((s) => !s)}
+              aria-label={
+                showPassword ? "Hide password" : "Show password"
+              }
+              aria-pressed={showPassword}
+              className="inline-flex h-10 w-10 items-center justify-center rounded-full text-cocoa/60 transition duration-500 hover:bg-cocoa/10 hover:text-cocoa"
+            >
+              {showPassword ? (
+                <EyeOff className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <Eye className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+          }
+        />
+        <p className="mt-1.5 pl-1 text-xs text-charcoal/50">
+          at least {MIN_PASSWORD} characters
+        </p>
+      </div>
+
+      <SubmitButton
+        disabled={!canSubmit}
+        label={pending ? "Creating account…" : "Create account"}
+      />
+
+      {error ? (
+        <p className="text-center text-xs text-burnt-red">
+          {error}
+        </p>
+      ) : null}
+    </form>
+  );
 
   return (
     <main className="paper-grain min-h-screen bg-cream px-5 py-14 md:px-6 md:py-20">
@@ -170,90 +280,44 @@ export function SignupView({ nextPath }: SignupViewProps) {
                 <p className="mt-4 text-xs text-burnt-red">{error}</p>
               ) : null}
             </div>
+          ) : phoneLoginEnabled ? (
+            <>
+              <AuthMethodTabs
+                idPrefix="signup"
+                label="How would you like to create your account?"
+                method={method}
+                onSelect={(m) => {
+                  if (m !== method) focusPanelOnSelect();
+                  setMethod(m);
+                  // Leave nothing from the other tab behind.
+                  setError(null);
+                  setGoogleError(null);
+                }}
+              />
+
+              <div {...authPanelProps("signup", "mobile", method)}>
+                <PhoneSignIn nextPath={nextPath} mode="signup" />
+              </div>
+
+              <div {...authPanelProps("signup", "email", method)}>{emailSignup}</div>
+
+              <Divider label="Or sign up with Google" />
+
+              {google}
+
+              {googleError ? (
+                <p className="text-center text-xs leading-5 text-burnt-red" role="alert">
+                  {googleError}
+                </p>
+              ) : null}
+            </>
           ) : (
             <>
-              <GoogleSignInButton
-                nextPath={nextPath}
-                label="Sign up with Google"
-                disabled={pending}
-                onError={setError}
-              />
+              {google}
 
               <Divider label="Or sign up with email" />
 
-              <form onSubmit={handleSubmit} className="space-y-4" noValidate>
-                <Field
-                  label="Full name"
-                  Icon={User}
-                  inputProps={{
-                    type: "text",
-                    autoComplete: "name",
-                    value: fullName,
-                    onChange: (e) => setFullName(e.target.value),
-                    placeholder: "How should we address you?",
-                    autoFocus: true,
-                    "aria-label": "Full name",
-                  }}
-                />
-                <Field
-                  label="Email address"
-                  Icon={Mail}
-                  inputProps={{
-                    type: "email",
-                    inputMode: "email",
-                    autoComplete: "email",
-                    value: email,
-                    onChange: (e) => setEmail(e.target.value),
-                    placeholder: "you@example.com",
-                    "aria-label": "Email address",
-                  }}
-                />
-                <div>
-                  <Field
-                    label="Password"
-                    Icon={Lock}
-                    inputProps={{
-                      type: showPassword ? "text" : "password",
-                      autoComplete: "new-password",
-                      value: password,
-                      onChange: (e) => setPassword(e.target.value),
-                      placeholder: "••••••••",
-                      "aria-label": "Password",
-                    }}
-                    rightSlot={
-                      <button
-                        type="button"
-                        onClick={() => setShowPassword((s) => !s)}
-                        aria-label={
-                          showPassword ? "Hide password" : "Show password"
-                        }
-                        aria-pressed={showPassword}
-                        className="inline-flex h-10 w-10 items-center justify-center rounded-full text-cocoa/60 transition duration-500 hover:bg-cocoa/10 hover:text-cocoa"
-                      >
-                        {showPassword ? (
-                          <EyeOff className="h-4 w-4" aria-hidden="true" />
-                        ) : (
-                          <Eye className="h-4 w-4" aria-hidden="true" />
-                        )}
-                      </button>
-                    }
-                  />
-                  <p className="mt-1.5 pl-1 text-xs text-charcoal/50">
-                    at least {MIN_PASSWORD} characters
-                  </p>
-                </div>
-
-                <SubmitButton
-                  disabled={!canSubmit}
-                  label={pending ? "Creating account…" : "Create account"}
-                />
-
-                {error ? (
-                  <p className="text-center text-xs text-burnt-red">
-                    {error}
-                  </p>
-                ) : null}
-              </form>
+              {emailSignup}
             </>
           )}
         </div>

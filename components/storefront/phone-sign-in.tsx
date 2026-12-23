@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Mail, Phone } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -23,11 +24,20 @@ const EMPTY_CODE = () => Array<string>(PHONE_OTP_LENGTH).fill("");
 interface PhoneSignInProps {
   /** Where to land after a successful sign-in (already validated by the page). */
   nextPath: string;
+  /**
+   * Which page this is on. "signin" (the default) never makes an account: if the
+   * email typed at the email step has none, the person is pointed to Create
+   * account. "signup" (the Create account page) lets a new email become a new
+   * account. Everything before the email step is identical — a number that is
+   * already linked simply signs in either way.
+   */
+  mode?: "signin" | "signup";
 }
 
 /**
- * Sign in with a mobile number — the "Mobile" tab of the sign-in page
- * (components/storefront/login-view.tsx), which supplies the page heading, the
+ * Sign in (or, with mode="signup", create an account) with a mobile number — the
+ * "Mobile" tab of the sign-in page (components/storefront/login-view.tsx) and of
+ * the Create account page (signup-view.tsx), which supply the page heading, the
  * tabs and the footer; this is only the form and its steps. A number that's
  * already linked to an account is two steps: number → SMS code. The first time
  * a number is used there are two more: add an email → type the code we mail it.
@@ -36,7 +46,7 @@ interface PhoneSignInProps {
  * see lib/actions/phone-email-link.ts. The server decides, and says plainly,
  * when it can't sign a number in.
  */
-export function PhoneSignIn({ nextPath }: PhoneSignInProps) {
+export function PhoneSignIn({ nextPath, mode = "signin" }: PhoneSignInProps) {
   const router = useRouter();
   const [step, setStep] = useState<Step>("phone");
   const [phone, setPhone] = useState("");
@@ -45,6 +55,8 @@ export function PhoneSignIn({ nextPath }: PhoneSignInProps) {
   const [email, setEmail] = useState("");
   const [emailOtp, setEmailOtp] = useState<string[]>(EMPTY_CODE);
   const [error, setError] = useState<string | null>(null);
+  // Sign-in only: the email typed has no account — offer "Create an account".
+  const [noAccount, setNoAccount] = useState(false);
   const [pending, setPending] = useState(false);
   const [resendCountdown, setResendCountdown] = useState(0);
 
@@ -141,20 +153,23 @@ export function PhoneSignIn({ nextPath }: PhoneSignInProps) {
     setOtp(EMPTY_CODE());
     setEmailOtp(EMPTY_CODE());
     setError(null);
+    setNoAccount(false);
     setResendCountdown(0);
   }
 
   /** The step-3 → step-4 hop, and the resend on step 4. Returns whether a code went out. */
   async function requestEmailCode() {
     setError(null);
+    setNoAccount(false);
     setPending(true);
     try {
-      const result = await sendEmailCodeForPhone(email);
+      const result = await sendEmailCodeForPhone(email, mode);
       if (!result.ok) {
         if (result.code === "proof_expired") {
           // The "number verified" step timed out — start over from the number.
           changeNumber();
         }
+        if (result.code === "no_account") setNoAccount(true);
         setError(result.message ?? "Couldn't send the code. Please try again.");
         return false;
       }
@@ -218,22 +233,29 @@ export function PhoneSignIn({ nextPath }: PhoneSignInProps) {
 
   // Step headings sit under the page's own "Sign in" title; the first step needs
   // none — the tab it lives in already says what it is.
+  const creating = mode === "signup";
   const heading =
     step === "otp"
       ? "Enter your code"
       : step === "email"
-        ? "Add your email"
+        ? creating
+          ? "Add your email"
+          : "Enter your email"
         : step === "emailOtp"
           ? "Check your email"
           : null;
 
   const intro =
     step === "phone"
-      ? "Enter your mobile number — we'll text you a one-time code."
+      ? creating
+        ? "Enter your mobile number — we'll text you a one-time code to set up your account."
+        : "Enter your mobile number — we'll text you a one-time code."
       : step === "otp"
         ? `We sent a ${PHONE_OTP_LENGTH}-digit code to ${maskedPhone}.`
         : step === "email"
-          ? `${maskedPhone} is verified. Add your email and we'll send a code to confirm it — you'll only do this once. Use the email you ordered with to see your past orders.`
+          ? creating
+            ? `${maskedPhone} is verified. Add your email and we'll send a code to confirm it — you'll only do this once. If you've ordered with us before, use that email to see your past orders.`
+            : `${maskedPhone} is verified. Enter the email of your Aarna account — the one you ordered or signed up with — and we'll send a code to confirm it. You'll only do this once.`
           : `We sent a ${PHONE_OTP_LENGTH}-digit code to ${email.trim()}.`;
 
   return (
@@ -364,6 +386,18 @@ export function PhoneSignIn({ nextPath }: PhoneSignInProps) {
           {error ? (
             <p className="text-center text-xs leading-5 text-burnt-red" role="alert">
               {error}
+            </p>
+          ) : null}
+
+          {noAccount ? (
+            <p className="text-center text-xs text-charcoal/60">
+              New to Aarna?{" "}
+              <Link
+                href={`/signup?method=mobile&next=${encodeURIComponent(nextPath)}`}
+                className="soft-link text-cocoa"
+              >
+                Create an account
+              </Link>
             </p>
           ) : null}
         </form>

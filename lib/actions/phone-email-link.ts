@@ -57,17 +57,30 @@ async function provenPhone(secret: string): Promise<string | null> {
  * "Add your email" — mails a sign-in code to it. Only offered once this browser
  * has proved a number, so a stale tab is told to start again now rather than
  * after the person has fetched and typed an email code.
+ *
+ * `mode` is which screen is asking. "signin" (the default — anything but the
+ * exact string "signup") never creates an account: an email nobody has
+ * registered comes back as `no_account` and nothing is sent. "signup" (the
+ * Create account screen) lets a new email become a new account.
  */
-export async function sendEmailCodeForPhone(email: string): Promise<PhoneLoginResult> {
+export async function sendEmailCodeForPhone(
+  email: string,
+  mode: "signin" | "signup" = "signin",
+): Promise<PhoneLoginResult> {
   try {
     const config = getPhoneLoginConfig();
     if (!config) return fail("unavailable");
     if (!(await provenPhone(config.otpSecret))) return fail("proof_expired");
 
-    // The ordinary email sign-in code: same rate limits, same "we don't say
-    // whether this email already has an account" reply.
-    const sent = await sendEmailOtp(email);
-    if (!sent.ok) return { ok: false, code: "error", message: sent.message };
+    // The ordinary email sign-in code: same rate limits.
+    const sent = await sendEmailOtp(email, { createAccount: mode === "signup" });
+    if (!sent.ok) {
+      return {
+        ok: false,
+        code: sent.code === "no_account" ? "no_account" : "error",
+        message: sent.message,
+      };
+    }
     return { ok: true, message: sent.message };
   } catch (err) {
     console.error("[phone-email-link] sendEmailCodeForPhone error:", errorTag(err));
