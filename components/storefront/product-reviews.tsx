@@ -7,6 +7,7 @@ function fmtDate(d: Date | string) {
     day: "numeric",
     month: "short",
     year: "numeric",
+    timeZone: "Asia/Kolkata", // the server runs on UTC
   });
 }
 
