@@ -217,6 +217,7 @@ export default async function AdminReturnsPage({
                 qcOutcome: r.qcOutcome as "pass" | "fail" | null,
                 refundAmount: r.refundAmount,
                 lineTotal: r.lineTotal,
+                paidAmount: r.paidAmount,
               });
               return (
                 <li key={r.id}>

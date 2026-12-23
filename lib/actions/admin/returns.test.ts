@@ -54,6 +54,7 @@ vi.mock("drizzle-orm", () => ({
   and: (...conditions: unknown[]) => ({ and: conditions }),
   desc: () => ({}),
   eq: (col: unknown, val: unknown) => ({ eq: [col, val] }),
+  inArray: () => ({}),
   isNull: () => ({}),
   like: (col: unknown, pattern: unknown) => ({ like: [col, pattern] }),
   notInArray: () => ({}),
@@ -94,10 +95,11 @@ vi.mock("@/lib/delhivery", () => ({
 vi.mock("@/lib/razorpay", () => ({
   createRefund: h.createRefund,
   razorpayApiErrorDetail: () => null,
+  getRazorpayClient: () => ({ payments: { fetchMultipleRefund: async () => ({ items: [] }) } }),
 }));
 vi.mock("@/lib/db/queries/orders", () => ({
   insertCodRefundCreditNote: vi.fn(),
-  sumRetainedReturnFees: vi.fn(),
+  updateOrderRefundStatus: vi.fn(),
 }));
 vi.mock("@/lib/db/queries/inventory", () => ({ applyStockMovement: h.applyStockMovement }));
 vi.mock("@/lib/whatsapp/notify", async (orig) => ({
@@ -131,6 +133,8 @@ const statusRow = (type: Kind, status: string) => ({
   type,
   refundAmount: type === "return" ? 90100 : 100000,
   razorpayPaymentId: "pay_1",
+  reversePickupAwb: null,
+  discount: 0,
   lineTotal: 100000,
   orderId: "order-1",
   orderNumber: "AARNA-000123",
@@ -153,7 +157,8 @@ const qcRow = (type: Kind) => ({
   whatsappOptIn: true,
   shippingAddress: ADDRESS,
   razorpayPaymentId: "pay_1",
-  paymentMethod: "razorpay",
+  paymentMethod: "prepaid",
+  discount: 0,
   refundUpiId: null,
 });
 
@@ -265,16 +270,12 @@ describe("QC passes", () => {
     expect(h.applyStockMovement).toHaveBeenCalledTimes(1);
   });
 
-  it("a return passing still refunds and sends the refund message, unchanged", async () => {
+  it("a return passing refunds, and leaves the message to Razorpay's webhook", async () => {
     givenQc("return", "pass");
     await markReturnQc("ret-1", { outcome: "pass" });
     expect(h.createRefund).toHaveBeenCalledTimes(1);
-    expect(sentWith("refund_processed")?.bodyValues).toEqual([
-      "Priya",
-      "901",
-      "AARNA-000123",
-      "5–7 business days",
-    ]);
+    // the webhook sends refund_processed; sending it here too made it arrive twice
+    expect(h.notifyWhatsApp).not.toHaveBeenCalled();
   });
 });
 

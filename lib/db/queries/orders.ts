@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, lt, ne, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, lt, ne, sql, type SQL } from "drizzle-orm";
 import { after } from "next/server";
 import { db, schema } from "@/lib/db";
 import type { GstLineResult, GstRateBreakdown, InvoiceData } from "@/lib/invoice/generate";
@@ -10,6 +10,7 @@ import {
   isInterStateOrder,
 } from "@/lib/invoice/generate";
 import { applyStockMovement } from "@/lib/db/queries/inventory";
+import { getPaidPerItem, inShareOrder } from "@/lib/returns/paid-amount";
 import { orderRefundStatus, returnShippingFeeKept } from "@/lib/returns/shipping-fee";
 import { fetchRazorpayOrderStatus } from "@/lib/razorpay";
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
@@ -603,30 +604,30 @@ async function ensureOrderRefundEventsTable(): Promise<void> {
 
 /**
  * Return-shipping fees kept back from this order's already-refunded returns —
- * the part of an item's price that a QC-passed return deliberately did NOT
+ * the part of what was paid that a QC-passed return deliberately did NOT
  * refund (see lib/returns/shipping-fee.ts). Added to the refunded total before
  * deciding "refunded" vs "partially_refunded", so a fully returned order isn't
  * stuck at "partially_refunded" forever just because of the fee.
  *
  * Derived, not stored: a pass refunds exactly the return's stored
- * refundAmount, so the fee is the gap between the item's line total and that
- * amount. Only plain returns that passed QC AND are already marked refunded
- * count — a pass still parked at refund_pending (COD, money not sent yet) must
- * not look settled, and a QC fail with a hand-picked partial amount is the
- * admin's own decision to keep money, which has always meant
- * "partially_refunded". A return requested before the fee existed has
- * refundAmount equal to its line total, so it contributes 0.
- *
- * Must run inside the same transaction, after the return's own status write,
- * as the refunded-total sum it is added to.
+ * refundAmount, so the fee is the gap between what the customer paid for the
+ * item (after any coupon) and that amount. Only plain returns that passed QC
+ * AND are already marked refunded count — a pass still parked at refund_pending
+ * (COD, money not sent yet) must not look settled, and a QC fail with a
+ * hand-picked partial amount is the admin's own decision to keep money, which
+ * has always meant "partially_refunded". An older request that refunded all
+ * that was paid, or more, contributes 0.
  */
-export async function sumRetainedReturnFees(
-  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+async function sumRetainedReturnFees(
+  tx: Tx,
   orderId: string,
+  paid: Map<string, number>,
 ): Promise<number> {
-  const [{ total }] = await tx
+  const rows = await tx
     .select({
-      total: sql<number>`coalesce(sum(${orderItems.lineTotal} - ${returns.refundAmount}), 0)::int`,
+      orderItemId: returns.orderItemId,
+      refundAmount: returns.refundAmount,
+      lineTotal: orderItems.lineTotal,
     })
     .from(returns)
     .innerJoin(orderItems, eq(orderItems.id, returns.orderItemId))
@@ -637,10 +638,61 @@ export async function sumRetainedReturnFees(
         eq(returns.status, "refunded"),
         eq(returns.qcOutcome, "pass"),
         isNotNull(returns.refundAmount),
-        sql`${returns.refundAmount} < ${orderItems.lineTotal}`,
       ),
     );
-  return total;
+  return rows.reduce(
+    (sum, r) =>
+      sum + Math.max(0, (paid.get(r.orderItemId) ?? r.lineTotal) - (r.refundAmount ?? 0)),
+    0,
+  );
+}
+
+/**
+ * Works out "refunded" vs "partially_refunded" from everything recorded for the
+ * order so far, and saves it. The one place that decides this, for a Razorpay
+ * refund (recordRefund), a COD refund (recordCodRefundSent) and a refund that
+ * was already on the books when its return was settled (markReturnQc,
+ * recordReturnRefundedExternally).
+ *
+ * Call it with the order row locked, after the return's own write. Returns null
+ * and changes nothing when no refund has been recorded yet: Razorpay's webhook
+ * is still to come and will call this itself.
+ */
+export async function updateOrderRefundStatus(
+  tx: Tx,
+  order: { id: string; discount: number },
+): Promise<OrderRow | null> {
+  const [{ total: cumulativeRefunded }] = await tx
+    .select({
+      total: sql<number>`coalesce(sum(${orderRefundEvents.amountPaise}), 0)::int`,
+    })
+    .from(orderRefundEvents)
+    .where(eq(orderRefundEvents.orderId, order.id));
+  if (cumulativeRefunded <= 0) return null;
+
+  // Compared against what was paid for the items (their prices less the
+  // coupon), NOT order.total: order.total also holds shipping and the COD fee,
+  // which a return never gives back, so an order could never reach it.
+  const [{ total: itemsTotal }] = await tx
+    .select({
+      total: sql<number>`coalesce(sum(${orderItems.lineTotal}), 0)::int`,
+    })
+    .from(orderItems)
+    .where(eq(orderItems.orderId, order.id));
+
+  const paid = await getPaidPerItem([order], tx);
+  const nextStatus = orderRefundStatus({
+    cumulativeRefunded,
+    retainedReturnFees: await sumRetainedReturnFees(tx, order.id, paid),
+    refundableTotal: Math.max(0, itemsTotal - order.discount),
+  });
+
+  const [updated] = await tx
+    .update(orders)
+    .set({ paymentStatus: nextStatus, updatedAt: new Date() })
+    .where(eq(orders.id, order.id))
+    .returning();
+  return updated ?? null;
 }
 
 /**
@@ -657,19 +709,31 @@ export async function getReturnShippingFeeForRefund(
       type: returns.type,
       qcOutcome: returns.qcOutcome,
       refundAmount: returns.refundAmount,
+      orderItemId: returns.orderItemId,
       lineTotal: orderItems.lineTotal,
+      orderId: orders.id,
+      discount: orders.discount,
     })
     .from(returns)
     .innerJoin(orderItems, eq(orderItems.id, returns.orderItemId))
+    .innerJoin(orders, eq(orders.id, orderItems.orderId))
     .where(eq(returns.razorpayRefundId, razorpayRefundId))
     .limit(1);
-  return row ? returnShippingFeeKept(row) : 0;
+  if (!row) return 0;
+  const paid = await getPaidPerItem([{ id: row.orderId, discount: row.discount }]);
+  return returnShippingFeeKept({
+    ...row,
+    paidAmount: paid.get(row.orderItemId) ?? row.lineTotal,
+  });
 }
 
 export async function recordRefund(params: {
   razorpayPaymentId: string;
   razorpayRefundId: string;
   amountRefundedPaise: number;
+  /** The return this refund was issued for, from the notes markReturnQc puts on
+   *  it. Absent on a refund made in the Razorpay dashboard. */
+  returnId?: string;
 }): Promise<{ order: OrderRow; isDuplicate: boolean } | null> {
   await ensureOrderRefundEventsTable();
 
@@ -712,54 +776,10 @@ export async function recordRefund(params: {
       return { order, isDuplicate: true };
     }
 
-    const [{ total: cumulativeRefunded }] = await tx
-      .select({
-        total: sql<number>`coalesce(sum(${orderRefundEvents.amountPaise}), 0)::int`,
-      })
-      .from(orderRefundEvents)
-      .where(eq(orderRefundEvents.orderId, order.id));
-
-    // The comparison basis is deliberately the sum of order_items.lineTotal
-    // (the raw, undiscounted unitPrice * quantity snapshotted at checkout),
-    // NOT order.total. order.total = subtotal - discount + shippingFee, but
-    // markReturnQc — the only real producer of a refund event in this
-    // codebase — always computes each refund from the returned item's own
-    // lineTotal alone: shipping is never refunded by anything, and the
-    // coupon discount is never subtracted from any individual item's
-    // refund. Comparing against order.total therefore gets both directions
-    // wrong: an order under the free-shipping threshold can never reach
-    // order.total via item refunds alone (permanently stuck at
-    // "partially_refunded" even once every item is refunded — the exact bug
-    // this function exists to fix), and a discounted order can cross
-    // order.total before every item is actually refunded (a premature
-    // "refunded" flip while a real item was never returned). Summing the
-    // items' own lineTotal is the true ceiling every real refund event is
-    // drawn from, so it's the only basis that can't be wrong in either
-    // direction regardless of shipping or discount.
-    const [{ total: refundableTotal }] = await tx
-      .select({
-        total: sql<number>`coalesce(sum(${orderItems.lineTotal}), 0)::int`,
-      })
-      .from(orderItems)
-      .where(eq(orderItems.orderId, order.id));
-
-    // Return-shipping fees deliberately kept back count as settled — see
-    // sumRetainedReturnFees. Read AFTER the lock on `orders` above, which is
-    // what guarantees markReturnQc's own write of this return (status
-    // "refunded", qcOutcome "pass", the net refundAmount) has committed.
-    const retainedReturnFees = await sumRetainedReturnFees(tx, order.id);
-
-    const nextStatus = orderRefundStatus({
-      cumulativeRefunded,
-      retainedReturnFees,
-      refundableTotal,
-    });
-
-    const [updatedOrder] = await tx
-      .update(orders)
-      .set({ paymentStatus: nextStatus, updatedAt: new Date() })
-      .where(eq(orders.id, order.id))
-      .returning();
+    // After the lock on `orders` above, which is what guarantees markReturnQc's
+    // own write of this return (status "refunded", qcOutcome "pass", the net
+    // refundAmount) has committed.
+    const updatedOrder = await updateOrderRefundStatus(tx, order);
 
     // Resolve the return that triggered this refund (idempotent — a return
     // row can only reach "refunded" once, guarded elsewhere by markReturnQc's
@@ -774,6 +794,33 @@ export async function recordRefund(params: {
           ne(returns.status, "refunded"),
         ),
       );
+
+    // The refund went through but the inspection it belonged to was never saved
+    // (the save failed right after Razorpay accepted it). Note the refund on the
+    // return so its credit note names the right item, but leave the return open:
+    // the admin still has to finish the inspection, which restocks the piece and
+    // tells the customer. markReturnQc finds this refund and won't send another.
+    if (params.returnId) {
+      // Matched here, not in the WHERE: a refund's notes can be typed by hand in
+      // the Razorpay dashboard, and text that isn't an id would fail the query.
+      const onOrder = await tx
+        .select({ id: returns.id })
+        .from(returns)
+        .innerJoin(orderItems, eq(orderItems.id, returns.orderItemId))
+        .where(eq(orderItems.orderId, order.id));
+      if (onOrder.some((r) => r.id === params.returnId)) {
+        await tx
+          .update(returns)
+          .set({ razorpayRefundId: params.razorpayRefundId })
+          .where(
+            and(
+              eq(returns.id, params.returnId),
+              eq(returns.status, "received"),
+              isNull(returns.razorpayRefundId),
+            ),
+          );
+      }
+    }
 
     return { order: updatedOrder ?? order, isDuplicate: false };
   });
@@ -835,12 +882,10 @@ export async function recordRefund(params: {
  *   line, never a fresh GST calculation on the raw refunded amount at
  *   discount=0 (that undercounted the discount and overstated the credit
  *   note's tax whenever the order had a coupon — see PR review history).
- *   markReturnQc refunds the item's raw, pre-discount lineTotal (its own
- *   comment: "the coupon discount is never subtracted from any individual
- *   item's refund"), which can exceed what that item's discounted,
- *   actually-invoiced share was taxed on — a credit note can never reverse
- *   more GST than was charged, so the item's real tax split is scaled by
- *   the refund's fraction of the item's raw price, capped at 1.
+ *   The item's real tax split is scaled by the refund's fraction of what was
+ *   paid for it (its discounted line), capped at 1: a credit note can never
+ *   reverse more GST than was charged, and an older request on a coupon order
+ *   can still refund more than the item cost.
  * - Fallback: no return row to resolve the specific item from (a
  *   manual/dashboard refund — see AARNA-001067/AARNA-001138 in CLAUDE.md).
  *   Allocates proportionally across the order's own rateBreakdown, flagged
@@ -860,7 +905,7 @@ export async function recordRefund(params: {
  * path and insertCodRefundCreditNote's manual-COD-refund path below — same
  * math either way, only how the refund itself was actually sent differs.
  * See ensureCreditNoteForRefund's own docstring for the full reasoning
- * (why this scales the item's raw refund by its discounted share, why
+ * (why the refund is measured against the item's discounted share, why
  * rounding drift is absorbed into the taxable value, why the ideal total is
  * capped at the item's real discounted value).
  */
@@ -875,8 +920,8 @@ function scaleGstForRefundedItem(
   rateBreakdown: GstRateBreakdown[];
 } {
   const itemFraction =
-    matchedLine.lineTotal > 0
-      ? Math.min(1, amountRefundedPaise / matchedLine.lineTotal)
+    matchedLine.discountedLineTotal > 0
+      ? Math.min(1, amountRefundedPaise / matchedLine.discountedLineTotal)
       : 0;
 
   const scaledTaxable = Math.round(matchedLine.taxableAmount * itemFraction);
@@ -943,15 +988,17 @@ async function ensureCreditNoteForRefund(
       (order.shippingAddress as { state?: string })?.state ?? "",
     );
 
-    const allItems = await tx
-      .select({
-        id: orderItems.id,
-        unitPrice: orderItems.unitPriceSnapshot,
-        quantity: orderItems.quantity,
-        lineTotal: orderItems.lineTotal,
-      })
-      .from(orderItems)
-      .where(eq(orderItems.orderId, order.id));
+    const allItems = inShareOrder(
+      await tx
+        .select({
+          id: orderItems.id,
+          unitPrice: orderItems.unitPriceSnapshot,
+          quantity: orderItems.quantity,
+          lineTotal: orderItems.lineTotal,
+        })
+        .from(orderItems)
+        .where(eq(orderItems.orderId, order.id)),
+    );
 
     // Real, discount-adjusted GST for every line on this order — the same
     // calculation buildInvoiceData used to generate the original tax
@@ -1108,15 +1155,17 @@ export async function insertCodRefundCreditNote(params: {
     (order.shippingAddress as { state?: string })?.state ?? "",
   );
 
-  const allItems = await db
-    .select({
-      id: orderItems.id,
-      unitPrice: orderItems.unitPriceSnapshot,
-      quantity: orderItems.quantity,
-      lineTotal: orderItems.lineTotal,
-    })
-    .from(orderItems)
-    .where(eq(orderItems.orderId, order.id));
+  const allItems = inShareOrder(
+    await db
+      .select({
+        id: orderItems.id,
+        unitPrice: orderItems.unitPriceSnapshot,
+        quantity: orderItems.quantity,
+        lineTotal: orderItems.lineTotal,
+      })
+      .from(orderItems)
+      .where(eq(orderItems.orderId, order.id)),
+  );
 
   const gst = calculateOrderGst(
     allItems.map((i) => ({

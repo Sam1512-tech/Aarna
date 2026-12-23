@@ -43,7 +43,7 @@ export interface EligibleItem {
   productTitle: string;
   variantLabel: string | null;
   quantity: number;
-  lineTotal: number;
+  paidAmount: number;
   paymentMethod: "prepaid" | "cod";
 }
 

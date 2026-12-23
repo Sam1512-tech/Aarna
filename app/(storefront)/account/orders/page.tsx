@@ -5,6 +5,7 @@ import { RateProductButton } from "@/components/storefront/rate-product-button";
 import { ReturnExchangeItemButton } from "@/components/storefront/return-exchange-item-button";
 import { getMyOrders, getMyReturns } from "@/lib/actions/account";
 import { getReviewableItems } from "@/lib/actions/reviews";
+import { paidPerItem } from "@/lib/returns/paid-amount";
 import { formatINR } from "@/lib/utils";
 
 const RETURN_WINDOW_DAYS = 3;
@@ -54,6 +55,7 @@ export default async function AccountOrdersPage() {
     return <OrdersEmpty />;
   }
 
+  const paid = await paidPerItem(orders);
   const reviewableByItemId = new Map(
     reviewableItems.map((r) => [r.orderItemId, r]),
   );
@@ -177,7 +179,7 @@ export default async function AccountOrdersPage() {
                               productTitle: it.productTitleSnapshot,
                               variantLabel: it.variantLabelSnapshot,
                               quantity: it.quantity,
-                              lineTotal: it.lineTotal,
+                              paidAmount: paid.get(it.id) ?? it.lineTotal,
                               paymentMethod: order.paymentMethod,
                             }}
                           />

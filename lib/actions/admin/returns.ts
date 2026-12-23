@@ -1,33 +1,39 @@
 "use server";
 
-import { and, desc, eq, isNull, like, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, like, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { db, schema } from "@/lib/db";
 import { requireAdmin } from "@/lib/actions/auth";
 import { requestReversePickup, fetchWaybill, createShipment } from "@/lib/delhivery";
 import { createRefund, razorpayApiErrorDetail } from "@/lib/razorpay";
-import { insertCodRefundCreditNote, sumRetainedReturnFees } from "@/lib/db/queries/orders";
+import { insertCodRefundCreditNote, updateOrderRefundStatus } from "@/lib/db/queries/orders";
 import { applyStockMovement } from "@/lib/db/queries/inventory";
-import { orderRefundStatus } from "@/lib/returns/shipping-fee";
+import { postgresErrorCode } from "@/lib/db/postgres-error";
+import { findRefundForReturn } from "@/lib/returns/existing-refund";
+import { COD_REFERENCE_MAX, RAZORPAY_REFUND_ID_MAX } from "@/lib/returns/limits";
 import {
   isManualShipmentRef,
   MANUAL_SHIPMENT_LIKE,
   MANUAL_SHIPMENT_PREFIX,
 } from "@/lib/returns/manual-shipment";
 import {
+  cleanTemplateVariable,
   exchangeShippedMessage,
+  NOTE_VARIABLE_MAX,
   qcFailedOutcomeLine,
   receivedMessage,
+  rejectionMessageText,
   shippedViaText,
 } from "@/lib/returns/messages";
+import { getPaidPerItem } from "@/lib/returns/paid-amount";
 import {
   notifyWhatsApp,
   firstNameFromAddress,
   rupees,
 } from "@/lib/whatsapp/notify";
-import { REJECT_REASONS } from "@/lib/returns/reject-reasons";
 import type { AddressInput } from "@/lib/types";
 import { ActionError } from "@/lib/action-error";
+import { formatINR } from "@/lib/utils";
 import { logAdminAction } from "@/lib/audit/log-admin-action";
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
 
@@ -134,7 +140,13 @@ export async function getAdminReturns(filters: AdminReturnFilters = {}) {
         productTitle: orderItems.productTitleSnapshot,
         variantLabel: orderItems.variantLabelSnapshot,
         sku: orderItems.skuSnapshot,
+        orderItemId: orderItems.id,
+        quantity: orderItems.quantity,
         lineTotal: orderItems.lineTotal,
+        discount: orders.discount,
+        // The courier pickup booked when the request was approved. Null on an
+        // approved request means the booking failed and needs arranging by hand.
+        reversePickupAwb: returns.delhiveryReversePickupId,
         // Exchange target — null for plain returns. Surfaced so an admin
         // can see, at every stage (not just at QC), whether there's
         // actually stock to send before committing to the swap.
@@ -161,7 +173,35 @@ export async function getAdminReturns(filters: AdminReturnFilters = {}) {
       .where(whereClause),
   ]);
 
-  return { items, total: totalRows[0]?.count ?? 0, page, pageSize };
+  const paid = await getPaidPerItem(items.map((i) => ({ id: i.orderId, discount: i.discount })));
+
+  return {
+    items: items.map((i) => ({
+      ...i,
+      /** What the customer paid for the item, after any coupon. */
+      paidAmount: paid.get(i.orderItemId) ?? i.lineTotal,
+    })),
+    total: totalRows[0]?.count ?? 0,
+    page,
+    pageSize,
+  };
+}
+
+/** The most this request can refund: the amount fixed when it was raised or,
+ *  for an old request without one, what was paid for the item. */
+async function refundCeiling(
+  r: {
+    refundAmount: number | null;
+    orderId: string;
+    discount: number;
+    orderItemId: string;
+    lineTotal: number;
+  },
+  reader?: Parameters<typeof getPaidPerItem>[1],
+): Promise<number> {
+  if (r.refundAmount !== null) return r.refundAmount;
+  const paid = await getPaidPerItem([{ id: r.orderId, discount: r.discount }], reader);
+  return paid.get(r.orderItemId) ?? r.lineTotal;
 }
 
 // ── Mutate ───────────────────────────────────────────────────────────────────
@@ -189,6 +229,9 @@ export async function updateReturnStatus(
   if (status === "rejected" && !details?.rejectionReason) {
     throw new ActionError("A rejection reason is required");
   }
+  if (details?.rejectionReason === "other" && !details.adminNote?.trim()) {
+    throw new ActionError("Add a note so the customer knows why");
+  }
 
   // Pull the return + its order (for WhatsApp, refund-amount basis, and the
   // reverse-pickup address).
@@ -197,9 +240,11 @@ export async function updateReturnStatus(
       status: returns.status,
       type: returns.type,
       refundAmount: returns.refundAmount,
-      razorpayPaymentId: orders.razorpayPaymentId,
+      reversePickupAwb: returns.delhiveryReversePickupId,
+      orderItemId: orderItems.id,
       lineTotal: orderItems.lineTotal,
       orderId: orders.id,
+      discount: orders.discount,
       orderNumber: orders.orderNumber,
       phone: orders.phone,
       whatsappOptIn: orders.whatsappOptIn,
@@ -212,9 +257,6 @@ export async function updateReturnStatus(
     .limit(1);
   if (!row) throw new ActionError("Return not found");
 
-  // Fast-path friendly error — the real guard against a race is the
-  // conditional UPDATE below, this just avoids a pointless reverse-pickup
-  // Delhivery call for a request that's already terminal.
   if ((TERMINAL_RETURN_STATUSES as readonly string[]).includes(row.status)) {
     throw new ActionError(
       `This request is already "${row.status}" and can't be changed from here.`,
@@ -224,37 +266,10 @@ export async function updateReturnStatus(
   // "refunded" is set via markReturnQc (below); "rejected" ends the flow here.
   const resolved = status === "rejected";
 
-  // Booking the reverse pickup on "approved" is best-effort — if Delhivery
-  // isn't configured or the call fails, the status change still goes
-  // through (same graceful-degradation pattern as notifyWhatsApp below);
-  // admin can always coordinate pickup manually.
-  let reversePickupAwb: string | undefined;
-  if (status === "approved" && row.status !== "approved") {
-    try {
-      const address = row.shippingAddress as AddressInput;
-      const { waybill } = await requestReversePickup({
-        orderNumber: row.orderNumber,
-        customerName: address.fullName,
-        customerAddress: [address.line1, address.line2].filter(Boolean).join(", "),
-        customerPincode: address.pincode,
-        customerCity: address.city,
-        customerState: address.state,
-        customerPhone: address.phone,
-      });
-      reversePickupAwb = waybill;
-    } catch (err) {
-      console.warn(
-        `[returns] reverse pickup booking failed for ${returnId} — needs manual pickup:`,
-        err instanceof Error ? err.message : err,
-      );
-    }
-  }
-
-  // Conditional on the return STILL not being terminal — closes the actual
-  // race (the fast-path check above only rejects what was already terminal
-  // at read time; this is what stops a write from landing if the return
-  // became terminal in between, e.g. createExchangeShipment's own claim
-  // committed while this request's reverse-pickup call was in flight).
+  // Written only if the status is still the one read above: two clicks (or two
+  // tabs) get one winner, and a request another action has since moved on
+  // (refunded, shipped) is left alone. Must come before the pickup is booked,
+  // so only the winner books one.
   const [updated] = await db
     .update(returns)
     .set({
@@ -263,27 +278,11 @@ export async function updateReturnStatus(
       ...(status === "rejected"
         ? {
             rejectionReason: details?.rejectionReason,
-            adminNote: details?.adminNote ?? null,
+            adminNote: details?.adminNote?.trim() || null,
           }
         : {}),
-      ...(reversePickupAwb
-        ? { delhiveryReversePickupId: reversePickupAwb }
-        : {}),
     })
-    .where(
-      and(
-        eq(returns.id, returnId),
-        // Derived from TERMINAL_RETURN_STATUSES itself, not a separate
-        // hand-written list — a hand-written copy of this exact guard is
-        // what let "refund_pending" get added to TERMINAL_RETURN_STATUSES
-        // (closing the fast-path check above) without also closing this
-        // race-guard, silently reopening the same class of race the fast
-        // path was supposed to prevent for the new status. Deriving from
-        // the single source of truth means the two can never drift apart
-        // again.
-        notInArray(returns.status, [...TERMINAL_RETURN_STATUSES]),
-      ),
-    )
+    .where(and(eq(returns.id, returnId), eq(returns.status, row.status)))
     .returning();
 
   if (!updated) {
@@ -295,7 +294,10 @@ export async function updateReturnStatus(
   revalidatePath("/studio/returns");
   revalidatePath("/account/returns");
 
-  if (status === "approved" && row.status !== "approved") {
+  // A pickup already booked means this was approved before (then moved back and
+  // approved again): the courier is coming and the customer already knows.
+  if (status === "approved" && row.status !== "approved" && !row.reversePickupAwb) {
+    await bookReversePickup(returnId, row);
     await notifyWhatsApp({
       orderId: row.orderId,
       phone: row.phone,
@@ -305,20 +307,18 @@ export async function updateReturnStatus(
     });
   }
 
-  if (status === "rejected" && row.status !== "rejected") {
-    const reasonLabel =
-      REJECT_REASONS.find((r) => r.value === details?.rejectionReason)?.label ??
-      details?.rejectionReason ??
-      "Not eligible for return";
-    const reasonText = details?.adminNote
-      ? `${reasonLabel} — ${details.adminNote}`
-      : reasonLabel;
+  if (status === "rejected") {
     await notifyWhatsApp({
       orderId: row.orderId,
       phone: row.phone,
       whatsappOptIn: row.whatsappOptIn,
       templateKey: "return_rejected",
-      bodyValues: [firstNameFromAddress(row.shippingAddress), row.type, row.orderNumber, reasonText],
+      bodyValues: [
+        firstNameFromAddress(row.shippingAddress),
+        row.type,
+        row.orderNumber,
+        rejectionMessageText(details?.rejectionReason, details?.adminNote),
+      ],
     });
   }
 
@@ -326,9 +326,6 @@ export async function updateReturnStatus(
     // A different template per kind of request: `return_received` promises a
     // refund in its fixed Meta-approved text, which is wrong for an exchange —
     // those get `exchange_received` instead. See lib/returns/messages.ts.
-    //
-    // Refund amount may not be set yet — fall back to the returned item's total.
-    const refundBasis = row.refundAmount ?? row.lineTotal;
     await notifyWhatsApp({
       orderId: row.orderId,
       phone: row.phone,
@@ -336,7 +333,7 @@ export async function updateReturnStatus(
       ...receivedMessage(row.type, {
         firstName: firstNameFromAddress(row.shippingAddress),
         orderNumber: row.orderNumber,
-        refundText: rupees(refundBasis),
+        refundText: rupees(await refundCeiling(row)),
       }),
     });
   }
@@ -347,6 +344,48 @@ export async function updateReturnStatus(
   });
 
   return updated;
+}
+
+/**
+ * Asks Delhivery to collect the piece from the customer and notes the pickup
+ * number on the return. Never throws: the approval stands either way, and the
+ * returns page tells the admin when an approved request has no pickup.
+ */
+async function bookReversePickup(
+  returnId: string,
+  row: { orderNumber: string; shippingAddress: unknown },
+): Promise<void> {
+  let waybill: string | undefined;
+  try {
+    const address = row.shippingAddress as AddressInput;
+    ({ waybill } = await requestReversePickup({
+      orderNumber: row.orderNumber,
+      customerName: address.fullName,
+      customerAddress: [address.line1, address.line2].filter(Boolean).join(", "),
+      customerPincode: address.pincode,
+      customerCity: address.city,
+      customerState: address.state,
+      customerPhone: address.phone,
+    }));
+  } catch (err) {
+    console.error(`[returns] reverse pickup booking failed for ${returnId}:`, err);
+    return;
+  }
+
+  try {
+    await db
+      .update(returns)
+      .set({ delhiveryReversePickupId: waybill })
+      .where(eq(returns.id, returnId));
+  } catch (err) {
+    console.error(`[returns] pickup ${waybill} booked for ${returnId} but not saved:`, err);
+    await alertAdminSuspiciousActivity({
+      event: "Return pickup booked but not saved",
+      detail: `Delhivery will collect the return for order ${row.orderNumber} (pickup ${waybill}), but saving that number failed. The returns page will say no pickup is booked. Don't book another one.`,
+    }).catch((alertErr) => {
+      console.error("[returns] unsaved-pickup alert failed:", alertErr);
+    });
+  }
 }
 
 export interface MarkReturnQcInput {
@@ -421,17 +460,19 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
   // silently remove that guarantee — recordRefund would then fall into its
   // (non-catastrophic, needsReview-flagged) fallback path instead, but only
   // sometimes and without any signal that the ordering assumption broke.
-  const { row, updated, finalRefund, codRefundPending } = await db.transaction(async (tx) => {
+  const { row, updated, finalRefund } = await db.transaction(async (tx) => {
     const [r] = await tx
       .select({
         status: returns.status,
         type: returns.type,
         desiredVariantId: returns.desiredVariantId,
         refundAmount: returns.refundAmount,
+        orderItemId: orderItems.id,
         lineTotal: orderItems.lineTotal,
         variantId: orderItems.variantId,
         quantity: orderItems.quantity,
         orderId: orders.id,
+        discount: orders.discount,
         orderNumber: orders.orderNumber,
         phone: orders.phone,
         whatsappOptIn: orders.whatsappOptIn,
@@ -473,7 +514,7 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
       }
     }
 
-    const baseRefund = r.refundAmount ?? r.lineTotal;
+    const baseRefund = await refundCeiling(r, tx);
     if (input.outcome === "fail" && input.partialAmountPaise !== undefined && input.partialAmountPaise > baseRefund) {
       throw new ActionError(
         `Refund amount can't exceed ₹${(baseRefund / 100).toFixed(2)} for this item`,
@@ -492,6 +533,17 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
             Math.round(input.partialAmountPaise)
           : Math.round((baseRefund * (input.partialPercent ?? 0)) / 100);
 
+    // An earlier try may have sent the money and then failed to save. Checked
+    // even when this result refunds nothing, for the same reason.
+    const alreadySent = r.razorpayPaymentId
+      ? await findRefundForReturn(r.razorpayPaymentId, returnId)
+      : null;
+    if (alreadySent && alreadySent.amount !== computedRefund) {
+      throw new ActionError(
+        `Razorpay has already refunded ${formatINR(alreadySent.amount)} for this request (${alreadySent.id}), but the result you're saving comes to ${formatINR(computedRefund)}. Nothing was sent or saved. Enter the result that matches the refund already made.`,
+      );
+    }
+
     // Issue the actual refund before touching our own records — money
     // actually moving is the part that can't be silently "marked done" if it
     // didn't happen. A COD order has no Razorpay payment to refund against
@@ -503,7 +555,9 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
     let razorpayRefundId: string | undefined;
     let codRefundPending = false;
     if (computedRefund > 0) {
-      if (r.razorpayPaymentId) {
+      if (alreadySent) {
+        razorpayRefundId = alreadySent.id;
+      } else if (r.razorpayPaymentId) {
         let refund: Awaited<ReturnType<typeof createRefund>>;
         try {
           refund = await createRefund(r.razorpayPaymentId, computedRefund, {
@@ -553,7 +607,11 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
       .where(eq(returns.id, returnId))
       .returning();
 
-    return { row: r, updated: u, finalRefund: computedRefund, codRefundPending };
+    // Normally Razorpay's webhook works out the order's refund status once this
+    // commits. For a refund it has already told us about, it won't come again.
+    if (alreadySent) await updateOrderRefundStatus(tx, { id: r.orderId, discount: r.discount });
+
+    return { row: r, updated: u, finalRefund: computedRefund };
   });
 
   revalidatePath("/studio/returns");
@@ -561,10 +619,7 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
 
   if (input.outcome === "pass") {
     // The piece is physically back and passed inspection — restock the
-    // *returned* variant. For an exchange, the replacement variant is
-    // decremented separately, in createExchangeShipment below, at the
-    // moment its outbound shipment is actually booked — not here, since QC
-    // passing doesn't guarantee the admin ships it in the same instant.
+    // *returned* variant.
     await applyStockMovement(
       [{ variantId: row.variantId, quantity: row.quantity }],
       1,
@@ -580,7 +635,12 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
     // deduction (finalRefund 0) sent no WhatsApp message at all.
     // Wording depends on return vs. exchange — an exchange customer never
     // asked for a refund, so it must not be framed around one.
-    const refundLine = qcFailedOutcomeLine(row.type, finalRefund, rupees(finalRefund));
+    const refundLine = qcFailedOutcomeLine(
+      row.type,
+      finalRefund,
+      rupees(finalRefund),
+      row.paymentMethod,
+    );
     await notifyWhatsApp({
       orderId: row.orderId,
       phone: row.phone,
@@ -589,35 +649,19 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
       bodyValues: [
         firstNameFromAddress(row.shippingAddress),
         row.orderNumber,
-        input.note?.trim() || "The item didn't pass our quality check.",
+        cleanTemplateVariable(
+          input.note?.trim() || "The item didn't pass our quality check.",
+          NOTE_VARIABLE_MAX,
+        ),
         refundLine,
       ],
     });
-  } else if (finalRefund > 0 && !codRefundPending) {
-    // A pass on an exchange sends no money (finalRefund 0) — the actual
-    // "your swap has shipped" moment is createExchangeShipment below, a
-    // separate admin action, not this one (see that function's comment for
-    // why shipment creation isn't bundled into this transaction).
-    //
-    // codRefundPending is excluded here on purpose — nothing has actually
-    // been refunded yet for a COD return parked at refund_pending (there's
-    // no Razorpay payment to refund against), so sending this template now
-    // would tell the customer money already moved when it hasn't.
-    // recordCodRefundSent sends its own notification once the admin
-    // actually confirms the UPI transfer went out.
-    await notifyWhatsApp({
-      orderId: row.orderId,
-      phone: row.phone,
-      whatsappOptIn: row.whatsappOptIn,
-      templateKey: "refund_processed",
-      bodyValues: [
-        firstNameFromAddress(row.shippingAddress),
-        rupees(finalRefund),
-        row.orderNumber,
-        "5–7 business days",
-      ],
-    });
   }
+  // Nothing on a pass. A refund announces itself when the money really moves:
+  // Razorpay's webhook (refund.processed) for a prepaid order, and
+  // recordCodRefundSent for a COD one. Sending refund_processed here as well
+  // gave every prepaid customer the same message twice. An exchange's message
+  // is the "on its way" one, when it ships.
 
   await logAdminAction(admin.id, "return.qc", "return", returnId, {
     outcome: input.outcome,
@@ -660,6 +704,11 @@ export async function recordCodRefundSent(
 ): Promise<{ ok: true }> {
   const admin = await requireAdmin();
 
+  const reference = input.reference?.trim() || null;
+  if (reference && reference.length > COD_REFERENCE_MAX) {
+    throw new ActionError(`Keep the reference to ${COD_REFERENCE_MAX} characters`);
+  }
+
   const row = await db.transaction(async (tx) => {
     const [r] = await tx
       .select({
@@ -668,6 +717,7 @@ export async function recordCodRefundSent(
         refundUpiId: returns.refundUpiId,
         orderItemId: returns.orderItemId,
         orderId: orders.id,
+        discount: orders.discount,
         orderNumber: orders.orderNumber,
         phone: orders.phone,
         whatsappOptIn: orders.whatsappOptIn,
@@ -690,7 +740,7 @@ export async function recordCodRefundSent(
       .set({
         status: "refunded",
         resolvedAt: new Date(),
-        codRefundReference: input.reference?.trim() || null,
+        codRefundReference: reference,
       })
       .where(eq(returns.id, returnId));
 
@@ -702,39 +752,9 @@ export async function recordCodRefundSent(
         amountPaise: refundAmount,
       });
 
-      // Same cumulative-total basis recordRefund uses (see its own
-      // comment): the sum of order_items.lineTotal, not orders.total —
-      // markReturnQc refunds at most the returned item's raw lineTotal (less
-      // the return-shipping fee), so that's the true ceiling every refund
-      // event is drawn from regardless of shipping/discount/codFee.
-      const [{ total: cumulativeRefunded }] = await tx
-        .select({
-          total: sql<number>`coalesce(sum(${orderRefundEvents.amountPaise}), 0)::int`,
-        })
-        .from(orderRefundEvents)
-        .where(eq(orderRefundEvents.orderId, r.orderId));
-
-      const [{ total: refundableTotal }] = await tx
-        .select({
-          total: sql<number>`coalesce(sum(${orderItems.lineTotal}), 0)::int`,
-        })
-        .from(orderItems)
-        .where(eq(orderItems.orderId, r.orderId));
-
-      // This return was marked "refunded" a few lines up, in this same
-      // transaction, so its own return-shipping fee is already counted here.
-      const retainedReturnFees = await sumRetainedReturnFees(tx, r.orderId);
-
-      const nextPaymentStatus = orderRefundStatus({
-        cumulativeRefunded,
-        retainedReturnFees,
-        refundableTotal,
-      });
-
-      await tx
-        .update(orders)
-        .set({ paymentStatus: nextPaymentStatus, updatedAt: new Date() })
-        .where(eq(orders.id, r.orderId));
+      // After this return's own "refunded" write above, so its return-shipping
+      // fee is counted.
+      await updateOrderRefundStatus(tx, { id: r.orderId, discount: r.discount });
     }
 
     return r;
@@ -791,8 +811,7 @@ export interface RecordExternalRefundInput {
   /**
    * Required when outcome is "fail" — the actual amount (in paise) that was
    * refunded externally. A "pass" always uses the return's own stored
-   * refundAmount (or the item's full line total), the same full-refund
-   * basis a live QC pass would use — mirrors recordCodRefundSent trusting
+   * refundAmount, the same full-refund basis a live QC pass would use — mirrors recordCodRefundSent trusting
    * that same stored amount rather than re-deriving it.
    */
   refundAmountPaise?: number;
@@ -838,6 +857,12 @@ export async function recordReturnRefundedExternally(
   if (note.length < 10) {
     throw new ActionError("A note (min 10 characters) explaining what happened is required");
   }
+  const razorpayRefundId = input.razorpayRefundId?.trim() || null;
+  if (razorpayRefundId && razorpayRefundId.length > RAZORPAY_REFUND_ID_MAX) {
+    throw new ActionError(
+      "That's too long for a Razorpay refund ID. It looks like rfnd_TK2wkan7GATNY9.",
+    );
+  }
 
   const { row, updated } = await db.transaction(async (tx) => {
     const [r] = await tx
@@ -845,9 +870,14 @@ export async function recordReturnRefundedExternally(
         status: returns.status,
         type: returns.type,
         refundAmount: returns.refundAmount,
+        razorpayRefundId: returns.razorpayRefundId,
+        orderItemId: orderItems.id,
         lineTotal: orderItems.lineTotal,
         variantId: orderItems.variantId,
         quantity: orderItems.quantity,
+        orderId: orders.id,
+        discount: orders.discount,
+        paymentMethod: orders.paymentMethod,
         orderNumber: orders.orderNumber,
       })
       .from(returns)
@@ -861,11 +891,18 @@ export async function recordReturnRefundedExternally(
         "Exchanges don't have a refund to record this way — use the outbound shipment options instead",
       );
     }
+    // A COD refund recorded here would skip the refund record and credit note
+    // that recordCodRefundSent makes, so the order would go on showing as paid.
+    if (r.paymentMethod === "cod") {
+      throw new ActionError(
+        "This order was Cash on Delivery, so there's no Razorpay refund to record. Record the inspection result first, then confirm the UPI refund you sent.",
+      );
+    }
     if (r.status !== "received") {
       throw new ActionError("This can only be recorded once the item has been received");
     }
 
-    const baseRefund = r.refundAmount ?? r.lineTotal;
+    const baseRefund = await refundCeiling(r, tx);
     let refundAmount: number;
     if (input.outcome === "pass") {
       refundAmount = baseRefund;
@@ -889,14 +926,23 @@ export async function recordReturnRefundedExternally(
         status: "refunded",
         qcOutcome: input.outcome,
         refundAmount,
-        razorpayRefundId: input.razorpayRefundId?.trim() || null,
+        razorpayRefundId: razorpayRefundId ?? r.razorpayRefundId,
         adminNote: note,
         resolvedAt: new Date(),
       })
       .where(eq(returns.id, returnId))
       .returning();
 
+    // The refund itself was recorded when Razorpay told us about it, before
+    // this return was settled, so the order's status was worked out without it.
+    await updateOrderRefundStatus(tx, { id: r.orderId, discount: r.discount });
+
     return { row: r, updated: u };
+  }).catch((err: unknown) => {
+    if (postgresErrorCode(err) === "23505") {
+      throw new ActionError("That Razorpay refund ID is already recorded on another return");
+    }
+    throw err;
   });
 
   revalidatePath("/studio/returns");
