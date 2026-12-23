@@ -62,6 +62,25 @@ const nextConfig: NextConfig = {
     ],
   },
 
+  async redirects() {
+    return [
+      {
+        // A second address for the same site, used only inside the login-code
+        // SMS: telecom (DLT) reviewers rejected templates twice with "proper
+        // entity name not mention in the given link" — shopaarna.in doesn't
+        // spell the business name (Aarna Label) out. Anyone who opens this
+        // address is sent on to the real site, path and query kept, so nobody
+        // ends up signing in on a second host (Google sign-in and the auth
+        // emails only know shopaarna.in). Temporary (307) on purpose: easy to
+        // undo. Needs the subdomain added to the Vercel project + a DNS record.
+        source: "/:path*",
+        has: [{ type: "host", value: "aarnalabel.shopaarna.in" }],
+        destination: "https://shopaarna.in/:path*",
+        permanent: false,
+      },
+    ];
+  },
+
   async headers() {
     return [
       {
