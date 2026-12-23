@@ -7,6 +7,8 @@ import type { AddressInput } from "@/lib/types";
 import { ActionError } from "@/lib/action-error";
 import { notifyWhatsApp, firstNameFromAddress } from "@/lib/whatsapp/notify";
 import { computeIsDefaultForNewAddress } from "@/lib/address-default";
+import { findSameAddress } from "@/lib/address-match";
+import { shippingAddressSchema, withNormalizedPhone } from "@/lib/checkout/address-schema";
 import { validateReturnPhotoUrl } from "@/lib/returns/validate-photo-url";
 import { refundAfterReturnShippingFee } from "@/lib/returns/shipping-fee";
 import { postgresErrorCode } from "@/lib/db/postgres-error";
@@ -215,46 +217,91 @@ export async function getMyAddresses() {
     .orderBy(desc(addresses.isDefault), desc(addresses.createdAt));
 }
 
+/** First problem with an address the customer typed, as a message they can act on. */
+function addressProblem(result: { success: false; error: { issues: Array<{ message: string }> } }): string {
+  return result.error.issues[0]?.message ?? "Please check the address";
+}
+
 export async function createAddress(input: AddressInput & { isDefault?: boolean }) {
   const customer = await requireCustomer();
 
-  // First address auto-becomes default
-  const existing = await db
-    .select({ id: addresses.id })
-    .from(addresses)
-    .where(eq(addresses.customerId, customer.id))
-    .limit(1);
+  // The same server-side rule checkout applies (a real Indian mobile, a 6-digit
+  // pincode, nothing blank) — the address book used to accept anything, which
+  // is how odd phone numbers got saved and then reused at checkout.
+  const parsed = shippingAddressSchema.safeParse(input);
+  if (!parsed.success) throw new ActionError(addressProblem(parsed));
+  const address = withNormalizedPhone(parsed.data);
 
-  const isDefault = computeIsDefaultForNewAddress(existing.length, input.isDefault);
+  // One transaction, one lock per customer: two quick saves of the same new
+  // address can't both pass the duplicate check, and a failed insert can't
+  // leave the customer with their old default already switched off.
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`address-book:${customer.id}`}))`);
 
-  // If marking default, unset others first
-  if (isDefault && existing.length > 0) {
-    await db
-      .update(addresses)
-      .set({ isDefault: false })
+    const existing = await tx
+      .select()
+      .from(addresses)
       .where(eq(addresses.customerId, customer.id));
-  }
 
-  const [created] = await db
-    .insert(addresses)
-    .values({
-      customerId: customer.id,
-      fullName: input.fullName,
-      phone: input.phone,
-      line1: input.line1,
-      line2: input.line2,
-      city: input.city,
-      state: input.state,
-      pincode: input.pincode,
-      isDefault,
-    })
-    .returning();
+    // Already in the book? (a retry after a cancelled payment, a double tap, the
+    // same address typed again) — hand back that one instead of adding a copy.
+    // If the caller asked for it to be the default, make it so.
+    const duplicate = findSameAddress(existing, address);
+    if (duplicate) {
+      if (input.isDefault && !duplicate.isDefault) {
+        await tx
+          .update(addresses)
+          .set({ isDefault: false })
+          .where(eq(addresses.customerId, customer.id));
+        const [promoted] = await tx
+          .update(addresses)
+          .set({ isDefault: true })
+          .where(and(eq(addresses.id, duplicate.id), eq(addresses.customerId, customer.id)))
+          .returning();
+        return promoted ?? duplicate;
+      }
+      return duplicate;
+    }
 
-  return created;
+    // First address auto-becomes default
+    const isDefault = computeIsDefaultForNewAddress(existing.length, input.isDefault);
+
+    // If marking default, unset others first
+    if (isDefault && existing.length > 0) {
+      await tx
+        .update(addresses)
+        .set({ isDefault: false })
+        .where(eq(addresses.customerId, customer.id));
+    }
+
+    const [created] = await tx
+      .insert(addresses)
+      .values({
+        customerId: customer.id,
+        fullName: address.fullName,
+        phone: address.phone,
+        line1: address.line1,
+        line2: address.line2,
+        city: address.city,
+        state: address.state,
+        pincode: address.pincode,
+        isDefault,
+      })
+      .returning();
+
+    return created;
+  });
 }
 
 export async function updateAddress(id: string, input: Partial<AddressInput>) {
   const customer = await requireCustomer();
+
+  // Only the fields being changed are checked, with the same rules as a new
+  // address (the edit form always sends all of them).
+  const parsed = shippingAddressSchema.partial().safeParse(input);
+  if (!parsed.success) throw new ActionError(addressProblem(parsed));
+  const changes = parsed.data;
+  if (changes.phone !== undefined) changes.phone = withNormalizedPhone({ phone: changes.phone }).phone;
 
   // Verify ownership
   const owned = await db
@@ -267,63 +314,82 @@ export async function updateAddress(id: string, input: Partial<AddressInput>) {
   await db
     .update(addresses)
     .set({
-      ...(input.fullName !== undefined && { fullName: input.fullName }),
-      ...(input.phone !== undefined && { phone: input.phone }),
-      ...(input.line1 !== undefined && { line1: input.line1 }),
-      ...(input.line2 !== undefined && { line2: input.line2 }),
-      ...(input.city !== undefined && { city: input.city }),
-      ...(input.state !== undefined && { state: input.state }),
-      ...(input.pincode !== undefined && { pincode: input.pincode }),
+      ...(changes.fullName !== undefined && { fullName: changes.fullName }),
+      ...(changes.phone !== undefined && { phone: changes.phone }),
+      ...(changes.line1 !== undefined && { line1: changes.line1 }),
+      ...(changes.line2 !== undefined && { line2: changes.line2 }),
+      ...(changes.city !== undefined && { city: changes.city }),
+      ...(changes.state !== undefined && { state: changes.state }),
+      ...(changes.pincode !== undefined && { pincode: changes.pincode }),
     })
-    .where(eq(addresses.id, id));
+    .where(and(eq(addresses.id, id), eq(addresses.customerId, customer.id)));
 
   return { ok: true };
 }
 
-export async function deleteAddress(id: string) {
+/**
+ * Deletes an address. If it was the default, the most recent remaining one
+ * becomes the default — and `promotedId` says which, so the page can show it
+ * (it used to show no default until refreshed).
+ */
+export async function deleteAddress(id: string): Promise<{ ok: true; promotedId: string | null }> {
   const customer = await requireCustomer();
-  const result = await db
-    .delete(addresses)
-    .where(and(eq(addresses.id, id), eq(addresses.customerId, customer.id)))
-    .returning({ id: addresses.id, wasDefault: addresses.isDefault });
 
-  if (!result[0]) throw new ActionError("Address not found");
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`address-book:${customer.id}`}))`);
 
-  // If deleted address was default, promote the most recent remaining one
-  if (result[0].wasDefault) {
-    const next = await db
-      .select({ id: addresses.id })
-      .from(addresses)
-      .where(eq(addresses.customerId, customer.id))
-      .orderBy(desc(addresses.createdAt))
-      .limit(1);
-    if (next[0]) {
-      await db
-        .update(addresses)
-        .set({ isDefault: true })
-        .where(eq(addresses.id, next[0].id));
+    const result = await tx
+      .delete(addresses)
+      .where(and(eq(addresses.id, id), eq(addresses.customerId, customer.id)))
+      .returning({ id: addresses.id, wasDefault: addresses.isDefault });
+
+    if (!result[0]) throw new ActionError("Address not found");
+
+    let promotedId: string | null = null;
+    if (result[0].wasDefault) {
+      const next = await tx
+        .select({ id: addresses.id })
+        .from(addresses)
+        .where(eq(addresses.customerId, customer.id))
+        .orderBy(desc(addresses.createdAt))
+        .limit(1);
+      if (next[0]) {
+        await tx
+          .update(addresses)
+          .set({ isDefault: true })
+          .where(and(eq(addresses.id, next[0].id), eq(addresses.customerId, customer.id)));
+        promotedId = next[0].id;
+      }
     }
-  }
 
-  return { ok: true };
+    return { ok: true, promotedId };
+  });
 }
 
 export async function setDefaultAddress(id: string) {
   const customer = await requireCustomer();
 
-  const owned = await db
-    .select({ id: addresses.id })
-    .from(addresses)
-    .where(and(eq(addresses.id, id), eq(addresses.customerId, customer.id)))
-    .limit(1);
-  if (!owned[0]) throw new ActionError("Address not found");
+  // Unset-all then set-one in one transaction, so a failure in between can't
+  // leave the customer with no default.
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`address-book:${customer.id}`}))`);
 
-  // Unset all, then set this one
-  await db
-    .update(addresses)
-    .set({ isDefault: false })
-    .where(eq(addresses.customerId, customer.id));
-  await db.update(addresses).set({ isDefault: true }).where(eq(addresses.id, id));
+    const owned = await tx
+      .select({ id: addresses.id })
+      .from(addresses)
+      .where(and(eq(addresses.id, id), eq(addresses.customerId, customer.id)))
+      .limit(1);
+    if (!owned[0]) throw new ActionError("Address not found");
+
+    await tx
+      .update(addresses)
+      .set({ isDefault: false })
+      .where(eq(addresses.customerId, customer.id));
+    await tx
+      .update(addresses)
+      .set({ isDefault: true })
+      .where(and(eq(addresses.id, id), eq(addresses.customerId, customer.id)));
+  });
 
   return { ok: true };
 }

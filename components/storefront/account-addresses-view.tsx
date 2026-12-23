@@ -1,6 +1,7 @@
 "use client";
 
 import { Check, ChevronDown, MapPin, Pencil, Plus, Star, Trash2, X } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -11,6 +12,8 @@ import {
 } from "@/lib/actions/account";
 import type { AddressInput, AddressRow } from "@/lib/types";
 import { useModalLock } from "@/hooks/use-modal-lock";
+import { actionErrorMessage } from "@/lib/action-error";
+import { normalizeIndianMobile } from "@/lib/auth/phone-format";
 import { INDIA_STATES } from "@/lib/checkout/india-states";
 
 interface AccountAddressesViewProps {
@@ -25,75 +28,118 @@ type EditorState =
 export function AccountAddressesView({
   addresses: initial,
 }: AccountAddressesViewProps) {
+  // router.refresh() after every change: pressing Back reuses the page as it was,
+  // so checkout would reopen with the old address. (Not revalidatePath in the
+  // actions: checkout calls createAddress itself while an order is completing,
+  // and must not be re-rendered then — its bag is already empty.)
+  const router = useRouter();
   const [addresses, setAddresses] = useState<AddressRow[]>(initial);
   const [editor, setEditor] = useState<EditorState>({ mode: "closed" });
   const [pending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
 
+  // The error line is cleared whenever the customer starts something new, so an
+  // old failure never sits next to an action that worked.
+  function openEditor(next: EditorState) {
+    setError(null);
+    setEditor(next);
+  }
+
   function makeDefault(id: string) {
+    setError(null);
     startTransition(async () => {
       try {
         await setDefaultAddress(id);
         setAddresses((rows) =>
           rows.map((r) => ({ ...r, isDefault: r.id === id })),
         );
-      } catch {
-        setError("Couldn't update default address");
+        router.refresh();
+      } catch (err) {
+        setError(actionErrorMessage(err, "Couldn't update default address"));
       }
     });
   }
 
   function remove(id: string) {
     if (!window.confirm("Delete this address?")) return;
+    setError(null);
     startTransition(async () => {
       try {
-        await deleteAddress(id);
-        setAddresses((rows) => rows.filter((r) => r.id !== id));
-      } catch {
-        setError("Couldn't delete address");
+        const { promotedId } = await deleteAddress(id);
+        // Deleting the default makes another address the default on the
+        // server — show that here too, instead of "no default" until a refresh.
+        setAddresses((rows) =>
+          rows
+            .filter((r) => r.id !== id)
+            .map((r) => (r.id === promotedId ? { ...r, isDefault: true } : r)),
+        );
+        router.refresh();
+      } catch (err) {
+        setError(actionErrorMessage(err, "Couldn't delete address"));
       }
     });
   }
 
   function saveNew(input: AddressInput & { isDefault: boolean }) {
+    setError(null);
     startTransition(async () => {
       try {
-        const created = await createAddress(input);
+        // Use the row the server saved, not what was typed: the first address
+        // becomes the default by itself, and an address already in the book
+        // comes back as that same row rather than a copy.
+        const saved = await createAddress(input);
+        const row: AddressRow = {
+          id: saved.id,
+          fullName: saved.fullName,
+          phone: saved.phone,
+          line1: saved.line1,
+          line2: saved.line2 ?? undefined,
+          city: saved.city,
+          state: saved.state,
+          pincode: saved.pincode,
+          isDefault: saved.isDefault,
+        };
         setAddresses((rows) => {
-          const nextRows = input.isDefault
+          const others = row.isDefault
             ? rows.map((r) => ({ ...r, isDefault: false }))
             : rows;
-          return [
-            ...nextRows,
-            { ...input, id: created.id, isDefault: input.isDefault },
-          ];
+          return others.some((r) => r.id === row.id)
+            ? others.map((r) => (r.id === row.id ? row : r))
+            : [...others, row];
         });
         setEditor({ mode: "closed" });
-      } catch {
-        setError("Couldn't save address");
+        router.refresh();
+      } catch (err) {
+        setError(actionErrorMessage(err, "Couldn't save address"));
       }
     });
   }
 
-  function saveEdit(id: string, input: AddressInput & { isDefault: boolean }) {
+  function saveEdit(
+    current: AddressRow,
+    input: AddressInput & { isDefault: boolean },
+  ) {
+    setError(null);
     startTransition(async () => {
       try {
-        await updateAddress(id, input);
-        if (input.isDefault) {
-          await setDefaultAddress(id);
-        }
+        await updateAddress(current.id, input);
+        // The current default stays the default (another one has to be chosen
+        // to replace it), so only a newly ticked box needs a call.
+        const makeDefaultNow = input.isDefault && !current.isDefault;
+        if (makeDefaultNow) await setDefaultAddress(current.id);
         setAddresses((rows) =>
           rows.map((r) =>
-            r.id === id
-              ? { ...r, ...input, isDefault: input.isDefault }
-              : input.isDefault
+            r.id === current.id
+              ? { ...r, ...input, isDefault: current.isDefault || makeDefaultNow }
+              : makeDefaultNow
                 ? { ...r, isDefault: false }
                 : r,
           ),
         );
         setEditor({ mode: "closed" });
-      } catch {
-        setError("Couldn't update address");
+        router.refresh();
+      } catch (err) {
+        setError(actionErrorMessage(err, "Couldn't update address"));
       }
     });
   }
@@ -106,7 +152,7 @@ export function AccountAddressesView({
         </p>
         <button
           type="button"
-          onClick={() => setEditor({ mode: "create" })}
+          onClick={() => openEditor({ mode: "create" })}
           className="inline-flex shrink-0 items-center gap-2 rounded-full bg-cocoa px-4 py-2 text-[11px] font-medium uppercase tracking-[0.18em] text-cream transition duration-500 hover:bg-cocoa/90"
         >
           <Plus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -114,8 +160,12 @@ export function AccountAddressesView({
         </button>
       </div>
 
-      {error ? (
-        <p className="mt-4 text-xs text-burnt-red">{error}</p>
+      {/* While the editor is open its own copy of this line is the visible one —
+          here it would be hidden behind the dialog. */}
+      {error && editor.mode === "closed" ? (
+        <p role="alert" className="mt-4 text-xs text-burnt-red">
+          {error}
+        </p>
       ) : null}
 
       {addresses.length === 0 ? (
@@ -138,7 +188,7 @@ export function AccountAddressesView({
               address={addr}
               disabled={pending}
               onMakeDefault={() => makeDefault(addr.id)}
-              onEdit={() => setEditor({ mode: "edit", row: addr })}
+              onEdit={() => openEditor({ mode: "edit", row: addr })}
               onDelete={() => remove(addr.id)}
             />
           ))}
@@ -149,10 +199,11 @@ export function AccountAddressesView({
         <AddressEditor
           initial={editor.mode === "edit" ? editor.row : undefined}
           pending={pending}
-          onCancel={() => setEditor({ mode: "closed" })}
+          error={error}
+          onCancel={() => openEditor({ mode: "closed" })}
           onSave={(input) =>
             editor.mode === "edit"
-              ? saveEdit(editor.row.id, input)
+              ? saveEdit(editor.row, input)
               : saveNew(input)
           }
         />
@@ -237,17 +288,20 @@ function AddressCard({
 function AddressEditor({
   initial,
   pending,
+  error,
   onCancel,
   onSave,
 }: {
   initial?: AddressRow;
   pending: boolean;
+  /** Why the last save was refused, shown above the buttons. */
+  error: string | null;
   onCancel: () => void;
   onSave: (input: AddressInput & { isDefault: boolean }) => void;
 }) {
   const [form, setForm] = useState<AddressInput & { isDefault: boolean }>({
     fullName: initial?.fullName ?? "",
-    phone: initial?.phone ?? "",
+    phone: phoneInput(initial?.phone ?? ""),
     line1: initial?.line1 ?? "",
     line2: initial?.line2 ?? "",
     city: initial?.city ?? "",
@@ -255,9 +309,10 @@ function AddressEditor({
     pincode: initial?.pincode ?? "",
     isDefault: initial?.isDefault ?? false,
   });
+  const phoneOk = normalizeIndianMobile(form.phone) !== null;
   const canSave =
     form.fullName.trim().length >= 2 &&
-    /^\d{10}$/.test(form.phone) &&
+    phoneOk &&
     form.line1.trim().length >= 3 &&
     form.city.trim().length >= 2 &&
     form.state.trim().length >= 2 &&
@@ -336,14 +391,14 @@ function AddressEditor({
             <TextField
               label="Phone (10 digits)"
               value={form.phone}
-              onChange={(v) =>
-                setForm((f) => ({
-                  ...f,
-                  phone: v.replace(/\D/g, "").slice(0, 10),
-                }))
+              onChange={(v) => setForm((f) => ({ ...f, phone: phoneInput(v) }))}
+              inputMode="tel"
+              autoComplete="tel"
+              hint={
+                form.phone.length >= 10 && !phoneOk
+                  ? "Enter a valid 10-digit Indian mobile number"
+                  : undefined
               }
-              inputMode="numeric"
-              maxLength={10}
             />
             <TextField
               label="Address line 1"
@@ -386,12 +441,15 @@ function AddressEditor({
             <input
               type="checkbox"
               checked={form.isDefault}
+              disabled={initial?.isDefault}
               onChange={(e) =>
                 setForm((f) => ({ ...f, isDefault: e.target.checked }))
               }
               className="h-4 w-4 accent-cocoa"
             />
-            Make this my default address
+            {initial?.isDefault
+              ? "This is your default address"
+              : "Make this my default address"}
           </label>
         </div>
 
@@ -399,37 +457,57 @@ function AddressEditor({
             (the app opts into viewport-fit=cover) — same fix already
             applied to the cart toast + return-exchange-modal footer. */}
         <div
-          className="mt-auto flex gap-3 border-t border-cocoa/10 px-6 pt-4 md:px-8"
+          className="mt-auto border-t border-cocoa/10 px-6 pt-4 md:px-8"
           style={{ paddingBottom: "calc(1.5rem + env(safe-area-inset-bottom))" }}
         >
-          <button
-            type="button"
-            onClick={onCancel}
-            className="flex-1 rounded-2xl border border-cocoa/24 bg-cream py-3 text-[11px] font-bold uppercase tracking-[0.24em] text-cocoa"
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            disabled={!canSave || pending}
-            className="flex-1 rounded-2xl bg-cocoa py-3 text-[11px] font-medium uppercase tracking-[0.24em] text-cream shadow-[0_18px_40px_rgba(140,106,90,0.24)] transition duration-500 hover:bg-cocoa/90 disabled:opacity-50"
-          >
-            <span className="inline-flex items-center gap-2">
-              {pending ? (
-                "Saving…"
-              ) : (
-                <>
-                  Save
-                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                </>
-              )}
-            </span>
-          </button>
+          {/* In the fixed footer, not the scrolling body: there it sat below
+              the fold on most screens, and a refused save looked like nothing
+              happened. */}
+          {error ? (
+            <p role="alert" className="mb-3 text-xs text-burnt-red">
+              {error}
+            </p>
+          ) : null}
+          <div className="flex gap-3">
+            <button
+              type="button"
+              onClick={onCancel}
+              className="flex-1 rounded-2xl border border-cocoa/24 bg-cream py-3 text-[11px] font-bold uppercase tracking-[0.24em] text-cocoa"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={!canSave || pending}
+              className="flex-1 rounded-2xl bg-cocoa py-3 text-[11px] font-medium uppercase tracking-[0.24em] text-cream shadow-[0_18px_40px_rgba(140,106,90,0.24)] transition duration-500 hover:bg-cocoa/90 disabled:opacity-50"
+            >
+              <span className="inline-flex items-center gap-2">
+                {pending ? (
+                  "Saving…"
+                ) : (
+                  <>
+                    Save
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  </>
+                )}
+              </span>
+            </button>
+          </div>
         </div>
       </form>
     </div>,
     document.body,
   );
+}
+
+/**
+ * What the phone box shows for what was typed, pasted or saved earlier. A full
+ * number in any usual form (+91…, 0…, with spaces) becomes the bare 10 digits;
+ * anything else keeps its digits, with room for a "91" in front — cutting at 10
+ * turned a pasted +91 98765 43210 into the wrong number 9198765432.
+ */
+function phoneInput(raw: string): string {
+  return normalizeIndianMobile(raw) ?? raw.replace(/\D/g, "").slice(0, 12);
 }
 
 function TextField({
@@ -438,12 +516,16 @@ function TextField({
   onChange,
   inputMode,
   maxLength,
+  autoComplete,
+  hint,
 }: {
   label: string;
   value: string;
   onChange: (v: string) => void;
   inputMode?: React.HTMLAttributes<HTMLInputElement>["inputMode"];
   maxLength?: number;
+  autoComplete?: string;
+  hint?: string;
 }) {
   return (
     <label className="block">
@@ -455,9 +537,13 @@ function TextField({
         value={value}
         inputMode={inputMode}
         maxLength={maxLength}
+        autoComplete={autoComplete}
         onChange={(e) => onChange(e.target.value)}
         className="mt-1.5 block w-full rounded-xl border border-cocoa/20 bg-cream px-4 py-2.5 text-base text-charcoal outline-none transition duration-500 focus:border-cocoa"
       />
+      {hint ? (
+        <span className="mt-1.5 block text-xs text-burnt-red">{hint}</span>
+      ) : null}
     </label>
   );
 }

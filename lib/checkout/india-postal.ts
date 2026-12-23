@@ -32,9 +32,16 @@ export async function fetchIndiaPostal(pincode: string): Promise<PostalLookup> {
     const data = await res.json();
     const record = Array.isArray(data) ? data[0] : null;
     if (!record) return { status: "unknown" };
-    if (record.Status !== "Success") return { status: "not_found" };
+    if (record.Status !== "Success") {
+      // Only the service's own "No records found" means the pincode doesn't
+      // exist. Any other unsuccessful reply (throttled, an internal error) says
+      // nothing about the pincode, and must not stop a real customer.
+      return /no records? found/i.test(String(record.Message ?? ""))
+        ? { status: "not_found" }
+        : { status: "unknown" };
+    }
     const po = record.PostOffice?.[0];
-    if (!po?.District || !po?.State) return { status: "not_found" };
+    if (!po?.District || !po?.State) return { status: "unknown" };
     return {
       status: "found",
       record: { district: String(po.District), state: String(po.State) },

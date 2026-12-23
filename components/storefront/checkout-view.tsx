@@ -18,8 +18,20 @@ import { INDIA_STATES } from "@/lib/checkout/india-states";
 import type { AddressRow, CartState } from "@/lib/types";
 import { formatINR } from "@/lib/utils";
 import { actionErrorMessage } from "@/lib/action-error";
+import { normalizeIndianMobile } from "@/lib/auth/phone-format";
 
 const FORM_DRAFT_KEY = "aarna-checkout-draft";
+
+/**
+ * A message the form itself decided to show (a pincode it just checked).
+ * onSubmit's catch shows these as written: actionErrorMessage only lets
+ * messages from the server through and replaces everything else with its
+ * generic "Something went wrong", which used to hide all three of them.
+ */
+class FormMessage extends Error {}
+
+/** Longest a placed COD order waits for its address to be saved to the book. */
+const SAVE_ADDRESS_WAIT_MS = 2500;
 
 // Client-side format/typo validation (letters-only names, phone prefix,
 // GSTIN pattern, etc.) was deliberately removed — this form now only checks
@@ -494,7 +506,7 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
           postalHint: null,
           reason: "This pincode isn't in the postal database",
         });
-        throw new Error("Please enter a valid Indian pincode.");
+        throw new FormMessage("Please enter a valid Indian pincode.");
       }
       // postal.status === "unknown" (lookup failed) falls through and defers
       // to Delhivery's own serviceability check, same as the debounced check.
@@ -510,7 +522,7 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
           reason: "We don't deliver to this pincode yet",
           codServiceable: gate.codServiceable,
         });
-        throw new Error(
+        throw new FormMessage(
           "Sorry — we don't deliver to that pincode yet.",
         );
       }
@@ -533,7 +545,7 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
           codServiceable: false,
         });
         setPaymentMethod("prepaid");
-        throw new Error(
+        throw new FormMessage(
           "Cash on Delivery isn't available for this pincode — switched you to online payment.",
         );
       }
@@ -548,15 +560,6 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
         pincode: trimmedPincode,
       };
 
-      // Save to the address book if asked — best-effort, fire-and-forget.
-      // Never let this delay or block payment; worst case the customer just
-      // has to retype it next time.
-      if (data.saveAddress) {
-        createAddress(shippingAddress).catch((err) => {
-          console.error("[checkout] save address failed:", err);
-        });
-      }
-
       const result = await initCheckout({
         email: data.email,
         shippingAddress,
@@ -567,7 +570,34 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
         paymentMethod,
       });
 
+      // Save to the address book if asked — only now that the server has
+      // accepted the address (a rejected phone, pincode or stock problem used to
+      // be saved anyway, and a retry saved it again), and only for an address
+      // typed here: the "save" tick can still be ON from earlier even though its
+      // checkbox is hidden once a saved address is picked, which would copy that
+      // saved address. Best-effort: never blocks payment; the server won't add a
+      // copy of an address that's already in the book.
+      const saving =
+        selectedAddressId === null && data.saveAddress
+          ? createAddress({
+              ...shippingAddress,
+              phone: normalizeIndianMobile(shippingAddress.phone) ?? shippingAddress.phone,
+            }).catch((err) => {
+              console.error("[checkout] save address failed:", err);
+            })
+          : null;
+
       if (result.paymentMethod === "cod") {
+        // Give the address a moment to finish saving, but never wait on it: the
+        // order is already placed and the bag already emptied, so a save that
+        // hangs must not leave the customer on a stuck "placing order" button,
+        // wondering whether to order again.
+        if (saving) {
+          await Promise.race([
+            saving,
+            new Promise((resolve) => setTimeout(resolve, SAVE_ADDRESS_WAIT_MS)),
+          ]);
+        }
         // Order is already fully placed (cod_pending, invoiced, confirmation
         // email sent) — nothing left to do but land on the confirmation page,
         // same cleanup Razorpay's own success handler does below.
@@ -588,7 +618,9 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
       });
     } catch (err) {
       const message =
-        actionErrorMessage(err, "Something went wrong. Please try again.");
+        err instanceof FormMessage
+          ? err.message
+          : actionErrorMessage(err, "Something went wrong. Please try again.");
       setSubmitError(message);
       setSubmitting(false);
     }

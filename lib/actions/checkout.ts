@@ -24,7 +24,7 @@ import type { AddressInput, CheckoutSummary } from "@/lib/types";
 import { ActionError } from "@/lib/action-error";
 import { findCustomerForAuthUser } from "@/lib/db/queries/customer-lookup";
 import { isValidGstin, normalizeGstin } from "@/lib/gst";
-import { shippingAddressSchema } from "@/lib/checkout/address-schema";
+import { shippingAddressSchema, withNormalizedPhone } from "@/lib/checkout/address-schema";
 import { COD_CONVENIENCE_FEE_PAISE } from "@/lib/checkout/cod";
 import { fetchIndiaPostal } from "@/lib/checkout/india-postal";
 
@@ -130,7 +130,8 @@ export async function initCheckout(
   // API must never block a real checkout. "not_found" (the API positively
   // confirms the pincode doesn't exist) does still block, same as the
   // client's own hard-block for that case.
-  let shippingAddress = input.shippingAddress;
+  // The phone is stored as the bare 10 digits however the customer typed it.
+  let shippingAddress = withNormalizedPhone(input.shippingAddress);
   const postal = await fetchIndiaPostal(shippingAddress.pincode);
   if (postal.status === "not_found") {
     throw new ActionError("That pincode doesn't appear to be valid — please check your address");
