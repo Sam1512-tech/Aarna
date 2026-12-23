@@ -8,6 +8,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import type { CartLine, CartState } from "@/lib/types";
 import { ActionError } from "@/lib/action-error";
 import { checkRateLimit, getClientIp, RATE_LIMITS } from "@/lib/security/rate-limit";
+import { findCustomerForAuthUser } from "@/lib/db/queries/customer-lookup";
 
 // Razorpay's documented minimum chargeable amount for INR orders is ₹1.
 // Used to cap coupon discounts — see applyCoupon.
@@ -16,7 +17,6 @@ const MIN_PAYABLE_AMOUNT_PAISE = 100;
 const {
   carts,
   cartItems,
-  customers,
   productVariants,
   products,
   productImages,
@@ -36,13 +36,12 @@ async function getCurrentCustomerId(): Promise<string | null> {
     const supabase = await createSupabaseServerClient();
     const { data } = await supabase.auth.getUser();
     if (!data.user?.email) return null;
-    // Map Supabase auth user → customers.id (linked by email)
-    const customer = await db
-      .select({ id: customers.id })
-      .from(customers)
-      .where(eq(customers.email, data.user.email))
-      .limit(1);
-    return customer[0]?.id ?? null;
+    // Map Supabase auth user → customers.id with the SAME lookup as
+    // getCurrentCustomer / checkout, so the cart can never belong to a different
+    // row than the account page (by id, else by the same confirmed email for an
+    // orphaned row — lib/db/queries/customer-lookup.ts).
+    const customer = await findCustomerForAuthUser(data.user);
+    return customer?.id ?? null;
   } catch {
     return null;
   }

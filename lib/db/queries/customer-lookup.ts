@@ -11,11 +11,19 @@
  * (account and checkout bounced them to /login).
  *
  * So when there is no row for the id, fall back to the row for the same email —
- * but ONLY when Supabase says the email is confirmed (a session for an
- * unconfirmed address must never be handed someone else's row). Supabase keeps
- * emails unique across auth users, so this can never match another live
- * account's row. The row is returned as it is (its own id, which is what its
- * orders, addresses and wishlist hang off); nothing is rewritten.
+ * but ONLY when
+ *   - Supabase says the email is confirmed (a session for an unconfirmed address
+ *     must never be handed someone else's row), AND
+ *   - the row is an ORPHAN: its id is not any live auth user's id. A row that
+ *     belongs to a live account (say that account changed its email, or the
+ *     mailbox was recycled) is never handed to a second account.
+ * The row is returned as it is (its own id, which is what its orders, addresses
+ * and wishlist hang off); nothing is rewritten.
+ *
+ * Reading `auth.users` needs the database role the app already connects with
+ * (checked read-only on Dec 23, 2026). Rows made by the old signup() bug carry
+ * whatever name / phone / WhatsApp choice the person who called signup() typed,
+ * and the real owner inherits them — they can edit them in Profile.
  *
  * A plain module, not a "use server" one: exporting it from there would make it
  * callable from the browser with any id.
@@ -45,7 +53,11 @@ export async function findCustomerForAuthUser(
   const [byEmail] = await db
     .select()
     .from(customers)
-    .where(sql`lower(${customers.email}) = ${email}`)
+    .where(
+      sql`lower(${customers.email}) = ${email}
+        AND NOT EXISTS (SELECT 1 FROM auth.users au WHERE au.id = ${customers.id})`,
+    )
+    .orderBy(customers.createdAt)
     .limit(1);
   return byEmail ?? null;
 }
