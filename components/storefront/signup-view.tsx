@@ -156,7 +156,7 @@ export function SignupView({ nextPath }: SignupViewProps) {
                     the unlayered `a { color: inherit }` in globals.css beats
                     Tailwind's text-* utilities applied directly to an anchor
                     (same reasoning as the mobile nav drawer's comment above). */}
-                <Link href="/login" className="soft-link font-semibold">
+                <Link href="/login?method=email" className="soft-link font-semibold">
                   <span className="text-cocoa">Sign in</span>
                 </Link>{" "}
                 or{" "}
@@ -266,7 +266,7 @@ export function SignupView({ nextPath }: SignupViewProps) {
         <p className="mt-6 text-center text-xs text-charcoal/50">
           Already have an account?{" "}
           <Link
-            href={`/login?next=${encodeURIComponent(nextPath)}`}
+            href={`/login?method=email&next=${encodeURIComponent(nextPath)}`}
             className="soft-link text-cocoa"
           >
             Sign in
