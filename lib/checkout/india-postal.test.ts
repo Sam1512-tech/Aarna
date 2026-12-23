@@ -35,8 +35,18 @@ describe("fetchIndiaPostal", () => {
   });
 
   it("returns not_found when the API positively confirms the pincode doesn't exist", async () => {
-    mockFetchOnce([{ Status: "Error", PostOffice: null }]);
+    // The service's real reply for 000000 and 999999 (Dec 23, 2026).
+    mockFetchOnce([{ Message: "No records found", Status: "Error", PostOffice: null }]);
     expect(await fetchIndiaPostal("000000")).toEqual({ status: "not_found" });
+  });
+
+  it.each([
+    ["an error that isn't about the pincode", { Message: "Too many requests", Status: "Error", PostOffice: null }],
+    ["an error with no message", { Status: "Error", PostOffice: null }],
+    ["a success with no usable record", { Status: "Success", PostOffice: [{ Name: "Somewhere" }] }],
+  ])("returns unknown on %s — it must not block a real customer", async (_label, reply) => {
+    mockFetchOnce([reply]);
+    expect(await fetchIndiaPostal("560001")).toEqual({ status: "unknown" });
   });
 
   it("returns unknown on a non-2xx response rather than treating it as invalid", async () => {

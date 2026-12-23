@@ -30,6 +30,9 @@ const FORM_DRAFT_KEY = "aarna-checkout-draft";
  */
 class FormMessage extends Error {}
 
+/** Longest a placed COD order waits for its address to be saved to the book. */
+const SAVE_ADDRESS_WAIT_MS = 2500;
+
 // Client-side format/typo validation (letters-only names, phone prefix,
 // GSTIN pattern, etc.) was deliberately removed — this form now only checks
 // that required fields have something in them, not whether it's correctly
@@ -585,9 +588,16 @@ export function CheckoutView({ cart, prefill, addresses }: CheckoutViewProps) {
           : null;
 
       if (result.paymentMethod === "cod") {
-        // The order is placed, so waiting for the address to finish saving
-        // can't hold up payment — and navigating away first could cut it off.
-        if (saving) await saving;
+        // Give the address a moment to finish saving, but never wait on it: the
+        // order is already placed and the bag already emptied, so a save that
+        // hangs must not leave the customer on a stuck "placing order" button,
+        // wondering whether to order again.
+        if (saving) {
+          await Promise.race([
+            saving,
+            new Promise((resolve) => setTimeout(resolve, SAVE_ADDRESS_WAIT_MS)),
+          ]);
+        }
         // Order is already fully placed (cod_pending, invoiced, confirmation
         // email sent) — nothing left to do but land on the confirmation page,
         // same cleanup Razorpay's own success handler does below.
