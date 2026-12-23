@@ -9,6 +9,7 @@ import {
   sendPhoneLinkOtp,
   verifyPhoneLinkOtp,
 } from "@/lib/actions/phone-link";
+import { snoozeMobilePrompt } from "@/lib/actions/mobile-prompt";
 import { PHONE_OTP_LENGTH, normalizeIndianMobile } from "@/lib/auth/phone-format";
 
 type Mode = "view" | "phone" | "otp";
@@ -125,6 +126,8 @@ export function AccountMobileSignin({ linkedMasked }: AccountMobileSigninProps) 
         setError(result.message ?? "Couldn't remove the number. Please try again.");
         return;
       }
+      // They chose to remove it — don't nudge them to add it back on the next page.
+      await snoozeMobilePrompt().catch(() => undefined);
       reset();
       setDone("Mobile sign-in removed.");
       router.refresh();

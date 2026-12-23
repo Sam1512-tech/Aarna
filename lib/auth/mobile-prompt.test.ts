@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   MOBILE_PROMPT_SNOOZE_DAYS,
   MOBILE_PROMPT_SNOOZE_SECONDS,
+  isAccountProfilePath,
   isMobilePromptDue,
   isMobilePromptSnoozed,
 } from "@/lib/auth/mobile-prompt";
@@ -30,6 +31,21 @@ describe("isMobilePromptDue", () => {
   it("is never due for an admin (admin accounts are never linked to a number)", () => {
     expect(isMobilePromptDue({ isAdmin: true, hasVerifiedPhone: false })).toBe(false);
     expect(isMobilePromptDue({ isAdmin: true, hasVerifiedPhone: true })).toBe(false);
+  });
+});
+
+describe("isAccountProfilePath", () => {
+  it("matches the profile page and anything under it", () => {
+    expect(isAccountProfilePath("/account/profile")).toBe(true);
+    expect(isAccountProfilePath("/account/profile/")).toBe(true);
+    expect(isAccountProfilePath("/account/profile/edit")).toBe(true);
+  });
+
+  it("does not match other account pages, even ones whose name merely starts the same", () => {
+    expect(isAccountProfilePath("/account")).toBe(false);
+    expect(isAccountProfilePath("/account/orders")).toBe(false);
+    expect(isAccountProfilePath("/account/profile-photo")).toBe(false);
+    expect(isAccountProfilePath("/account/profiles")).toBe(false);
   });
 });
 

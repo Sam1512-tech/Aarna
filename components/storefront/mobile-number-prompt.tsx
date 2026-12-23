@@ -43,11 +43,10 @@ export function MobileNumberPrompt() {
         id="mobile-prompt-heading"
         className="text-[11px] font-medium uppercase tracking-[0.18em] text-charcoal/55"
       >
-        add your mobile number
+        mobile sign-in
       </p>
       <p className="mt-1.5 text-sm leading-6 text-charcoal/72">
-        Sign in with a one-time code texted to your phone, instead of your email or Google. It takes about a
-        minute.
+        Add your mobile number to sign in with a one-time code instead of your email or Google.
       </p>
       <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-3">
         <Link href="/account/profile#mobile-signin" className={buttonClass}>

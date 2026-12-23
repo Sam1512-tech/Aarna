@@ -8,6 +8,7 @@ const h = vi.hoisted(() => ({
   isAdmin: false as boolean,
   phone: null as string | null,
   adminCalls: 0,
+  adminArgs: [] as unknown[][],
   phoneCalls: 0,
   lookup: "ok" as "ok" | "reject" | "hang",
 }));
@@ -20,8 +21,9 @@ vi.mock("next/headers", () => ({
 }));
 vi.mock("@/lib/auth/phone", () => ({ isPhoneLoginEnabled: () => h.enabled }));
 vi.mock("@/lib/db/queries/phone-login", () => ({
-  isAdminAccount: async () => {
+  isAdminAccount: async (...args: unknown[]) => {
     h.adminCalls += 1;
+    h.adminArgs.push(args);
     if (h.lookup === "reject") throw new Error("db down");
     if (h.lookup === "hang") return new Promise<boolean>(() => {});
     return h.isAdmin;
@@ -46,14 +48,16 @@ describe("shouldShowMobilePrompt", () => {
     h.isAdmin = false;
     h.phone = null;
     h.adminCalls = 0;
+    h.adminArgs = [];
     h.phoneCalls = 0;
     h.lookup = "ok";
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
   });
 
-  it("shows for a signed-in customer with no verified number", async () => {
+  it("shows for a signed-in customer with no verified number — asking about THIS customer's id and email", async () => {
     expect(await run()).toBe(true);
+    expect(h.adminArgs).toEqual([[CUSTOMER.id, CUSTOMER.email]]);
   });
 
   it("does not show once they have a verified number", async () => {
@@ -88,12 +92,12 @@ describe("shouldShowMobilePrompt", () => {
     await expect(run()).resolves.toBe(false);
   });
 
-  it("never stalls the page: a hung lookup gives up after a few seconds and shows no nudge", async () => {
+  it("never stalls the page: a hung lookup gives up after a moment and shows no nudge", async () => {
     vi.useFakeTimers();
     try {
       h.lookup = "hang";
       const pending = run();
-      await vi.advanceTimersByTimeAsync(3500);
+      await vi.advanceTimersByTimeAsync(2000);
       await expect(pending).resolves.toBe(false);
     } finally {
       vi.useRealTimers();

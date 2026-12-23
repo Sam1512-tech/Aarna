@@ -15,6 +15,7 @@ import {
 import { useTransition } from "react";
 import { logout } from "@/lib/actions/auth";
 import { MobileNumberPrompt } from "@/components/storefront/mobile-number-prompt";
+import { isAccountProfilePath } from "@/lib/auth/mobile-prompt";
 import { CONTACT_EMAIL } from "@/lib/contact-info";
 
 interface NavItem {
@@ -182,7 +183,7 @@ export function AccountShell({ displayName, showMobilePrompt = false, children }
           {/* Content */}
           <div>
             {/* The profile page has the real "mobile sign-in" card, so no nudge there. */}
-            {showMobilePrompt && !pathname.startsWith("/account/profile") ? <MobileNumberPrompt /> : null}
+            {showMobilePrompt && !isAccountProfilePath(pathname) ? <MobileNumberPrompt /> : null}
             {children}
           </div>
         </div>

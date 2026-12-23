@@ -25,6 +25,15 @@ export function isMobilePromptSnoozed(cookieValue: string | undefined, customerI
 }
 
 /**
+ * The profile page has the real "mobile sign-in" card, so the nudge steps aside
+ * there. Exact match (plus anything genuinely under it), not a bare prefix —
+ * a future "/account/profile-something" must still show it.
+ */
+export function isAccountProfilePath(pathname: string): boolean {
+  return pathname === "/account/profile" || pathname.startsWith("/account/profile/");
+}
+
+/**
  * Whether the nudge is due, once we know the facts. An admin account is never
  * linked to a number (by design, see phone-email-link), so it is never nudged.
  */

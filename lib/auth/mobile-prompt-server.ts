@@ -8,8 +8,8 @@ import {
 import { getVerifiedPhone, isAdminAccount } from "@/lib/db/queries/phone-login";
 import { safeDbRead } from "@/lib/db/safe-query";
 
-/** The account pages wait at most this long for the answer — then they simply show without the nudge. */
-const LOOKUP_TIMEOUT_MS = 3000;
+/** The account pages wait at most this long for the answer — then they simply show without the nudge. (A nicety must not slow a page: the lookups normally take milliseconds.) */
+const LOOKUP_TIMEOUT_MS = 1500;
 
 /**
  * Should the account pages show the "add your mobile number" nudge to this
