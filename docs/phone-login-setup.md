@@ -3,20 +3,21 @@
 The code for this is built and **switched off**. Nothing on the live site changes
 until every step below is done and `PHONE_LOGIN_ENABLED=true` is set.
 
-## Where the setup stands (updated 15 Dec 2026)
+## Where the setup stands (updated 23 Dec 2026)
 
 | Step | State |
 |---|---|
-| DLT entity (SmartPing, Satzilio Telecom) | **Done** — KYC approved, fee paid, 19-digit Entity ID issued |
+| DLT entity (SmartPing, Satzilio Telecom) | **Done** — KYC approved, fee paid, Entity ID `1701179709056925552` |
 | PE–TM chain (Walkover, TM ID `1302157225275643280`) | **Done** — approved |
 | Header | **`AARNLB` — Active** (`AARNAA` and `AARNAL` weren't available, see step 1.3) |
-| Content template `Aarna Login OTP` | **Submitted 15 Dec 2026, "Work In Progress"** — waiting for the operators; the Template ID appears once it is Active |
-| MSG91: map entity + header, OTP template, Authkey | not started (needs the approved Template ID) |
+| Link in the SMS (CTA whitelisting) | **Done** — `https://aarnalabel.shopaarna.in/login` registered as CTA `Aarna Label Login` (ID `1714128822691325406`), Active. The site forwards that address to `https://shopaarna.in/login` (see "The link in the SMS" below) |
+| Content template `Aarna Login OTP 6` | **Active, approved 23 Dec 2026 17:36 IST** (applied 16:00 the same day, no remarks) — **Template ID `1777179802184463900`**, reference `11-2FJEBMXZZS6FZ`. The first five attempts were rejected, see step 1.5 |
+| MSG91: map entity + header, OTP template, Authkey | **not started** — next step. Everything it needs is above |
 | Vercel env vars, `customer_verified_phones` table, test on production, flag on | not started |
 
 The wording of the DLT template **cannot be edited once approved** — a different
-sentence means a new template and a fresh approval. Treat the wording in step 1.4 as
-final; the MSG91 copy of it (step 2.3) has to match it exactly.
+sentence means a new template and a fresh approval. The wording in step 1.5 is the
+approved text and is final; the MSG91 copy of it (step 2.3) has to match it exactly.
 
 ## What it does (and deliberately doesn't)
 
@@ -93,7 +94,7 @@ Aarna Label's GSTIN shows a firm-type PAN (4th character `F`), so the
 authorised signatory is a partner. If Sam fills the forms in, Arpitha (a partner)
 signs a short **authorisation letter on the firm's letterhead** naming him.
 
-Do these four in this order (MSG91's own order — the chain comes before the header):
+Do these five in this order (MSG91's own order — the chain comes before the header; the link comes before the template):
 
 1. **Principal Entity (PE) registration** — register Aarna Label on the portal.
    Typically asked for: business PAN, GST certificate, proof of address, the
@@ -121,7 +122,13 @@ Do these four in this order (MSG91's own order — the chain comes before the he
    linked to the same template.) From 6 May 2025 the operators add a suffix by
    category, so an OTP arrives from something like `AD-AARNLB-S` — nothing to do on
    our side.
-4. **Content template** — SmartPing: *Template → Template (SMS) → New Template*. Do
+4. **The link in the SMS (CTA whitelisting)** — SmartPing: *CTA → Create* (single
+   CTA). A template may only contain a web address that is registered here first,
+   so do this **before** the template. Name `Aarna Label Login`, type **URL**,
+   **Static URL**, value `https://aarnalabel.shopaarna.in/login`; the form ends with
+   a legal declaration that only the account holder can tick. The reviewers judge
+   the address itself, so read "The link in the SMS" below before choosing one.
+5. **Content template** — SmartPing: *Template → Template (SMS) → New Template*. Do
    this **only once the header is Active** — the form's required "Header
    Associated" field can't be left empty, and while the header was still *Work In
    Progress* it said "No header registered" and offered nothing to pick. Settings
@@ -129,26 +136,75 @@ Do these four in this order (MSG91's own order — the chain comes before the he
 
    | Field | Value |
    |---|---|
-   | Template Name | `Aarna Login OTP` |
+   | Template Name | `Aarna Login OTP 6` (the sixth attempt; a name can't be reused) |
    | Communication Type | SMS |
    | Template Type | **Service Implicit** — not Transactional (that is for banks; "wrong content type" is a rejection reason). *Service Explicit* no longer exists. |
    | Template Category | Consumer goods and automobiles |
    | Content Type | Text |
-   | Header Associated | `AARNLB` (one header at creation; more can be linked later) |
-   | Message | choose *Create New Message (Type)*, type the text, and use **Add Variable** for the code (it inserts `{#var#}`) |
-   | Variable tag | on SmartPing the variable is **pre-tagged** in the *Select Variable Tag* box under the message, not typed into the text: **NUMBER (OTP, Amount, Serial Number, Reference IDs)**, with a **sample value** (`482913`). Also fill *Sample Content* with the whole sentence using that sample code. |
+   | Header Associated | `AARNLB` — chosen in the *Select Header* dialog (radio button, then Submit) |
+   | Message | *Copy/Paste Message* mode, text as below with `{#var#}` where the code goes. (*Create New Message (Type)* with **Add Variable** inserts the same `{#var#}`.) |
+   | Variable tag | the variable is **tagged** in the *Select Variable Tag* box under the message, not typed into the text: **NUMBER (OTP, Amount, Serial Number, Reference IDs)**, with a **sample value** (`482913`). Also fill *Sample Content* with the whole sentence using that sample code. |
 
-   The wording chosen (113 characters — one SMS; the brand name must appear, the
-   variable can't be the last word, one variable only, no emoji or curly quotes):
+   **The approved wording** (157 characters with the placeholder, 156 with a six-digit
+   code — **one SMS, but only 4 characters of headroom** under 160, so don't add
+   words; the brand name must appear, the variable can't be the last word, one
+   variable only, no emoji or curly quotes, a plain hyphen):
 
    ```
-   Hello from Aarna! Use {#var#} to sign in. This code is valid for 10 minutes and is only for you. Please do not share it.
+   Your Aarna Label login code is {#var#}. It is valid for 10 minutes. Do not share it with anyone. Login at https://aarnalabel.shopaarna.in/login - Aarna Label
    ```
 
-   Submitted 15 Dec 2026. Approval typically takes a few days. If it comes back
-   **Rejected**, the *Rejected* tab shows the reason; fix and submit a new
-   template. The app only depends on the code arriving in the one variable.
-   Copy the approved **Template ID** (19 digits).
+   Template ID **`1777179802184463900`**, reference `11-2FJEBMXZZS6FZ`, approved by the
+   operator (STPL) on 23 Dec 2026 at 17:36 IST with no remarks. The portal's list
+   and detail views show the variable as `{#num#}` (that is the NUMBER tag chosen
+   above, in the same position) — if MSG91 displays the DLT text with that
+   placeholder, it is the same template.
+
+   **How it got here — six attempts in eight days**, each a new template because a
+   rejected one can't be edited (the *Rejected* tab shows the reason; *Status* opens
+   a "Remarks" box):
+
+   | Attempt | Rejected | Wording (as read back from the portal) | Reviewer's reason |
+   |---|---|---|---|
+   | `Aarna Login OTP` | 15 Dec 20:35 | `Hello from Aarna! Use {#var#} to sign in. …` — no link | a URL was needed |
+   | `Aarna Login OTP 2` | 19 Dec 07:48 | the same text, resubmitted | a proper entity name was needed |
+   | `Aarna Login OTP 3` | 20 Dec 10:25 | `Hello from Aarna Label! Use {#var#} to sign in. …` — brand name added, no link | a login URL was needed |
+   | `Aarna Login OTP 4` | 20 Dec 16:41 | `Hello from Aarna Label! Your login code for https://shopaarna.in/login is {#var#}. …` | "Entity/brand name is not mentioned in the link" |
+   | `Aarna Login OTP 5` | 23 Dec 11:48 | the wording above, but ending `Login at https://shopaarna.in/login - Aarna Label` | "Proper entity name not mention in the given link" |
+   | **`Aarna Login OTP 6`** | **approved 23 Dec 17:36** | the wording above, link on `aarnalabel.shopaarna.in` | — |
+
+   (The reasons are matched to attempts in the order the portal listed them.)
+   Attempts 5 and 6 differ **only in the address**, so what fixed it was
+   **putting the entity name in the address itself** — `aarnalabel` in the host —
+   not the wording around it. The app only depends on the code arriving in the one
+   variable.
+
+### The link in the SMS (`aarnalabel.shopaarna.in`)
+
+DLT reviewers want the entity name *in the web address*. `shopaarna.in` doesn't
+contain "Aarna Label", so the SMS uses `aarnalabel.shopaarna.in`, a subdomain that
+forwards to the real site. (Reviewers accepting an address that only *forwards* is
+how it turned out; no published rule says so.) Pieces, all of which have to stay:
+
+| Piece | Where | What |
+|---|---|---|
+| Redirect | `next.config.ts` → `redirects()`, tested in `next.config.test.ts` | any request whose host is `aarnalabel.shopaarna.in` gets a temporary (307) redirect to `https://shopaarna.in/<same path>`, query string kept |
+| Vercel domain | project `aarna` → Settings → Domains | `aarnalabel.shopaarna.in` on Production (valid, own certificate) |
+| DNS | Hostinger → `shopaarna.in` → DNS records | CNAME `aarnalabel` → `daf5776256c40dab.vercel-dns-017.com`, TTL 14400 |
+| CTA | SmartPing → CTA | `Aarna Label Login`, ID `1714128822691325406`, Active. The older CTA `Aarna Login URL` (ID `1714539493115241301`, `https://shopaarna.in/login`) is still registered and unused |
+
+- **The template can't be edited, so this link has to keep working for as long as the
+  template is used.** If the subdomain, its DNS record or the redirect is removed,
+  every login SMS carries a dead link. Quick check:
+  `curl -sI https://aarnalabel.shopaarna.in/login` should answer `307` with
+  `location: https://shopaarna.in/login`.
+- The CNAME target is specific to the Vercel project. If the project is ever moved
+  to another Vercel account (planned at handover), re-read the recommended value on
+  the Domains page and update the DNS record.
+- The login page the link lands on is titled "Sign in - Aarna" and the entity name
+  "Aarna Label" does not appear on it; the reviewers did not require that. If a
+  *future* template is rejected for the page not showing the entity name, putting
+  "Aarna Label" on the login page is the next thing to try.
 
 ### 2. MSG91 account
 1. Sign up at msg91.com (Aarna Label's details), add credit (₹500 lasts a long time at
@@ -162,7 +218,7 @@ Do these four in this order (MSG91's own order — the chain comes before the he
    requires that variable in the template):
 
    ```
-   Hello from Aarna! Use ##OTP## to sign in. This code is valid for 10 minutes and is only for you. Please do not share it.
+   Your Aarna Label login code is ##OTP##. It is valid for 10 minutes. Do not share it with anyone. Login at https://aarnalabel.shopaarna.in/login - Aarna Label
    ```
 
    Everything except `##OTP##` must match the DLT text character for character — a
@@ -263,9 +319,13 @@ page disappear; nothing else is affected.
   survives a password reset. The fix is the same one noted above — email the account
   owner on "mobile sign-in added / removed / used" — and needs a new email template
   (Vismaya's voice), so it isn't built.
-- The SMS wording is the same for both purposes ("…is your Aarna login code"), because
-  a DLT template is fixed text; a stranger who is texted a code can't tell which
-  request caused it.
+- The SMS wording is the same for both purposes ("Your Aarna Label login code is …"),
+  because a DLT template is fixed text; a stranger who is texted a code can't tell
+  which request caused it. It also ends with a login link, which reads oddly in the
+  "Add mobile number" case (the person is already signed in) — harmless, and not
+  changeable without a new template and a fresh approval.
+- The link in the SMS depends on the `aarnalabel.shopaarna.in` forwarding staying in
+  place for as long as this template is used — see "The link in the SMS".
 - Only Indian mobiles are accepted.
 
 ## Troubleshooting
