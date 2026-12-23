@@ -23,8 +23,9 @@ approved text and is final; the MSG91 copy of it (step 2.3) has to match it exac
 
 ## What it does (and deliberately doesn't)
 
-**Phone first.** A customer taps **"Or sign in with your mobile number"** on `/login`,
-enters their 10-digit number and types the 6-digit SMS. What happens next depends on
+**Phone first.** On `/login` the customer chooses **Mobile** or **Email** with two tabs at
+the top of the form (Mobile is open by default; Google sits below both). On the Mobile tab they
+enter their 10-digit number and type the 6-digit SMS. What happens next depends on
 whether that number is **linked** to an account (someone has verified it before):
 
 - **Linked** → they are signed in as that account — same orders, addresses, wishlist
@@ -315,27 +316,28 @@ up after 3 seconds if `customers` is locked rather than ever blocking live traff
 
 ### 5. Test on production before telling anyone
 1. Deploy with `PHONE_LOGIN_ENABLED` still **unset**. Confirm `/login` looks exactly as
-   before and `/login/phone` shows the site's "page not found" page (no sign-in form).
+   before (Google, then "Or continue with email", no tabs).
 2. Set `PHONE_LOGIN_ENABLED=true`, redeploy.
-3. On `/login` you should now see "Or sign in with your mobile number".
-4. **First time, existing customer:** use **your own number** and sign in at
-   `/login/phone`. You get the SMS within seconds; after the code you land on "Add your
+3. On `/login` you should now see two tabs at the top, **Mobile** and **Email**, with
+   Mobile open and Google below.
+4. **First time, existing customer:** use **your own number** on the Mobile tab of
+   `/login`. You get the SMS within seconds; after the code you land on "Add your
    email". Type the email of an account that is **not** an admin account (admins are
    signed in by email but never linked, by design) and that has past orders, then the
    email code. You must land signed in on `/account` with that account's order history.
    If no SMS arrives, see Troubleshooting.
-5. **Second time:** sign out, sign in again at `/login/phone` with the same number. The
+5. **Second time:** sign out, sign in again on the Mobile tab with the same number. The
    SMS code alone must sign you straight in — no email screen.
 6. **A wrong email code** must leave you on that screen and must **not** link the number:
    sign out and use the number again, and you are asked for an email again.
 7. **New visitor:** with a number you hold that isn't linked to anything, go through
    the same screens with a brand-new email address. You must end up in a new, empty
    account. (Delete that test account afterwards in Supabase.)
-8. **Remove** the number under Your profile → Mobile sign-in, then try `/login/phone`
+8. **Remove** the number under Your profile → Mobile sign-in, then try the Mobile tab
    again: the number is no longer recognised and the email step comes back.
 
-To switch it off at any time: unset `PHONE_LOGIN_ENABLED` and redeploy. The button and
-page disappear; nothing else is affected.
+To switch it off at any time: unset `PHONE_LOGIN_ENABLED` and redeploy. The Mobile tab
+disappears and `/login` goes back to Google + email only; nothing else is affected.
 
 ## How the code is kept safe
 
@@ -375,8 +377,9 @@ page disappear; nothing else is affected.
 - An existing customer is asked for their email **once**, on the first mobile sign-in.
   That is deliberate (it is the proof that they own the account), but it is a step they
   didn't have before.
-- On `/login` the mobile option is a small text link under the email form. Making it
-  the primary option is a design decision for the frontend (Vismaya), not done here.
+- `/login/phone` no longer has a page of its own: it redirects to `/login` (Mobile tab),
+  so an old link still works. Email-side pages (forgot password, sign-up) link back to
+  `/login?method=email`, and an error link from the email/Google flow opens the Email tab.
 - Each account holds **one** verified number; changing it replaces the old one.
 - **Adding or removing a number sends no email to the account's address**, and doesn't
   ask the person to re-confirm with their password or an email code. Someone with a

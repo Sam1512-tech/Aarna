@@ -10,15 +10,26 @@ export const metadata: Metadata = {
 export default async function LoginPage({
   searchParams,
 }: {
-  searchParams: Promise<{ next?: string; redirect?: string; error?: string }>;
+  searchParams: Promise<{
+    next?: string;
+    redirect?: string;
+    error?: string;
+    method?: string;
+  }>;
 }) {
   const params = await searchParams;
   const safeNext = safeRedirectPath(params.next ?? params.redirect, "/account");
+  // Which tab opens first when mobile sign-in is on: mobile, unless the link
+  // asked for email — or it carries an error from an email / Google link, which
+  // is shown on the email tab.
+  const initialMethod =
+    params.method === "email" || params.error ? "email" : "mobile";
   return (
     <LoginView
       nextPath={safeNext}
       initialError={params.error}
       phoneLoginEnabled={isPhoneLoginEnabled()}
+      initialMethod={initialMethod}
     />
   );
 }

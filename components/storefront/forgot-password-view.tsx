@@ -112,7 +112,7 @@ export function ForgotPasswordView() {
         ) : (
           <div className="mt-9 w-full">
             <Link
-              href="/login"
+              href="/login?method=email"
               className="flex min-h-[56px] w-full items-center justify-center rounded-2xl border border-cocoa/24 bg-cream px-6 transition duration-700 hover:bg-cocoa/8"
             >
               <span className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-[0.24em] text-cocoa">
@@ -124,7 +124,7 @@ export function ForgotPasswordView() {
 
         <p className="mt-6 text-center text-xs text-charcoal/50">
           Remembered it?{" "}
-          <Link href="/login" className="soft-link text-cocoa">
+          <Link href="/login?method=email" className="soft-link text-cocoa">
             Sign in
           </Link>
         </p>
