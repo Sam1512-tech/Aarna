@@ -14,6 +14,8 @@ import {
 } from "lucide-react";
 import { useTransition } from "react";
 import { logout } from "@/lib/actions/auth";
+import { MobileNumberPrompt } from "@/components/storefront/mobile-number-prompt";
+import { isAccountProfilePath } from "@/lib/auth/mobile-prompt";
 import { CONTACT_EMAIL } from "@/lib/contact-info";
 
 interface NavItem {
@@ -43,10 +45,12 @@ const NAV: NavItem[] = [
 
 interface AccountShellProps {
   displayName: string;
+  /** Nudge to add a verified mobile number — decided on the server (see lib/auth/mobile-prompt-server.ts). */
+  showMobilePrompt?: boolean;
   children: React.ReactNode;
 }
 
-export function AccountShell({ displayName, children }: AccountShellProps) {
+export function AccountShell({ displayName, showMobilePrompt = false, children }: AccountShellProps) {
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const [pending, startTransition] = useTransition();
@@ -177,7 +181,11 @@ export function AccountShell({ displayName, children }: AccountShellProps) {
           </aside>
 
           {/* Content */}
-          <div>{children}</div>
+          <div>
+            {/* The profile page has the real "mobile sign-in" card, so no nudge there. */}
+            {showMobilePrompt && !isAccountProfilePath(pathname) ? <MobileNumberPrompt /> : null}
+            {children}
+          </div>
         </div>
       </div>
     </section>
