@@ -148,7 +148,7 @@ export function ReportsView() {
       <ReportCard
         type="general"
         title="General sales report"
-        description="Every order in the period — customer, items, amounts, and status. Good for a business overview or reconciling with Razorpay settlements."
+        description="Every order in the period — customer, items, amounts, and status. Good for a business overview or reconciling with Razorpay settlements. The total at the bottom adds up only the orders that were paid for, before any refunds."
       />
       <ReportCard
         type="gst"

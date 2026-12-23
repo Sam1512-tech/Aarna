@@ -6,7 +6,9 @@ import {
   getGstSalesRegisterRows,
 } from "@/lib/actions/admin/reports";
 import { resolveReportDateRange, type ReportPreset } from "@/lib/reports/date-range";
+import { istDay } from "@/lib/ist";
 import { buildCsv, CSV_BOM } from "@/lib/reports/csv";
+import { isCollected, moneyAsText, sumRupees, type ReportRow } from "@/lib/reports/money";
 import { buildReportXlsx } from "@/lib/reports/xlsx";
 import { generateReportPdf } from "@/lib/reports/report-pdf";
 import { ActionError } from "@/lib/action-error";
@@ -143,10 +145,6 @@ const CREDIT_NOTE_COL_WIDTHS = [
   1.0, // Needs Review
 ];
 
-function money(n: number): string {
-  return n.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-}
-
 // GET /api/admin/reports/export?type=general|gst&format=csv|xlsx|pdf
 //   &preset=this_month|last_month|this_quarter|this_financial_year|custom
 //   &from=YYYY-MM-DD&to=YYYY-MM-DD (only used when preset=custom)
@@ -199,8 +197,10 @@ export async function GET(req: Request) {
 
   let headers: string[];
   let columnWidths: number[];
-  let rows: (string | number)[][];
-  let totalsRow: (string | number)[] | undefined;
+  // Amounts stay numbers here, in rupees. Each file type writes them its own way
+  // below: numbers Excel can add up, plain digits in CSV, commas in the PDF.
+  let rows: ReportRow[];
+  let totalsRow: ReportRow | undefined;
 
   try {
     if (type === "gst") {
@@ -217,23 +217,22 @@ export async function GET(req: Request) {
         r.supplyType,
         r.hsnCode,
         r.gstRatePercent,
-        money(r.taxableValue),
-        money(r.cgst),
-        money(r.sgst),
-        money(r.igst),
-        money(r.total),
+        r.taxableValue,
+        r.cgst,
+        r.sgst,
+        r.igst,
+        r.total,
         r.paymentStatus,
       ]);
       if (data.length > 0) {
-        const sum = (f: (r: (typeof data)[number]) => number) =>
-          data.reduce((s, r) => s + f(r), 0);
+        const sum = (f: (r: (typeof data)[number]) => number) => sumRupees(data.map(f));
         totalsRow = [
           "", "", "", "", "", "", "", "", "TOTAL",
-          money(sum((r) => r.taxableValue)),
-          money(sum((r) => r.cgst)),
-          money(sum((r) => r.sgst)),
-          money(sum((r) => r.igst)),
-          money(sum((r) => r.total)),
+          sum((r) => r.taxableValue),
+          sum((r) => r.cgst),
+          sum((r) => r.sgst),
+          sum((r) => r.igst),
+          sum((r) => r.total),
           "",
         ];
       }
@@ -248,23 +247,22 @@ export async function GET(req: Request) {
         r.orderNumber,
         r.customerName,
         r.gstRatePercent,
-        money(r.taxableValue),
-        money(r.cgst),
-        money(r.sgst),
-        money(r.igst),
-        money(r.total),
+        r.taxableValue,
+        r.cgst,
+        r.sgst,
+        r.igst,
+        r.total,
         r.needsReview,
       ]);
       if (data.length > 0) {
-        const sum = (f: (r: (typeof data)[number]) => number) =>
-          data.reduce((s, r) => s + f(r), 0);
+        const sum = (f: (r: (typeof data)[number]) => number) => sumRupees(data.map(f));
         totalsRow = [
           "", "", "", "", "", "TOTAL",
-          money(sum((r) => r.taxableValue)),
-          money(sum((r) => r.cgst)),
-          money(sum((r) => r.sgst)),
-          money(sum((r) => r.igst)),
-          money(sum((r) => r.total)),
+          sum((r) => r.taxableValue),
+          sum((r) => r.cgst),
+          sum((r) => r.sgst),
+          sum((r) => r.igst),
+          sum((r) => r.total),
           "",
         ];
       }
@@ -279,11 +277,11 @@ export async function GET(req: Request) {
         r.email,
         r.phone,
         r.itemCount,
-        money(r.subtotal),
-        money(r.discount),
-        money(r.shippingFee),
-        money(r.codFee),
-        money(r.total),
+        r.subtotal,
+        r.discount,
+        r.shippingFee,
+        r.codFee,
+        r.total,
         r.couponCode,
         r.paymentMethod,
         r.paymentStatus,
@@ -292,16 +290,18 @@ export async function GET(req: Request) {
         r.awbNumber,
       ]);
       if (data.length > 0) {
-        const sum = (f: (r: (typeof data)[number]) => number) =>
-          data.reduce((s, r) => s + f(r), 0);
+        // Every order is listed, but the total is money that came in: failed,
+        // unpaid and not-yet-delivered COD orders don't count towards it.
+        const collected = data.filter((r) => isCollected(r.paymentStatus));
+        const sum = (f: (r: (typeof data)[number]) => number) => sumRupees(collected.map(f));
         totalsRow = [
-          "", "", "", "", "TOTAL",
+          "TOTAL COLLECTED (before refunds)", "", "", "", "",
           sum((r) => r.itemCount),
-          money(sum((r) => r.subtotal)),
-          money(sum((r) => r.discount)),
-          money(sum((r) => r.shippingFee)),
-          money(sum((r) => r.codFee)),
-          money(sum((r) => r.total)),
+          sum((r) => r.subtotal),
+          sum((r) => r.discount),
+          sum((r) => r.shippingFee),
+          sum((r) => r.codFee),
+          sum((r) => r.total),
           "", "", "", "", "", "",
         ];
       }
@@ -320,11 +320,16 @@ export async function GET(req: Request) {
     );
   }
 
-  const filenameBase = `aarna-${type}-report-${range.from.toISOString().slice(0, 10)}-to-${new Date(range.to.getTime() - 1).toISOString().slice(0, 10)}`;
+  // The range runs from midnight to midnight in India, which is the day before in
+  // UTC: name the file by the Indian days the admin picked.
+  const lastDay = istDay(new Date(range.to.getTime() - 1));
+  const filenameBase = `aarna-${type}-report-${istDay(range.from)}-to-${lastDay}`;
 
   try {
     if (format === "csv") {
-      const csv = CSV_BOM + buildCsv(headers, [...rows, ...(totalsRow ? [totalsRow] : [])]);
+      const lines = [...rows, ...(totalsRow ? [totalsRow] : [])];
+      const csv =
+        CSV_BOM + buildCsv(headers, moneyAsText(headers, lines, (n) => n.toFixed(2)));
       return new NextResponse(csv, {
         headers: {
           "Content-Type": "text/csv; charset=utf-8",
@@ -353,13 +358,15 @@ export async function GET(req: Request) {
       minute: "2-digit",
       timeZone: "Asia/Kolkata",
     });
+    const withCommas = (n: number) =>
+      n.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     const buffer = await generateReportPdf({
       title,
       dateRangeLabel: range.label,
       headers,
       columnWidths,
-      rows,
-      totalsRow,
+      rows: moneyAsText(headers, rows, withCommas),
+      totalsRow: totalsRow && moneyAsText(headers, [totalsRow], withCommas)[0],
       generatedAtLabel,
     });
     return new NextResponse(new Uint8Array(buffer), {
