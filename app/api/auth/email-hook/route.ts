@@ -89,17 +89,38 @@ export async function POST(req: Request): Promise<Response> {
       subject = "Reset your password — Aarna";
       data = { resetUrl: actionUrl };
       break;
-    case "signup":
-      // Signup confirmation is a *click the link* action, not a sign-in code —
-      // omitting `code` here renders the template's confirm-email branch
-      // (button + link) instead of the big OTP block, and the subject says
-      // what the email actually is. Previously this fell through to the OTP
-      // branch and new customers got "Your Aarna login code: 123456" when
-      // they expected "confirm your email".
+    case "signup": {
+      // Supabase sends "signup" for TWO different things:
+      //
+      //  1. A password sign-up (our signup() action). Its confirmation is a
+      //     *click the link* action, not a sign-in code — omitting `code` renders
+      //     the template's confirm-email branch (button + link) instead of the
+      //     big OTP block, and the subject says what the email actually is.
+      //     (Previously this fell through to the OTP branch and new customers got
+      //     "Your Aarna login code: 123456" when they expected "confirm your
+      //     email".) signup() always sets emailRedirectTo to /auth/callback.
+      //
+      //  2. A one-time-code request for an email with no confirmed account — the
+      //     Create account page's mobile flow does this on purpose, and so does
+      //     the code option for a password account that was never confirmed.
+      //     Supabase treats it as a sign-up, so with confirmations on it sends
+      //     THIS email, not the magic-link/OTP one (Supabase docs: "a user signing
+      //     in with a new or unconfirmed email address gets the Confirm sign up
+      //     template instead"). The screen asks the person to type the 6-digit
+      //     code, so the code must be in the email — with the link as a fallback.
+      //     These requests carry no emailRedirectTo, so redirect_to is the plain
+      //     site URL.
+      const fromPasswordSignup = email_data.redirect_to.includes("/auth/callback");
       templateKey = "verify_email";
-      subject = "Confirm your email — Aarna";
-      data = { name, verifyUrl: actionUrl };
+      if (fromPasswordSignup) {
+        subject = "Confirm your email — Aarna";
+        data = { name, verifyUrl: actionUrl };
+      } else {
+        subject = `Your Aarna login code: ${email_data.token}`;
+        data = { name, verifyUrl: actionUrl, code: email_data.token };
+      }
       break;
+    }
     case "email":
     case "magiclink":
     default:

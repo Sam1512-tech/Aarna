@@ -35,9 +35,9 @@ export function LoginOtpView({ nextPath, initialEmail }: LoginOtpViewProps) {
   const [step, setStep] = useState<Step>(initialEmail ? "otp" : "email");
   const [email, setEmail] = useState(initialEmail ?? "");
   const [otp, setOtp] = useState<string[]>(Array(OTP_LENGTH).fill(""));
-  const [name, setName] = useState("");
-  const [needsName, setNeedsName] = useState(Boolean(initialEmail));
   const [error, setError] = useState<string | null>(null);
+  // The email has no account — offer "Create an account" (this page only signs in).
+  const [noAccount, setNoAccount] = useState(false);
   const [pending, setPending] = useState(false);
   const [resending, setResending] = useState(false);
   const [resendCountdown, setResendCountdown] = useState(initialEmail ? 30 : 0);
@@ -45,7 +45,6 @@ export function LoginOtpView({ nextPath, initialEmail }: LoginOtpViewProps) {
   const emailIsValid = EMAIL_REGEX.test(email);
   const otpJoined = otp.join("");
   const otpIsValid = otpJoined.length === OTP_LENGTH && /^\d+$/.test(otpJoined);
-  const nameIsValid = !needsName || name.trim().length >= 2;
 
   // Resend OTP countdown.
   useEffect(() => {
@@ -61,17 +60,17 @@ export function LoginOtpView({ nextPath, initialEmail }: LoginOtpViewProps) {
     e.preventDefault();
     if (!emailIsValid) return;
     setError(null);
+    setNoAccount(false);
     setPending(true);
     try {
+      // Signing in never creates an account: an email nobody has registered
+      // comes back as `no_account` and the person is pointed to Create account.
       const result = await sendEmailOtp(email);
       if (!result.ok) {
         setError(result.message ?? "Couldn't send code. Please try again.");
+        if (result.code === "no_account") setNoAccount(true);
         return;
       }
-      // We can't know from the server whether the email is a new account (to
-      // avoid leaking whether an email is registered). Ask for a name if the
-      // user is likely new — the server ignores it for existing accounts.
-      setNeedsName(true);
       setStep("otp");
       setResendCountdown(30);
     } catch {
@@ -83,15 +82,11 @@ export function LoginOtpView({ nextPath, initialEmail }: LoginOtpViewProps) {
 
   async function handleVerifyOtp(e: React.FormEvent) {
     e.preventDefault();
-    if (!otpIsValid || !nameIsValid) return;
+    if (!otpIsValid) return;
     setError(null);
     setPending(true);
     try {
-      const result = await verifyEmailOtp({
-        email,
-        code: otpJoined,
-        fullName: needsName ? name.trim() : undefined,
-      });
+      const result = await verifyEmailOtp({ email, code: otpJoined });
       if (!result.ok) {
         setError(result.message ?? "That code didn't work. Please try again.");
         setPending(false);
@@ -113,6 +108,11 @@ export function LoginOtpView({ nextPath, initialEmail }: LoginOtpViewProps) {
     try {
       const result = await sendEmailOtp(email);
       if (!result.ok) {
+        if (result.code === "no_account") {
+          // The email step is where the message and the "Create an account" link live.
+          setNoAccount(true);
+          setStep("email");
+        }
         setError(result.message ?? "Couldn't send code. Please try again.");
         return;
       }
@@ -232,6 +232,18 @@ export function LoginOtpView({ nextPath, initialEmail }: LoginOtpViewProps) {
               </p>
             ) : null}
 
+            {noAccount ? (
+              <p className="text-center text-xs text-charcoal/60">
+                New to Aarna?{" "}
+                <Link
+                  href={`/signup?method=email&next=${encodeURIComponent(nextPath)}`}
+                  className="soft-link text-cocoa"
+                >
+                  Create an account
+                </Link>
+              </p>
+            ) : null}
+
             <p className="pt-2 text-center text-xs leading-6 text-charcoal/45">
               By continuing, you agree to our{" "}
               <Link href="/terms" className="soft-link">
@@ -251,22 +263,6 @@ export function LoginOtpView({ nextPath, initialEmail }: LoginOtpViewProps) {
             className="mt-9 w-full space-y-5"
             noValidate
           >
-            {needsName ? (
-              <label className="block">
-                <span className="block text-[11px] font-medium uppercase tracking-[0.18em] text-charcoal/55">
-                  Your name
-                </span>
-                <input
-                  type="text"
-                  autoComplete="name"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="How should we address you?"
-                  className="mt-2 block w-full rounded-xl border border-cocoa/20 bg-cream px-4 py-3 text-base text-charcoal outline-none transition duration-500 placeholder:text-charcoal/35 focus:border-cocoa"
-                />
-              </label>
-            ) : null}
-
             <div>
               <span className="block text-[11px] font-medium uppercase tracking-[0.18em] text-charcoal/55">
                 Verification code
@@ -275,12 +271,8 @@ export function LoginOtpView({ nextPath, initialEmail }: LoginOtpViewProps) {
                 value={otp}
                 onChange={setOtp}
                 onComplete={() => {
-                  // Auto-submit when the user pastes/types all 6 digits, if
-                  // name (when required) is already valid.
-                  if (
-                    !pending &&
-                    (!needsName || name.trim().length >= 2)
-                  ) {
+                  // Auto-submit when the user pastes/types all 6 digits.
+                  if (!pending) {
                     document
                       .getElementById("otp-form-submit")
                       ?.click();
@@ -291,14 +283,8 @@ export function LoginOtpView({ nextPath, initialEmail }: LoginOtpViewProps) {
 
             <SubmitButton
               id="otp-form-submit"
-              disabled={!otpIsValid || !nameIsValid || pending}
-              label={
-                pending
-                  ? "verifying…"
-                  : needsName
-                    ? "Create account & continue"
-                    : "Verify & continue"
-              }
+              disabled={!otpIsValid || pending}
+              label={pending ? "verifying…" : "Verify & continue"}
             />
 
             {error ? (

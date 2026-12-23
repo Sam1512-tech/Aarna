@@ -15,7 +15,11 @@ vi.mock("@/lib/resend", () => ({
 
 const SECRET = "whsec_" + Buffer.from("test-signing-key-0123456789").toString("base64");
 
-function signedRequest(actionType: string, token = "123456"): Request {
+function signedRequest(
+  actionType: string,
+  token = "123456",
+  redirectTo = "https://shopaarna.in/auth/callback",
+): Request {
   const id = "msg_test";
   const timestamp = Math.floor(Date.now() / 1000).toString();
   const body = JSON.stringify({
@@ -24,7 +28,7 @@ function signedRequest(actionType: string, token = "123456"): Request {
       token,
       token_hash: "hash_xyz",
       email_action_type: actionType,
-      redirect_to: "https://shopaarna.in/auth/callback",
+      redirect_to: redirectTo,
       site_url: "https://shopaarna.in",
     },
   });
@@ -62,6 +66,28 @@ describe("supabase email hook — action-type routing", () => {
     // renders the giant OTP block and the email reads "your login code".
     expect(arg.data.code).toBeUndefined();
     expect(arg.data.verifyUrl).toContain("/auth/v1/verify");
+  });
+
+  it("signup from a ONE-TIME-CODE request (no /auth/callback redirect) → the 6-digit code IS in the email", async () => {
+    // A brand-new email asking for a code is treated by Supabase as a sign-up and
+    // gets THIS email type. The Create account page's mobile flow tells the person
+    // to type the code, so an email with only a "Confirm" button strands them.
+    const { POST } = await import("./route");
+    const res = await POST(signedRequest("signup", "654321", "https://shopaarna.in"));
+    expect(res.status).toBe(200);
+    const arg = sendEmail.mock.calls[0][0];
+    expect(arg.templateKey).toBe("verify_email");
+    expect(arg.subject).toBe("Your Aarna login code: 654321");
+    expect(arg.data.code).toBe("654321");
+    expect(arg.data.verifyUrl).toContain("/auth/v1/verify"); // the link stays as a fallback
+  });
+
+  it("signup from a PASSWORD sign-up (redirects to /auth/callback) stays link-only — never shows a code", async () => {
+    const { POST } = await import("./route");
+    await POST(signedRequest("signup", "654321", "https://shopaarna.in/auth/callback?next=%2Fcart"));
+    const arg = sendEmail.mock.calls[0][0];
+    expect(arg.subject).toBe("Confirm your email — Aarna");
+    expect(arg.data.code).toBeUndefined();
   });
 
   it("magiclink → OTP code template with login-code subject", async () => {

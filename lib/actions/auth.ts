@@ -34,7 +34,7 @@ export interface AuthResult {
   /** Machine-readable failure reason for the cases where the UI offers a
    *  recovery action (e.g. "email_not_confirmed" → show a resend button).
    *  Matching on `message` text would break the moment copy changes. */
-  code?: "email_not_confirmed";
+  code?: "email_not_confirmed" | "no_account";
   /** Set only by `verifyEmailOtp` on success: the account whose email code was
    *  just verified, taken from Supabase's own answer to that verification — NOT
    *  read back from the session cookies. Callers that must act on exactly that
@@ -361,11 +361,25 @@ export async function requireAdmin() {
  * (magic-link with `otp` type — Supabase emails the 6-digit code, not a link,
  * when configured in the dashboard).
  *
- * If the email doesn't have a customer record yet, `shouldCreateUser: true`
- * ensures Supabase creates one — then the caller's `verifyEmailOtp` step
- * mirrors the auth user into our customers table.
+ * SIGNING IN never creates an account. With the default (`createAccount`
+ * false) an email nobody has registered gets `{ ok: false, code: "no_account" }`
+ * — no code is sent and no account is made — so the sign-in screens can send a
+ * first-time visitor to "Create account" instead. Only the Create account
+ * screens pass `createAccount: true`, which lets Supabase make the account (the
+ * caller's `verifyEmailOtp` step then mirrors it into our customers table).
+ *
+ * This is a screen-level rule, not a security boundary: anyone can reach the
+ * create path from /signup. It deliberately says whether an email is registered
+ * (the product asked for "no account — create one first"); the per-email and
+ * per-IP limits below are what bound how fast that can be probed.
  */
-export async function sendEmailOtp(email: string): Promise<AuthResult> {
+export async function sendEmailOtp(
+  email: string,
+  options?: { createAccount?: boolean },
+): Promise<AuthResult> {
+  // Strictly `true` — anything else a caller (or a hand-made request) sends
+  // means "don't create".
+  const createAccount = options?.createAccount === true;
   const normalized = normalizeEmail(email);
   if (!normalized) return { ok: false, message: "Email is required" };
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
@@ -385,13 +399,24 @@ export async function sendEmailOtp(email: string): Promise<AuthResult> {
   const { error } = await supabase.auth.signInWithOtp({
     email: normalized,
     options: {
-      shouldCreateUser: true,
+      shouldCreateUser: createAccount,
     },
   });
 
   if (error) {
+    // Supabase's answer for an unknown email when account creation is off
+    // (422 "otp_disabled" — confirmed against the live project: nothing is
+    // sent and nothing is created).
+    if (!createAccount && error.code === "otp_disabled") {
+      return {
+        ok: false,
+        code: "no_account",
+        message: "We couldn't find an Aarna account with that email. Create an account first.",
+      };
+    }
     console.error("[auth] sendEmailOtp error:", error.message);
-    // Generic response — don't leak whether the email is registered
+    // Any other failure (mail hook down, Supabase's own send limit…) keeps the
+    // generic reply it always had.
     return { ok: true, message: "Check your inbox — we've sent you a login code." };
   }
 

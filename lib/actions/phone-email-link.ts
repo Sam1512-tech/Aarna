@@ -1,7 +1,8 @@
 "use server";
 
 /**
- * Second half of first-time mobile sign-in: "now add your email".
+ * Second half of first-time mobile sign-in (and of creating an account with a
+ * number): "now add your email".
  *
  * The visitor has just typed a correct SMS code for a number that no account has
  * linked (lib/actions/phone-auth.ts), so this browser holds a short-lived signed
@@ -9,8 +10,10 @@
  * that code does three things in ONE server action:
  *
  *   1. signs them in as the account that email belongs to — an existing
- *      customer gets their past orders back, a new email gets a new account
- *      with a verified email (exactly what email sign-in already does);
+ *      customer gets their past orders back; a new email gets a new account with
+ *      a verified email, but only when the Create account page asked for that
+ *      (sendEmailCodeForPhone's "signup" mode) — on Sign in an email with no
+ *      account is refused before any code is sent;
  *   2. reads the proven number from the cookie — never from anything the
  *      browser sends, so a proof for one number can't be spent on another;
  *   3. links that number to the account that email code just signed in.
@@ -57,17 +60,30 @@ async function provenPhone(secret: string): Promise<string | null> {
  * "Add your email" — mails a sign-in code to it. Only offered once this browser
  * has proved a number, so a stale tab is told to start again now rather than
  * after the person has fetched and typed an email code.
+ *
+ * `mode` is which screen is asking. "signin" (the default — anything but the
+ * exact string "signup") never creates an account: an email nobody has
+ * registered comes back as `no_account` and nothing is sent. "signup" (the
+ * Create account screen) lets a new email become a new account.
  */
-export async function sendEmailCodeForPhone(email: string): Promise<PhoneLoginResult> {
+export async function sendEmailCodeForPhone(
+  email: string,
+  mode: "signin" | "signup" = "signin",
+): Promise<PhoneLoginResult> {
   try {
     const config = getPhoneLoginConfig();
     if (!config) return fail("unavailable");
     if (!(await provenPhone(config.otpSecret))) return fail("proof_expired");
 
-    // The ordinary email sign-in code: same rate limits, same "we don't say
-    // whether this email already has an account" reply.
-    const sent = await sendEmailOtp(email);
-    if (!sent.ok) return { ok: false, code: "error", message: sent.message };
+    // The ordinary email sign-in code: same rate limits.
+    const sent = await sendEmailOtp(email, { createAccount: mode === "signup" });
+    if (!sent.ok) {
+      return {
+        ok: false,
+        code: sent.code === "no_account" ? "no_account" : "error",
+        message: sent.message,
+      };
+    }
     return { ok: true, message: sent.message };
   } catch (err) {
     console.error("[phone-email-link] sendEmailCodeForPhone error:", errorTag(err));
@@ -78,6 +94,19 @@ export async function sendEmailCodeForPhone(email: string): Promise<PhoneLoginRe
 export interface VerifyEmailAndLinkPhoneInput {
   email: string;
   code: string;
+  /**
+   * Create account only: the name to give a BRAND-NEW account. Ignored when the
+   * email already has an account (its row is never overwritten). Trimmed and
+   * capped here — it is typed in, so it is not trusted.
+   */
+  fullName?: string;
+}
+
+/** A typed-in name, or undefined when there is nothing usable (column is 160 chars; stay well inside). */
+function cleanFullName(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const name = raw.replace(/\s+/g, " ").trim().slice(0, 100);
+  return name.length >= 2 ? name : undefined;
 }
 
 /**
@@ -102,7 +131,11 @@ export async function verifyEmailAndLinkPhone(
 
     // The ordinary email-code sign-in: rate limits, session, customers row and
     // guest-cart merge all happen exactly as they do on /login.
-    const verified = await verifyEmailOtp({ email: input.email, code: input.code });
+    const verified = await verifyEmailOtp({
+      email: input.email,
+      code: input.code,
+      fullName: cleanFullName(input.fullName),
+    });
     if (!verified.ok) return { ok: false, code: "bad_code", message: verified.message };
 
     // Signed in. Who as? — the account Supabase just verified the email code

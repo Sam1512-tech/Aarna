@@ -37,10 +37,24 @@ whether that number is **linked** to an account (someone has verified it before)
   belongs to **and links the number to it, in the same step**:
   - an **existing customer** types the email they ordered with → their past orders,
     addresses and wishlist are right there;
-  - a **new visitor** types any email → a new account with a *verified* email (exactly
-    what email sign-in already creates).
+  - a **new visitor** — only on the **Create account** page (below) — types any email →
+    a new account with a *verified* email. On **Sign in** an email with no account is
+    refused: "We couldn't find an Aarna account with that email. Create an account
+    first." with a link to Create account. No code is sent and nothing is created.
 
   From then on it is just the number and the SMS. They do this once.
+- **Signing in never creates an account; Create account does.** `/signup` has the same
+  Mobile | Email tabs (Mobile open by default, Google below). Its Mobile tab is this
+  same flow with account creation switched on, so a brand-new customer can create an
+  account with their number. On Sign in, the Mobile tab, the email one-time code and
+  the separate email-code page (`/login/otp`, which the cart / wishlist prompts open)
+  all refuse an email that has no account — the code asks Supabase not to create a
+  user (`shouldCreateUser: false`; an unknown email answers 422 `otp_disabled`). Google
+  is the exception: it signs in or creates, as it does on most sites. The rule lives in
+  `sendEmailOtp(email, { createAccount })` in `lib/actions/auth.ts` (default: don't
+  create) and `sendEmailCodeForPhone(email, mode)`. It is a screen-level rule, not a
+  security boundary — anyone can reach the create path from Create account — and it
+  does say whether an email is registered, bounded only by the email / IP rate limits.
 - **Both proofs are needed**, which is the whole point: the SMS proves the SIM, the
   email code proves the inbox. A number is **never** matched to an account because it
   appears on an order, a profile or an address — those are typed in with nothing
@@ -330,9 +344,15 @@ up after 3 seconds if `customers` is locked rather than ever blocking live traff
    SMS code alone must sign you straight in — no email screen.
 6. **A wrong email code** must leave you on that screen and must **not** link the number:
    sign out and use the number again, and you are asked for an email again.
-7. **New visitor:** with a number you hold that isn't linked to anything, go through
-   the same screens with a brand-new email address. You must end up in a new, empty
-   account. (Delete that test account afterwards in Supabase.)
+7. **New visitor, Create account:** on `/signup` (Mobile tab), with a number you hold
+   that isn't linked to anything, go through the same screens with a brand-new email
+   address. You must end up in a new, empty account. (Delete that test account
+   afterwards in Supabase.)
+7b. **New visitor, Sign in:** on `/login` (Mobile tab), with an unlinked number, type an
+   email that has no account. After the SMS code you must get "We couldn't find an
+   Aarna account with that email" and a "Create an account" link — no email arrives
+   and no account is made. The same message must appear for an unknown email under
+   Email → "Prefer a one-time code?" and on `/login/otp`.
 8. **Remove** the number under Your profile → Mobile sign-in, then try the Mobile tab
    again: the number is no longer recognised and the email step comes back.
 
@@ -408,4 +428,5 @@ disappears and `/login` goes back to Google + email only; nothing else is affect
 | Customer is asked for their email on **every** sign-in | The number isn't being saved. Check the Vercel logs for `[phone-email-link] could not save the verified number`, and that the `customer_verified_phones` table exists (step 4). They end up signed in either way. An admin email is never linked, by design. |
 | "That took a little too long, so we need to check your number again" | The 10-minute "number verified" step lapsed before the email code was entered. They start again from the number. |
 | Customer says they never got the email code | The email step uses the ordinary email sign-in code: check Resend and the Supabase Send-Email hook, exactly as for email login. |
-| Customer says it asked for their email but they have ordered before | They typed an email that isn't the one on their account, so a new account was made. They sign in by email with the original address and add the number under Your profile → Mobile sign-in; the latest proof wins, so it moves to that account by itself (the stray new account can be left alone). |
+| Customer says it asked for their email but they have ordered before | That is expected the first time: they enter the email of their account once and the number is linked to it. If they typed a different address on **Sign in** they are told there is no account with it; on **Create account** a new account is made instead — they then sign in by email with the original address and add the number under Your profile → Mobile sign-in (the latest proof wins, so it moves to that account by itself; the stray new account can be left alone). |
+| "We couldn't find an Aarna account with that email" | Sign in only: that email has no account. Check the spelling (the email they ordered or signed up with), or use Create account. Nothing was sent or created. |

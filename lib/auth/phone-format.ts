@@ -42,6 +42,7 @@ export type PhoneLoginFailure =
   | "bad_code"
   | "expired"
   | "proof_expired" // the "number verified" step timed out before the email step finished
+  | "no_account" // sign-in only: no Aarna account has this email — go and create one
   | "error";
 
 export interface PhoneLoginResult {
