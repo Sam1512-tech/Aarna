@@ -176,10 +176,13 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
   }
 
   // An action is usually refused because the order changed since this page
-  // loaded, so load it again along with saying why.
+  // loaded, so load it again along with saying why. Not when the server gave no
+  // reason: with the connection down, a refresh replaces the page with the
+  // browser's offline one and takes the message with it.
   function announceError(err: unknown, fallback: string, area: "shipment" | "page" = "page") {
-    announce(actionErrorMessage(err, fallback), true, area);
-    router.refresh();
+    const reason = actionErrorMessage(err, "");
+    announce(reason || fallback, true, area);
+    if (reason) router.refresh();
   }
 
   function handleStatusChange(next: FulfillmentStatus) {

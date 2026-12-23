@@ -87,7 +87,13 @@ export async function getOrderById(orderId: string): Promise<OrderWithItems | nu
 }
 
 export type MarkOrderPaidResult =
-  | { won: true; invoiceNumber: string; needsStockDecrement: boolean }
+  | {
+      won: true;
+      invoiceNumber: string;
+      needsStockDecrement: boolean;
+      /** An admin had cancelled it before the money came. It is open again now. */
+      wasCancelled: boolean;
+    }
   | { won: false; invoiceNumber: null; needsStockDecrement: false };
 
 /**
@@ -244,6 +250,7 @@ export async function markOrderPaid(
     const [current] = await tx
       .select({
         paymentStatus: orders.paymentStatus,
+        fulfillmentStatus: orders.fulfillmentStatus,
         stockReserved: orders.stockReserved,
       })
       .from(orders)
@@ -279,6 +286,7 @@ export async function markOrderPaid(
       won: true,
       invoiceNumber: updated[0].invoiceNumber,
       needsStockDecrement,
+      wasCancelled: current.fulfillmentStatus === "cancelled",
     };
   });
 }

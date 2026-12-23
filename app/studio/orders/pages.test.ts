@@ -1,7 +1,7 @@
 /**
  * The order pages when loading fails. A failed load used to look exactly like
  * having no orders (or, for one order, like it doesn't exist), so what's asserted
- * is that it says so and offers to try again. The real pages, rendered to HTML.
+ * is that it says so. The real pages, rendered to HTML.
  */
 import type { ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -13,7 +13,8 @@ const h = vi.hoisted(() => ({
   getMyOrders: vi.fn(),
 }));
 
-vi.mock("next/navigation", () => ({
+vi.mock("next/navigation", async (original) => ({
+  ...(await original<typeof import("next/navigation")>()),
   notFound: () => {
     throw new Error("404");
   },
@@ -44,12 +45,11 @@ beforeEach(() => {
 });
 
 describe("the admin's order list", () => {
-  it("says it couldn't load, and tries the same page and filters again", async () => {
+  it("says it couldn't load", async () => {
     h.getAdminOrders.mockRejectedValueOnce(new Error("statement timeout"));
     const page = await adminList();
     expect(page).toContain("Couldn&#x27;t load orders");
     expect(page).not.toContain("No orders match");
-    expect(page).toMatch(/href="\/studio\/orders\?[^"]*payment=paid[^"]*page=2"/);
   });
 
   it("still says when nothing matches", async () => {
@@ -59,11 +59,9 @@ describe("the admin's order list", () => {
 });
 
 describe("the admin's order page", () => {
-  it("says it couldn't load, and offers to try again", async () => {
+  it("says it couldn't load", async () => {
     h.getAdminOrderDetail.mockRejectedValueOnce(new Error("statement timeout"));
-    const page = await adminOrder();
-    expect(page).toContain("Couldn&#x27;t load this order");
-    expect(page).toContain('href="/studio/orders/AARNA-1"');
+    expect(await adminOrder()).toContain("Couldn&#x27;t load this order");
   });
 
   it("is a real 404 for an order that doesn't exist", async () => {

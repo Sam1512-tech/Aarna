@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { AdminEmpty, AdminPageHeader } from "@/components/admin/admin-primitives";
+import { AdminLoadError, AdminPageHeader } from "@/components/admin/admin-primitives";
 import { getAdminOrderDetail } from "@/lib/actions/admin/orders";
 import { OrderDetailView } from "./order-detail-view";
 
@@ -23,11 +23,7 @@ export default async function AdminOrderDetailPage({
       <div>
         <AdminPageHeader eyebrow="Commerce · orders" title={`order ${orderNumber}`} />
         <div className="mt-6">
-          <AdminEmpty
-            title="Couldn't load this order"
-            description="Something went wrong reading it. The order itself is not affected."
-            cta={{ href: `/studio/orders/${encodeURIComponent(orderNumber)}`, label: "Try again" }}
-          />
+          <AdminLoadError what="this order" />
         </div>
       </div>
     );

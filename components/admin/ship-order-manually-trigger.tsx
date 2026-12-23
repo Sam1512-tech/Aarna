@@ -42,8 +42,9 @@ export function ShipOrderManuallyTrigger({
         });
         onRecorded(updated);
       } catch (err) {
-        setError(actionErrorMessage(err, "Couldn't record the shipment"));
-        onRefused();
+        const reason = actionErrorMessage(err, "");
+        setError(reason || "Couldn't record the shipment");
+        if (reason) onRefused();
       }
     });
   }

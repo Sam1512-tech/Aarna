@@ -160,6 +160,15 @@ export async function POST(req: Request) {
         }
       }
 
+      if (paidResult.wasCancelled) {
+        await alertAdminSuspiciousActivity({
+          event: "Payment received for a cancelled order",
+          detail: `Order ${order.orderNumber} was cancelled before it was paid, and the customer's payment has now come through. It is open again and the customer has been sent a confirmation. Either send it, or cancel it again and refund it in Razorpay: /studio/orders/${order.orderNumber}.`,
+        }).catch((err) => {
+          console.error("[razorpay webhook] cancelled-order alert failed:", err);
+        });
+      }
+
       await clearPurchasedCartItems(order).catch((err) => {
         // Never let a cart-clear failure break payment processing
         console.error("[razorpay webhook] cart clear failed:", err);

@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
   needsStock: false,
+  wasCancelled: false,
   movement: { missing: 0 } as { missing: number } | Error,
   moved: [] as unknown[][],
   alerts: [] as Array<{ event: string; detail: string }>,
@@ -30,7 +31,7 @@ vi.mock("@/lib/db/queries/orders", () => ({
   }),
   markOrderPaid: async () => {
     h.paidCalls += 1;
-    return { won: true, invoiceNumber: "AL/26-27/00300", needsStockDecrement: h.needsStock };
+    return { won: true, invoiceNumber: "AL/26-27/00300", needsStockDecrement: h.needsStock, wasCancelled: h.wasCancelled };
   },
   buildInvoiceData: (order: { paymentStatus: string }) => {
     h.invoices.push(order);
@@ -77,7 +78,7 @@ function deliver(event: string, signature?: string) {
 
 beforeEach(() => {
   vi.stubEnv("RAZORPAY_WEBHOOK_SECRET", "hook-secret");
-  Object.assign(h, { needsStock: false, movement: { missing: 0 }, moved: [], alerts: [], invoices: [], emails: 0, paidCalls: 0 });
+  Object.assign(h, { needsStock: false, wasCancelled: false, movement: { missing: 0 }, moved: [], alerts: [], invoices: [], emails: 0, paidCalls: 0 });
   vi.spyOn(console, "error").mockImplementation(() => undefined);
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
 });
@@ -112,6 +113,13 @@ describe("payment.captured", () => {
     h.movement = new Error("connection dropped");
     expect((await deliver("payment.captured")).status).toBe(200);
     expect(h.alerts[0].detail).toMatch(/stock count is now too high/);
+    expect(h.emails).toBe(1);
+  });
+
+  it("paid after an admin had cancelled it: the admins are told, since it's open again", async () => {
+    h.wasCancelled = true;
+    expect((await deliver("payment.captured")).status).toBe(200);
+    expect(h.alerts).toMatchObject([{ event: "Payment received for a cancelled order" }]);
     expect(h.emails).toBe(1);
   });
 });

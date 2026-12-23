@@ -176,9 +176,18 @@ describe("createShipment / fetchWaybill error reporting", () => {
     mockFetch(502, "<html><body>Bad gateway ...</body></html>");
 
     const err = await createShipment(input).catch((e) => e);
+    expect(actionErrorMessage(err, "fallback")).not.toContain("<html>");
+  });
+
+  it.each([
+    ["a server error", () => mockFetch(502, "Bad gateway")],
+    ["a lost connection", () => vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("fetch failed")))],
+    ["a reply that was cut off", () => mockFetch(200, "{")],
+  ])("%s: says the parcel may be booked already, never just to try again", async (_, fail) => {
+    fail();
+    const err = await createShipment(input).catch((e) => e);
     const message = actionErrorMessage(err, "fallback");
-    expect(message).toContain("try again in a minute");
-    expect(message).not.toContain("<html>");
+    expect(message).toMatch(/may already be booked.*AARNA-001322 \(AWB 55173410002726\)/);
   });
 
   it("explains a waybill-allocation failure too", async () => {
