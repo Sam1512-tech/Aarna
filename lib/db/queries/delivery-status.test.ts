@@ -101,7 +101,8 @@ describe("applyDelhiveryStatus", () => {
     given(COD);
     await delivered();
     const onOrders = h.fake.queries.filter((q) => q.table === "orders");
-    expect(onOrders[0]).toMatchObject({ op: "select", forUpdate: true, tx: 0 });
+    // Always in the same order, so two updates can't each hold a row the other needs.
+    expect(onOrders[0]).toMatchObject({ op: "select", forUpdate: true, orderBy: ['"orders"."id"'], tx: 0 });
     expect(onOrders.every((q) => q.tx === 0)).toBe(true);
   });
 

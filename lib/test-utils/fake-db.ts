@@ -1,5 +1,5 @@
-import { getTableName, type SQL } from "drizzle-orm";
-import { PgDialect, type PgTable } from "drizzle-orm/pg-core";
+import { getTableName, sql, type SQL } from "drizzle-orm";
+import { PgDialect, type PgColumn, type PgTable } from "drizzle-orm/pg-core";
 
 /**
  * A stand-in for `db` in unit tests: takes the same chained calls Drizzle does
@@ -13,6 +13,8 @@ export interface FakeQuery {
   set?: Record<string, unknown>;
   /** The WHERE as SQL text with its values filled in, e.g. `"orders"."id" = 'o1'`. */
   where: string;
+  /** The ORDER BY, in order, e.g. `"orders"."id" asc`. */
+  orderBy: string[];
   forUpdate: boolean;
   /** Which transaction it ran in (null = none). */
   tx: number | null;
@@ -22,8 +24,8 @@ const dialect = new PgDialect();
 
 export function sqlText(condition: SQL | undefined): string {
   if (!condition) return "";
-  const { sql, params } = dialect.sqlToQuery(condition);
-  return sql.replace(/\$(\d+)/g, (_, n) => {
+  const { sql: text, params } = dialect.sqlToQuery(condition);
+  return text.replace(/\$(\d+)/g, (_, n) => {
     const value = params[Number(n) - 1];
     return typeof value === "string" ? `'${value}'` : String(value);
   });
@@ -38,6 +40,7 @@ export function createFakeDb(answer: (query: FakeQuery) => unknown) {
       op,
       table: table ? getTableName(table) : null,
       where: "",
+      orderBy: [],
       forUpdate: false,
       tx,
     };
@@ -55,10 +58,14 @@ export function createFakeDb(answer: (query: FakeQuery) => unknown) {
       values: (v: unknown) => ((query.values = v), chain),
       set: (v: Record<string, unknown>) => ((query.set = v), chain),
       where: (c: SQL | undefined) => ((query.where = sqlText(c)), chain),
+      orderBy: (...by: Array<SQL | PgColumn>) => {
+        query.orderBy = by.map((part) => sqlText(sql`${part}`));
+        return chain;
+      },
       for: () => ((query.forUpdate = true), chain),
     };
     for (const step of [
-      "innerJoin", "leftJoin", "limit", "offset", "orderBy", "groupBy", "returning",
+      "innerJoin", "leftJoin", "limit", "offset", "groupBy", "returning",
       "onConflictDoNothing", "onConflictDoUpdate",
     ]) {
       chain[step] = () => chain;
