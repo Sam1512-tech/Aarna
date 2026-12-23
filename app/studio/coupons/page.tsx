@@ -10,22 +10,20 @@ import { AutoSubmitForm } from "@/components/admin/auto-submit-form";
 import { DeleteButton } from "@/components/admin/delete-button";
 import { Pagination } from "@/components/admin/pagination";
 import { deleteCoupon, getAdminCoupons } from "@/lib/actions/admin/coupons";
+import { couponEnd } from "@/lib/coupons/dates";
 import { formatINR } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Admin · coupons" };
 
 // Vercel functions default to UTC even in bom1 — pin every admin date to IST
-// so timestamps match the client's phone clock.
-function fmtDate(d: Date | string | null) {
-  if (!d) return "never";
-  const dt = typeof d === "string" ? new Date(d) : d;
-  return dt.toLocaleString("en-IN", {
+// so dates match the client's phone clock. The day alone: a coupon always runs
+// to the end of its last day.
+function fmtExpiry(end: Date | null) {
+  if (!end) return "never";
+  return end.toLocaleDateString("en-IN", {
     day: "numeric",
     month: "short",
     year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: true,
     timeZone: "Asia/Kolkata",
   });
 }
@@ -120,9 +118,8 @@ export default async function AdminCouponsPage({
               </thead>
               <tbody>
                 {result.items.map((c) => {
-                  const expired = c.expiresAt
-                    ? new Date(c.expiresAt).getTime() < nowMs
-                    : false;
+                  const end = couponEnd(c.expiresAt);
+                  const expired = end ? end.getTime() < nowMs : false;
                   return (
                     <tr key={c.id} className={t.tr}>
                       <td className={`${t.td} font-medium text-maroon`}>
@@ -142,7 +139,7 @@ export default async function AdminCouponsPage({
                         {c.usedCount}
                         {c.usageLimit ? ` / ${c.usageLimit}` : ""}
                       </td>
-                      <td className={t.td}>{fmtDate(c.expiresAt)}</td>
+                      <td className={t.td}>{fmtExpiry(end)}</td>
                       <td className={t.td}>
                         {!c.isActive ? (
                           <StatusPill label="Inactive" tone="muted" />
