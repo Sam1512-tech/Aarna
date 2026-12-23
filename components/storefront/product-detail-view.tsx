@@ -30,6 +30,7 @@ import type {
   ProductWithVariants,
 } from "@/lib/types";
 import { formatINR } from "@/lib/utils";
+import { isOptionAvailable, pickOption } from "@/lib/variant-options";
 
 interface ProductDetailViewProps {
   product: ProductWithVariants;
@@ -133,21 +134,17 @@ export function ProductDetailView({
     Math.max(0, filteredImages.length - 1),
   );
 
-  function isSizeAvailable(size: string): boolean {
-    return activeVariants.some(
-      (v) =>
-        v.size === size &&
-        v.stock > 0 &&
-        (selectedColor === null || v.color === selectedColor),
+  function choose(kind: "size" | "color", value: string) {
+    const next = pickOption(
+      activeVariants,
+      { size: selectedSize, color: selectedColor },
+      kind,
+      value,
     );
-  }
-  function isColorAvailable(color: string): boolean {
-    return activeVariants.some(
-      (v) =>
-        v.color === color &&
-        v.stock > 0 &&
-        (selectedSize === null || v.size === selectedSize),
-    );
+    setSelectedSize(next.size);
+    setSelectedColor(next.color);
+    // A new colour has its own pictures.
+    if (kind === "color" || next.color !== selectedColor) setActiveImageIdx(0);
   }
 
   const variantSelected =
@@ -167,9 +164,11 @@ export function ProductDetailView({
         ? `Only ${resolvedVariant.stock} left`
         : null;
 
-  const onSale =
-    typeof product.mrp === "number" && product.mrp > product.basePrice;
+  // The discount is worked out from the price on screen (this size's own
+  // price, the one that is charged), never from the product's base price.
   const displayPrice = resolvedVariant?.price ?? product.basePrice;
+  const onSale =
+    typeof product.mrp === "number" && product.mrp > displayPrice;
 
   // ── Add to bag / wishlist ──────────────────────────────────────────────────
   const [isPending, startTransition] = useTransition();
@@ -325,7 +324,7 @@ export function ProductDetailView({
                   </span>
                   <span className="rounded-full bg-burnt-red/10 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.16em] text-burnt-red">
                     {Math.round(
-                      ((product.mrp! - product.basePrice) / product.mrp!) * 100,
+                      ((product.mrp! - displayPrice) / product.mrp!) * 100,
                     )}
                     % off
                   </span>
@@ -354,13 +353,13 @@ export function ProductDetailView({
                 </legend>
                 <div className="flex flex-wrap gap-2">
                   {sizes.map((size) => {
-                    const available = isSizeAvailable(size);
+                    const available = isOptionAvailable(activeVariants, "size", size);
                     const selected = size === selectedSize;
                     return (
                       <button
                         key={size}
                         type="button"
-                        onClick={() => setSelectedSize(size)}
+                        onClick={() => choose("size", size)}
                         disabled={!available}
                         aria-pressed={selected}
                         className={`min-w-12 rounded-full border px-4 py-2 text-sm uppercase tracking-wide transition duration-500 ${
@@ -392,16 +391,13 @@ export function ProductDetailView({
                 </legend>
                 <div className="flex flex-wrap gap-2">
                   {colors.map((color) => {
-                    const available = isColorAvailable(color);
+                    const available = isOptionAvailable(activeVariants, "color", color);
                     const selected = color === selectedColor;
                     return (
                       <button
                         key={color}
                         type="button"
-                        onClick={() => {
-                          setSelectedColor(color);
-                          setActiveImageIdx(0);
-                        }}
+                        onClick={() => choose("color", color)}
                         disabled={!available}
                         aria-pressed={selected}
                         aria-label={`Colour: ${color}`}
