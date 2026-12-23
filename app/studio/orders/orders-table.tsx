@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useMemo, useState } from "react";
 import { Printer } from "lucide-react";
 import { StatusPill, tableClasses } from "@/components/admin/admin-primitives";
+import { openPdf } from "@/components/admin/open-pdf";
 import type { AdminOrderListItem } from "@/lib/actions/admin/orders";
 import { formatPieces } from "@/lib/loyalty/pieces";
 import { formatINR } from "@/lib/utils";
@@ -64,17 +65,11 @@ export function OrdersTable({ items }: { items: AdminOrderListItem[] }) {
     setPrinting(true);
     setError(null);
     try {
-      const res = await fetch("/api/admin/orders/invoices/print", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ orderIds: [...selected] }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => null);
-        throw new Error(body?.error ?? "Couldn't generate invoices");
-      }
-      const blob = await res.blob();
-      window.open(URL.createObjectURL(blob), "_blank");
+      await openPdf(
+        "/api/admin/orders/invoices/print",
+        { orderIds: [...selected] },
+        { fileName: "aarna-invoices.pdf", failed: "Couldn't generate invoices" },
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't generate invoices");
     } finally {

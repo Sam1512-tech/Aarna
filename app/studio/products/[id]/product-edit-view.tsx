@@ -31,6 +31,7 @@ import {
   slugify,
 } from "@/components/admin/admin-form";
 import { CloudinaryImagePicker } from "@/components/admin/cloudinary-image-picker";
+import { openPdf } from "@/components/admin/open-pdf";
 import { optimizedImageUrl } from "@/lib/media";
 import { moveItem } from "@/lib/admin/image-order";
 import {
@@ -1071,17 +1072,11 @@ function PrintTagsCard({
     setError(null);
     setPrinting(true);
     try {
-      const res = await fetch("/api/admin/hang-tags/print", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ items }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => null);
-        throw new Error(body?.error ?? "Couldn't generate tags");
-      }
-      const blob = await res.blob();
-      window.open(URL.createObjectURL(blob), "_blank");
+      await openPdf(
+        "/api/admin/hang-tags/print",
+        { items },
+        { fileName: "aarna-hang-tags.pdf", failed: "Couldn't generate tags" },
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't generate tags");
     } finally {

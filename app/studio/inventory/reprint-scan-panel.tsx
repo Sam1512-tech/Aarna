@@ -3,6 +3,7 @@
 import { useRef, useState } from "react";
 import { Minus, Plus, Printer, ScanLine, X } from "lucide-react";
 import { AdminCard } from "@/components/admin/admin-primitives";
+import { openPdf } from "@/components/admin/open-pdf";
 import { getVariantBySku } from "@/lib/actions/admin/inventory";
 import { actionErrorMessage } from "@/lib/action-error";
 
@@ -115,22 +116,16 @@ export function ReprintScanPanel() {
     setPrinting(true);
     setError(null);
     try {
-      const res = await fetch("/api/admin/hang-tags/print", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      await openPdf(
+        "/api/admin/hang-tags/print",
+        {
           items: queue.map((item) => ({
             variantId: item.variantId,
             quantity: item.quantity,
           })),
-        }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => null);
-        throw new Error(body?.error ?? "Couldn't generate tags");
-      }
-      const blob = await res.blob();
-      window.open(URL.createObjectURL(blob), "_blank");
+        },
+        { fileName: "aarna-hang-tags.pdf", failed: "Couldn't generate tags" },
+      );
       setQueue([]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't generate tags");
