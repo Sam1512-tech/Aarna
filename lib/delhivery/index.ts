@@ -38,8 +38,16 @@ class DelhiveryHttpError extends Error {
   }
 }
 
+/**
+ * No call may outlast this. Booking makes two in a row, which must be over
+ * before SHIPMENT_CLAIM_MINUTES, when an admin can say "it isn't there" and book
+ * again (lib/orders/shipping-rules.ts).
+ */
+const ANSWER_WITHIN_MS = 45_000;
+
 async function delhiveryFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${baseUrl()}${path}`, {
+    signal: AbortSignal.timeout(ANSWER_WITHIN_MS),
     ...init,
     headers: {
       Authorization: `Token ${apiToken()}`,

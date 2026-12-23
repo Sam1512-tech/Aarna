@@ -19,8 +19,9 @@ const SETUP_GRACE_MS = 60 * 1000;
  * payment does start in the moment between asking and releasing, markOrderPaid
  * still accepts it and takes the stock again.
  *
- * `paymentUnderWay` is true when one of them was kept for that reason: ordering
- * again could mean paying twice.
+ * `paymentUnderWay` is true when one of them may still be paid: ordering again
+ * could mean paying twice. That includes an order whose hold already ended by
+ * itself. `stillHolding` is true when that payment is also keeping its pieces.
  *
  * Never throws: not being able to release early only means the normal expiry
  * does it later, which must not stop someone from checking out.
@@ -28,9 +29,10 @@ const SETUP_GRACE_MS = 60 * 1000;
 export async function releaseAbandonedCheckouts(
   customerId: string,
   onlyOrderNumber?: string,
-): Promise<{ released: number; paymentUnderWay: boolean }> {
+): Promise<{ released: number; paymentUnderWay: boolean; stillHolding: boolean }> {
   let released = 0;
   let paymentUnderWay = false;
+  let stillHolding = false;
   try {
     const unpaid = (await getUnpaidOnlineOrders(customerId)).filter(
       (order) => onlyOrderNumber === undefined || order.orderNumber === onlyOrderNumber,
@@ -43,15 +45,17 @@ export async function releaseAbandonedCheckouts(
           if (Date.now() - order.createdAt.getTime() <= SETUP_GRACE_MS) return;
         } else if (await mayStillBePaid(order.razorpayOrderId)) {
           paymentUnderWay = true;
+          if (order.paymentStatus === "pending") stillHolding = true;
           return;
         }
+        if (order.paymentStatus !== "pending") return; // nothing held any more
         if (await releaseOrderHold(order.id)) released += 1;
       }),
     );
   } catch (err) {
     console.error("[checkout] couldn't release abandoned checkouts:", err);
   }
-  return { released, paymentUnderWay };
+  return { released, paymentUnderWay, stillHolding };
 }
 
 /**

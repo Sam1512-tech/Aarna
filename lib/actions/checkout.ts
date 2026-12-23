@@ -33,7 +33,7 @@ import { shippingAddressSchema, withNormalizedPhone } from "@/lib/checkout/addre
 import { COD_CONVENIENCE_FEE_PAISE } from "@/lib/checkout/cod";
 import { fetchIndiaPostal } from "@/lib/checkout/india-postal";
 import { releaseAbandonedCheckouts } from "@/lib/checkout/abandoned-checkouts";
-import { PAYMENT_MAY_STILL_ARRIVE } from "@/lib/checkout/messages";
+import { maybeHeldForYou, PAYMENT_MAY_STILL_ARRIVE } from "@/lib/checkout/messages";
 
 const { orders, orderItems, products, productVariants, inventoryMovements, carts, cartItems } =
   schema;
@@ -234,7 +234,7 @@ export async function initCheckout(
   // piece in stock would read "sold out" to the very person holding it.
   // Unless that first payment may still go through: then they'd be paying twice,
   // so they're told once and decide.
-  const { paymentUnderWay } = await releaseAbandonedCheckouts(customerId);
+  const { paymentUnderWay, stillHolding } = await releaseAbandonedCheckouts(customerId);
   if (paymentUnderWay && !input.orderAnyway) throw new ActionError(PAYMENT_MAY_STILL_ARRIVE);
 
   // 5. Generate order number. Postgres sequences are never transactional —
@@ -343,6 +343,9 @@ export async function initCheckout(
       if (!variant) throw new ActionError(`Variant ${line.variantId} not found`);
       if (!variant.isActive || variant.productStatus !== "active") {
         throw new ActionError(`"${line.productTitle}" is no longer available`);
+      }
+      if (variant.stock < line.quantity && stillHolding) {
+        throw new ActionError(maybeHeldForYou(line.productTitle));
       }
       if (variant.stock < line.quantity) {
         // Distinguish "gone entirely" from "not enough for the quantity you

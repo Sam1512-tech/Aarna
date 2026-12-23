@@ -117,7 +117,7 @@ export async function POST(req: Request) {
       if (missingPieces > 0) {
         await alertAdminSuspiciousActivity({
           event: "Paid order is short of stock",
-          detail: `Order ${order.orderNumber} was paid after its stock hold had ended, and ${missingPieces} piece${missingPieces === 1 ? "" : "s"} of it had gone to someone else's order by then. Look at /studio/inventory: if a piece is free again (the other customer may not have paid), take one off there and send this order. Otherwise restock, or cancel and refund it: /studio/orders/${order.orderNumber}.`,
+          detail: `Order ${order.orderNumber} was paid after its stock hold had ended, and ${missingPieces} piece${missingPieces === 1 ? "" : "s"} of it had gone to someone else's order by then. Look at /studio/inventory: if a piece is free again (the other customer may not have paid), take one off there and send this order (if you cancel it after that, add the piece back there too). Otherwise restock, or cancel and refund it: /studio/orders/${order.orderNumber}.`,
         }).catch((err) => {
           console.error("[razorpay webhook] stock alert failed:", err);
         });

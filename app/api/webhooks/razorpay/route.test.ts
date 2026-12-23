@@ -87,6 +87,7 @@ describe("payment.captured", () => {
     expect((await deliver("payment.captured")).status).toBe(200);
     expect(h.alerts).toHaveLength(1);
     expect(h.alerts[0].detail).toMatch(/AARNA-001500.* 1 piece of it had gone to someone else/);
+    expect(h.alerts[0].detail).toMatch(/if you cancel it after that, add the piece back/);
     expect(h.emails).toBe(1);
   });
 

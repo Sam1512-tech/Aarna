@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, isNull, lt, ne, notLike, sql, type SQL } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, lt, ne, notLike, or, sql, type SQL } from "drizzle-orm";
 import { after } from "next/server";
 import { db, schema } from "@/lib/db";
 import type { GstLineResult, GstRateBreakdown, InvoiceData } from "@/lib/invoice/generate";
@@ -477,7 +477,14 @@ export async function releaseOrderHold(orderId: string, tx?: Tx): Promise<boolea
   return failPendingOrder(eq(orders.id, orderId), tx);
 }
 
-/** This customer's checkouts that reserved stock and haven't been paid (yet). */
+/** Long enough for any payment started before its order was given up to finish. */
+const STILL_PAYABLE_MS = 60 * 60 * 1000;
+
+/**
+ * This customer's checkouts that haven't been paid (yet): the ones holding stock
+ * ("pending"), and the last hour's given-up ones ("failed"), because a payment
+ * started just before the hold ended can still go through.
+ */
 export async function getUnpaidOnlineOrders(customerId: string) {
   return db
     .select({
@@ -485,9 +492,21 @@ export async function getUnpaidOnlineOrders(customerId: string) {
       orderNumber: orders.orderNumber,
       razorpayOrderId: orders.razorpayOrderId,
       createdAt: orders.createdAt,
+      paymentStatus: orders.paymentStatus,
     })
     .from(orders)
-    .where(and(eq(orders.customerId, customerId), eq(orders.paymentStatus, "pending")));
+    .where(
+      and(
+        eq(orders.customerId, customerId),
+        or(
+          eq(orders.paymentStatus, "pending"),
+          and(
+            eq(orders.paymentStatus, "failed"),
+            gt(orders.createdAt, new Date(Date.now() - STILL_PAYABLE_MS)),
+          ),
+        ),
+      ),
+    );
 }
 
 /**

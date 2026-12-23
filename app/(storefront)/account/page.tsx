@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { unstable_rethrow } from "next/navigation";
 import { ArrowRight, Heart, MapPin, RotateCcw, ShoppingBag } from "lucide-react";
 import { getCurrentCustomer } from "@/lib/actions/auth";
 import { getMyOrders, getMyAddresses, getWishlist, getMyReturns } from "@/lib/actions/account";
@@ -19,6 +20,7 @@ export default async function AccountDashboardPage() {
     list.then(
       (items) => items.length,
       (err) => {
+        unstable_rethrow(err); // Next's own signals pass through
         console.error("[account] load failed:", err);
         return null;
       },

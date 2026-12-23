@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { actionErrorMessage } from "@/lib/action-error";
+import { SHIPMENT_CLAIM_MINUTES } from "@/lib/orders/shipping-rules";
 import {
   cleanConsigneeCity,
   cleanConsigneeText,
@@ -95,6 +96,20 @@ describe("createShipment / fetchWaybill error reporting", () => {
     );
     expect(shipment.payment_mode).toBe("COD");
     expect(shipment.cod_amount).toBe(1648);
+  });
+
+  it("both booking calls are over before an admin can book the parcel again", async () => {
+    const limit = vi.spyOn(AbortSignal, "timeout");
+    const fetchMock = mockFetch(200, {
+      waybill: "55173410002726", // the first call's answer
+      packages: [{ waybill: "55173410002726", status: "Success" }], // the second's
+    });
+    await fetchWaybill();
+    await createShipment(input);
+    expect(fetchMock.mock.calls.every(([, init]) => init.signal instanceof AbortSignal)).toBe(true);
+    const longest = limit.mock.calls.reduce((sum, [ms]) => sum + ms, 0);
+    expect(limit).toHaveBeenCalledTimes(2);
+    expect(longest).toBeLessThan(SHIPMENT_CLAIM_MINUTES * 60 * 1000);
   });
 
   it("surfaces Delhivery's own rejection reason to the admin", async () => {

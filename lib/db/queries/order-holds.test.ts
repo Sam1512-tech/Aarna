@@ -23,7 +23,7 @@ vi.mock("@/lib/db", async () => ({
 
 import { createFakeDb } from "@/lib/test-utils/fake-db";
 import { applyStockMovement } from "./inventory";
-import { releaseExpiredCheckoutHolds, releaseOrderHold } from "./orders";
+import { getUnpaidOnlineOrders, releaseExpiredCheckoutHolds, releaseOrderHold } from "./orders";
 
 let current = "";
 function answer(q: FakeQuery) {
@@ -92,6 +92,18 @@ describe("releaseExpiredCheckoutHolds", () => {
     h.stockWriteFails.add("o1");
     expect(await releaseExpiredCheckoutHolds()).toBe(1);
     expect(h.fake.transactions).toEqual(["rolled back", "committed"]);
+  });
+});
+
+describe("getUnpaidOnlineOrders", () => {
+  it("one customer's open checkouts, and those given up within the hour", async () => {
+    await getUnpaidOnlineOrders("cust-1");
+    const { where } = h.fake.queries[0];
+    expect(where).toMatch(
+      /"customer_id" = 'cust-1' and \(.*"payment_status" = 'pending' or \(.*"payment_status" = 'failed' and .*"created_at" > /,
+    );
+    const since = new Date(where.match(/"created_at" > '?([^')]+)/)![1]).getTime();
+    expect(Math.abs(Date.now() - since - 60 * 60 * 1000)).toBeLessThan(5000);
   });
 });
 

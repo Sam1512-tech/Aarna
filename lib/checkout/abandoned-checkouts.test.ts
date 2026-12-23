@@ -1,7 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
-  unpaid: [] as Array<{ id: string; orderNumber: string; razorpayOrderId: string | null; createdAt: Date }>,
+  unpaid: [] as Array<{
+    id: string;
+    orderNumber: string;
+    razorpayOrderId: string | null;
+    createdAt: Date;
+    paymentStatus: "pending" | "failed";
+  }>,
   /** What Razorpay says per order: true = a payment is under way or done. */
   live: {} as Record<string, boolean | "error" | "hang">,
   released: [] as string[],
@@ -30,6 +36,7 @@ const order = (n: number, over: Partial<(typeof h.unpaid)[number]> = {}) => ({
   orderNumber: `AARNA-${n}`,
   razorpayOrderId: `rzp-${n}`,
   createdAt: new Date(),
+  paymentStatus: "pending" as const,
   ...over,
 });
 
@@ -45,14 +52,29 @@ describe("releaseAbandonedCheckouts", () => {
   it("gives back only what nobody is paying for", async () => {
     h.unpaid = [order(1), order(2), order(3)];
     h.live = { "rzp-1": false, "rzp-2": true, "rzp-3": "error" };
-    expect(await releaseAbandonedCheckouts("cust")).toEqual({ released: 1, paymentUnderWay: true });
+    expect(await releaseAbandonedCheckouts("cust")).toEqual({
+      released: 1,
+      paymentUnderWay: true,
+      stillHolding: true,
+    });
     expect(h.released).toEqual(["id-1"]);
   });
 
   it("says no payment is under way when Razorpay is clear about all of them", async () => {
     h.unpaid = [order(1), order(2)];
     h.live = { "rzp-1": false, "rzp-2": false };
-    expect(await releaseAbandonedCheckouts("cust")).toEqual({ released: 2, paymentUnderWay: false });
+    expect(await releaseAbandonedCheckouts("cust")).toMatchObject({ released: 2, paymentUnderWay: false });
+  });
+
+  it("still warns when the hold ran out while a payment was under way, and gives nothing back twice", async () => {
+    h.unpaid = [order(1, { paymentStatus: "failed" }), order(2, { paymentStatus: "failed" })];
+    h.live = { "rzp-1": true, "rzp-2": false };
+    expect(await releaseAbandonedCheckouts("cust")).toEqual({
+      released: 0,
+      paymentUnderWay: true,
+      stillHolding: false,
+    });
+    expect(h.released).toEqual([]);
   });
 
   it("touches just the one order when asked to", async () => {
@@ -67,7 +89,7 @@ describe("releaseAbandonedCheckouts", () => {
       order(1, { razorpayOrderId: null }),
       order(2, { razorpayOrderId: null, createdAt: new Date(Date.now() - 5 * 60 * 1000) }),
     ];
-    expect(await releaseAbandonedCheckouts("cust")).toEqual({ released: 1, paymentUnderWay: false });
+    expect(await releaseAbandonedCheckouts("cust")).toMatchObject({ released: 1, paymentUnderWay: false });
     expect(h.released).toEqual(["id-2"]);
   });
 });

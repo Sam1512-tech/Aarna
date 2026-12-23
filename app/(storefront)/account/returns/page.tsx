@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { unstable_rethrow } from "next/navigation";
 import { AccountReturnsView } from "@/components/storefront/account-returns-view";
 import { getMyReturns, getReturnableItems } from "@/lib/actions/account";
 import { returnShippingFeeKept } from "@/lib/returns/shipping-fee";
@@ -10,6 +11,7 @@ export const metadata: Metadata = {
 export default async function AccountReturnsPage() {
   const [returns, eligibleItems] = await Promise.all([
     getMyReturns().catch((err) => {
+      unstable_rethrow(err); // Next's own signals pass through
       console.error("[account returns] load failed:", err);
       return null;
     }),

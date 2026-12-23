@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { unstable_rethrow } from "next/navigation";
 import { ArrowRight, PackageOpen } from "lucide-react";
 import { RateProductButton } from "@/components/storefront/rate-product-button";
 import { ReturnExchangeItemButton } from "@/components/storefront/return-exchange-item-button";
@@ -50,6 +51,7 @@ function fmtDate(d: Date | string | null) {
 export default async function AccountOrdersPage() {
   const [orders, reviewableItems, existingReturns] = await Promise.all([
     getMyOrders().catch((err) => {
+      unstable_rethrow(err); // Next's own signals pass through
       console.error("[account orders] load failed:", err);
       return null;
     }),

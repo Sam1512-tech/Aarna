@@ -36,6 +36,7 @@ const h = vi.hoisted(() => ({
   expiredFails: false,
   rateAllowed: true,
   paymentUnderWay: false,
+  stillHolding: false,
   readBackFails: false,
   alerts: [] as Array<{ detail: string }>,
   whatsapps: 0,
@@ -125,7 +126,7 @@ vi.mock("@/lib/checkout/india-postal", () => ({ fetchIndiaPostal: async () => ({
 vi.mock("@/lib/checkout/abandoned-checkouts", () => ({
   releaseAbandonedCheckouts: async () => {
     h.order.push("release own abandoned");
-    return { released: 0, paymentUnderWay: h.paymentUnderWay };
+    return { released: 0, paymentUnderWay: h.paymentUnderWay, stillHolding: h.stillHolding };
   },
 }));
 
@@ -179,6 +180,7 @@ beforeEach(() => {
   h.expiredFails = false;
   h.rateAllowed = true;
   h.paymentUnderWay = false;
+  h.stillHolding = false;
   h.readBackFails = false;
   h.alerts = [];
   h.whatsapps = 0;
@@ -289,6 +291,17 @@ describe("initCheckout — holds", () => {
       expect(orderRow()).toBeDefined();
     },
   );
+
+  it("never calls a piece sold out when their own earlier payment may be holding it", async () => {
+    h.variant = { ...h.variant, stock: 0 };
+    h.paymentUnderWay = true;
+    h.stillHolding = true;
+    await expect(initCheckout({ ...INPUT, orderAnyway: true })).rejects.toThrow(
+      /"Black Aura Dress" may still be set aside for your earlier payment/,
+    );
+    h.stillHolding = false;
+    await expect(initCheckout({ ...INPUT, orderAnyway: true })).rejects.toThrow(/just sold out/);
+  });
 
   it("closing the payment window says whether a payment may still go through", async () => {
     expect(await releaseMyCheckoutHold("AARNA-001500")).toEqual({ paymentUnderWay: false });
