@@ -36,12 +36,12 @@ export type PhoneLoginFailure =
   | "invalid_phone"
   | "rate_limited"
   | "cooldown"
-  | "no_account"
-  | "ambiguous"
+  | "not_allowed" // the account this number belongs to can't use mobile sign-in (admin / disabled)
   | "not_signed_in" // "add a number" needs a signed-in customer
   | "send_failed"
   | "bad_code"
   | "expired"
+  | "proof_expired" // the "number verified" step timed out before the email step finished
   | "error";
 
 export interface PhoneLoginResult {
@@ -50,4 +50,11 @@ export interface PhoneLoginResult {
   code?: PhoneLoginFailure;
   /** Set on a successful send, e.g. "+91 ••••••3210". */
   maskedPhone?: string;
+  /**
+   * Set when the SMS code was right but the number isn't linked to an account
+   * yet: the next step is to add + verify an email (lib/actions/phone-email-link.ts).
+   */
+  needsEmail?: boolean;
+  /** Set by the email step: whether the number is now linked to the account that just signed in. */
+  linked?: boolean;
 }

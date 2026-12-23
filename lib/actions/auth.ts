@@ -35,6 +35,14 @@ export interface AuthResult {
    *  recovery action (e.g. "email_not_confirmed" → show a resend button).
    *  Matching on `message` text would break the moment copy changes. */
   code?: "email_not_confirmed";
+  /** Set only by `verifyEmailOtp` on success: the account whose email code was
+   *  just verified, taken from Supabase's own answer to that verification — NOT
+   *  read back from the session cookies. Callers that must act on exactly that
+   *  account (mobile sign-in's "link this number to the email just proved")
+   *  use these instead of asking "who is signed in?", which could be a
+   *  different, older session. */
+  userId?: string;
+  email?: string;
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -449,5 +457,5 @@ export async function verifyEmailOtp(input: VerifyEmailOtpInput): Promise<AuthRe
   // Best-effort cart merge — don't block login on failure
   await mergeGuestCartOnLogin().catch(() => undefined);
 
-  return { ok: true };
+  return { ok: true, userId: data.user.id, email: data.user.email ?? email };
 }

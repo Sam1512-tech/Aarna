@@ -1,16 +1,17 @@
 "use server";
 
 /**
- * "Add my mobile number to my account" — how someone who has never placed an
- * order (a brand-new visitor) gets to sign in with their mobile number.
+ * "Add / change my mobile number" under Your profile — for someone who is
+ * already signed in (by email, Google, or an earlier mobile sign-in).
  *
- * The order of trust is the whole design: the person FIRST signs up and
- * verifies their email (the existing sign-up / Google flow — nothing here
- * creates an account), and only THEN, signed in, adds a number and proves they
- * hold it by typing an SMS code. From then on `sendPhoneLoginOtp` recognises
- * that number (lib/db/queries/phone-login.ts → customer_verified_phones) and
- * signs them in as the same account. No phone-only accounts ever exist, for
- * the reason given in lib/actions/phone-auth.ts.
+ * The first-time path for a visitor who arrives with only a number lives in
+ * lib/actions/phone-email-link.ts (SMS code, then an email code). This is the
+ * same proof the other way round: the account's email is already verified
+ * (they are signed in), so the SMS code is what proves the number. Either way
+ * the result is a row in customer_verified_phones, and from then on
+ * `sendPhoneLoginOtp` recognises that number and signs them in as the same
+ * account. No phone-only accounts ever exist, for the reason given in
+ * lib/actions/phone-auth.ts.
  *
  * This is the one place a signed-in customer can make us text a number THEY
  * typed, so it carries its own bounds on top of the sign-in ones:
@@ -130,13 +131,14 @@ export async function sendPhoneLinkOtp(phoneInput: string): Promise<PhoneLoginRe
     // Same per-number / per-IP counters as sign-in (shared keys) so the total
     // texts any one number can receive are capped whichever flow asked.
     const ip = await getClientIp();
-    const [byCustomer, byPhone, byPhoneDaily, byIp] = await Promise.all([
+    const [byCustomer, byPhone, byPhoneDaily, byIp, byIpDaily] = await Promise.all([
       checkRateLimit(`phone-link:customer:${who.customerId}`, RATE_LIMITS.phoneLinkSendByCustomerDaily),
       checkRateLimit(`phone-otp:phone:${phone}`, RATE_LIMITS.phoneOtpSendByPhone),
       checkRateLimit(`phone-otp-day:phone:${phone}`, RATE_LIMITS.phoneOtpSendByPhoneDaily),
       checkRateLimit(`phone-otp:ip:${ip}`, RATE_LIMITS.phoneOtpSendByIp),
+      checkRateLimit(`phone-otp-day:ip:${ip}`, RATE_LIMITS.phoneOtpSendByIpDaily),
     ]);
-    if (!byCustomer.allowed || !byPhone.allowed || !byPhoneDaily.allowed || !byIp.allowed) {
+    if (!byCustomer.allowed || !byPhone.allowed || !byPhoneDaily.allowed || !byIp.allowed || !byIpDaily.allowed) {
       return fail("rate_limited");
     }
 

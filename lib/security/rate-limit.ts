@@ -59,19 +59,22 @@ export const RATE_LIMITS = {
   // verify is a guess at someone's account, so these are tighter than the
   // email equivalents: per number (stops one victim being SMS-bombed or
   // guessed at), a per-number DAILY cap (a slow drip stays bounded), and per
-  // IP (one attacker probing many numbers). Sends only ever go to numbers
-  // that are on a customer's PAID order, so the cost exposure is bounded by
-  // the customer base times these caps — and the global daily budget below is
-  // the hard ceiling on top of that.
+  // IP (one attacker probing many numbers) over 15 minutes AND over a day.
+  // Sign-in texts ANY valid Indian mobile (a first-time visitor has no account
+  // yet), so the cost exposure is bounded by these plus the global daily
+  // budget below — which is the hard ceiling, and is sized well above real
+  // use (a small shop sees tens of sign-ins a day) so it is a tripwire for
+  // abuse rather than something customers run into.
   phoneOtpSendByPhone: { maxAttempts: 5, windowSeconds: 15 * 60, alertLabel: "Repeated mobile-login code requests for one number" },
   phoneOtpSendByPhoneDaily: { maxAttempts: 10, windowSeconds: 24 * 60 * 60 },
   phoneOtpSendByIp: { maxAttempts: 15, windowSeconds: 15 * 60, alertLabel: "Repeated mobile-login code requests from one connection" },
+  phoneOtpSendByIpDaily: { maxAttempts: 40, windowSeconds: 24 * 60 * 60 },
   phoneOtpVerifyByPhone: { maxAttempts: 10, windowSeconds: 15 * 60, alertLabel: "Repeated mobile-login code failures for one number" },
   phoneOtpVerifyByIp: { maxAttempts: 30, windowSeconds: 15 * 60, alertLabel: "Repeated mobile-login code attempts from one connection" },
-  // Every mobile-login SMS the whole site sends in a day. Real use is a
-  // handful a day; hitting this means something is wrong (or being abused),
-  // so it stops sending and emails the admins once.
-  phoneOtpSendGlobalDaily: { maxAttempts: 300, windowSeconds: 24 * 60 * 60, alertLabel: "Daily mobile-login SMS budget reached — sending paused" },
+  // Every mobile-login SMS the whole site sends in a day. Hitting this means
+  // something is wrong (or being abused), so it stops sending and emails the
+  // admins once; customers fall back to email or Google until the day rolls.
+  phoneOtpSendGlobalDaily: { maxAttempts: 1000, windowSeconds: 24 * 60 * 60, alertLabel: "Daily mobile-login SMS budget reached — sending paused" },
   // "Add my number to my account" is the one place a signed-in customer can
   // make us text a number they typed in, so it is bounded three more ways: per
   // account per day, and its own site-wide budget (kept apart from the sign-in

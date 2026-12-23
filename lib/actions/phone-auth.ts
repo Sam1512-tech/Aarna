@@ -1,49 +1,51 @@
 "use server";
 
 /**
- * Mobile-number (SMS OTP) login.
+ * Mobile-number (SMS OTP) login — the front door.
  *
- * Who this is for: an EXISTING customer whose mobile number is either the phone
- * on a PAID order they placed (money taken, or a cash-on-delivery order the
- * courier delivered) or a number they added and proved under Your profile
- * (lib/actions/phone-link.ts — how a visitor who has never ordered gets this).
- * They enter the number,
- * get a 6-digit SMS, and are signed in as THEIR EXISTING ACCOUNT — same
- * customer id, same orders, addresses, wishlist and cart as signing in with
- * email or Google. It never creates a new account: this store's whole order /
- * invoice / return pipeline is keyed on a customer having an email, so a
- * phone-only account would be half-broken. A new visitor signs up with email
- * or Google first (which verifies their email), then adds their number.
+ * Anyone enters a mobile number and types the 6-digit code we text them. What
+ * happens next depends on whether that number is LINKED to an account:
  *
- * Why not Supabase's built-in phone auth: it would create a separate
- * phone-only auth user (no email → `customers.email` is NOT NULL → the
- * "silently signed out" bug class this project has already been bitten by),
- * and it can't map a number onto an existing customer. Instead we verify the
- * code ourselves and then sign the matched customer in through the same
- * session mechanism every other method ends in.
+ *   - Linked (the number was verified before): signed in as THAT account — same
+ *     customer id, orders, addresses, wishlist and cart as email or Google.
+ *   - Not linked (first time, or never used a number before): the number is now
+ *     PROVEN, but not tied to anyone, so we ask for an email and mail it a code
+ *     (lib/actions/phone-email-link.ts). The right email code signs them in as
+ *     that email's account — an existing customer finds their past orders, a new
+ *     visitor gets an account with a verified email — and links the number to it.
+ *     From then on it's just the number and the SMS.
+ *
+ * It never creates an account on the strength of a number alone: this store's
+ * order / invoice / return pipeline is keyed on a customer having a verified
+ * email, so a phone-only account would be half-broken. Why not Supabase's
+ * built-in phone auth: it would create a separate email-less auth user (the
+ * "silently signed out" bug class this project has been bitten by) and can't
+ * map a number onto an existing customer. Instead we verify the code ourselves
+ * and sign the matched customer in through the same session mechanism every
+ * other method ends in.
  *
  * The rules that make this safe (each one is tested):
  *   - The feature does nothing unless explicitly switched on + fully configured.
- *   - SMS only ever goes to a number that matches EXACTLY ONE customer, whose
- *     account has a confirmed email, isn't banned, and isn't an admin. No
- *     match / ambiguous match → no SMS is sent and the customer is pointed to
- *     email/Google. "Matches" means a PAID order, or a number the customer
- *     VERIFIED by SMS (which wins if both exist) — never the profile or an
- *     address, which a signed-in user types in unverified — so this endpoint
- *     can never be used to text an arbitrary number, and a global daily SMS
- *     budget caps the damage even then.
+ *   - "Whose number is this" comes ONLY from a number someone VERIFIED. A number
+ *     typed on an order, a profile or an address proves nothing about who holds
+ *     the SIM, so it never signs anybody in.
+ *   - A code goes to any valid Indian mobile (first-time visitors need that), so
+ *     the cost is bounded instead: per number, per number per day, per IP, per
+ *     IP per day, and a site-wide daily budget that pauses sending and emails
+ *     the admins. The reply is the same whether or not the number is known.
  *   - The code is 6 random digits, stored only as a keyed hash, valid 10
  *     minutes, 5 guesses, single use; a newer code retires older ones.
- *   - Rate limits per number, per number per day, and per IP — on sending AND
- *     on guessing.
- *   - The match is re-resolved at verify time; the signed-in user's id is
+ *   - Rate limits per number and per IP — on sending AND on guessing.
+ *   - A linked number is re-resolved at verify time; the signed-in user's id is
  *     checked against the matched customer's id before the session is kept.
+ *     Admin, banned and unconfirmed accounts never sign in by SMS.
  *
  * "use server" files may only export async functions — shared types and
  * constants live in lib/auth/phone-format.ts and lib/auth/phone.ts.
  */
 
 import { randomUUID } from "node:crypto";
+import { cookies } from "next/headers";
 import type { EmailOtpType } from "@supabase/supabase-js";
 import { mergeGuestCartOnLogin } from "@/lib/actions/cart";
 import {
@@ -63,10 +65,11 @@ import {
   sendFailureTag,
   tail,
 } from "@/lib/auth/phone";
+import { PHONE_PROOF_COOKIE, PHONE_PROOF_TTL_SECONDS, signPhoneProof } from "@/lib/auth/phone-proof";
 import {
   claimLoginCodeAttempt,
   consumeLoginCode,
-  findCustomerIdsByPhone,
+  findCustomerIdByPhone,
   isAdminAccount,
   issueLoginCode,
   voidLoginCode,
@@ -81,10 +84,8 @@ const MESSAGES = {
   invalid_phone: "Enter a valid 10-digit mobile number.",
   rate_limited: "Too many attempts — please wait a few minutes and try again.",
   cooldown: "A code was just sent. Please wait a few seconds before asking for another.",
-  no_account:
-    "We couldn't find an account with this number. Please sign in with your email or Google (or create an account) — then add your mobile number under Your profile to use it next time.",
-  ambiguous:
-    "This number is linked to more than one account, so we can't sign you in with it. Please use your email or Google instead.",
+  not_allowed:
+    "We can't sign you in with this number. Please use your email or Google instead.",
   send_failed:
     "We couldn't send the code right now. Please try again in a moment, or sign in with your email.",
   bad_code: "That code isn't right. Please check it and try again.",
@@ -98,34 +99,35 @@ function fail(code: keyof typeof MESSAGES): PhoneLoginResult {
 
 type LoginTarget =
   | { kind: "ok"; customerId: string; email: string }
+  /** Nobody has verified this number — the first-time path (add an email). */
   | { kind: "none" }
-  | { kind: "ambiguous" }
+  /** A verified owner exists but that account may not sign in by SMS. */
   | { kind: "not_allowed" };
 
 /**
- * Decides whether — and as whom — this number may sign in. Used before sending
- * a code AND again after the right code is typed, so what we checked when the
- * SMS went out is re-checked when it's redeemed.
+ * Who — if anyone — has this number linked, and may they sign in with it? Used
+ * after the right code is typed, so what is true NOW decides (an account could
+ * have been banned, or the number moved, since the SMS went out).
  */
 async function resolveLoginTarget(phone: string): Promise<LoginTarget> {
-  const ids = await findCustomerIdsByPhone(phone);
-  if (ids.length === 0) return { kind: "none" };
-  // A number on two accounts (a family sharing a phone) — never guess which.
-  if (ids.length > 1) return { kind: "ambiguous" };
+  const customerId = await findCustomerIdByPhone(phone);
+  if (!customerId) return { kind: "none" };
 
-  const customerId = ids[0];
   const admin = createSupabaseAdminClient();
   const { data, error } = await admin.auth.admin.getUserById(customerId);
   // A real lookup failure (network, Supabase down) must not read as "this
   // account can't use phone login" — let it surface as a generic error.
   if (error && error.status !== 404) throw error;
   const user = data?.user;
-  if (!user || !user.email) return { kind: "not_allowed" };
+  // A link whose account no longer exists is a stale row, not an owner: treat
+  // the number as unlinked so its holder can link it again.
+  if (!user) return { kind: "none" };
+  if (!user.email) return { kind: "not_allowed" };
 
   // Only accounts whose email is confirmed. Signing in by phone mints a
   // session that also marks the email confirmed; allowing that for an
   // UNconfirmed email would let someone who registered with another person's
-  // email (and their own phone on an order) confirm it without ever owning it.
+  // email confirm it without ever owning it.
   if (!user.email_confirmed_at) return { kind: "not_allowed" };
   if (user.banned_until && new Date(user.banned_until).getTime() > Date.now()) {
     return { kind: "not_allowed" };
@@ -137,17 +139,9 @@ async function resolveLoginTarget(phone: string): Promise<LoginTarget> {
   return { kind: "ok", customerId: user.id, email: user.email };
 }
 
-function targetFailure(target: Exclude<LoginTarget, { kind: "ok" }>): PhoneLoginResult {
-  if (target.kind === "ambiguous") return fail("ambiguous");
-  // "No such customer" and "a customer who can't use this method" (admin,
-  // unconfirmed or disabled account) deliberately read the same — otherwise
-  // anyone could ask whether a given number belongs to an admin.
-  return fail("no_account");
-}
-
 /**
- * Step 1 — "send me a code". Only sends an SMS when the number belongs to
- * exactly one eligible existing customer (see file header).
+ * Step 1 — "send me a code". Texts any valid Indian mobile; the reply never says
+ * whether the number is known (see the cost bounds in the file header).
  */
 export async function sendPhoneLoginOtp(phoneInput: string): Promise<PhoneLoginResult> {
   try {
@@ -157,23 +151,20 @@ export async function sendPhoneLoginOtp(phoneInput: string): Promise<PhoneLoginR
     const phone = normalizeIndianMobile(String(phoneInput ?? ""));
     if (!phone) return fail("invalid_phone");
 
-    // Count every attempt — including ones that end in "no account" — so the
-    // lookup itself can't be used to probe which numbers are customers.
     const ip = await getClientIp();
-    const [byPhone, byPhoneDaily, byIp] = await Promise.all([
+    const [byPhone, byPhoneDaily, byIp, byIpDaily] = await Promise.all([
       checkRateLimit(`phone-otp:phone:${phone}`, RATE_LIMITS.phoneOtpSendByPhone),
       checkRateLimit(`phone-otp-day:phone:${phone}`, RATE_LIMITS.phoneOtpSendByPhoneDaily),
       checkRateLimit(`phone-otp:ip:${ip}`, RATE_LIMITS.phoneOtpSendByIp),
+      checkRateLimit(`phone-otp-day:ip:${ip}`, RATE_LIMITS.phoneOtpSendByIpDaily),
     ]);
-    if (!byPhone.allowed || !byPhoneDaily.allowed || !byIp.allowed) return fail("rate_limited");
+    if (!byPhone.allowed || !byPhoneDaily.allowed || !byIp.allowed || !byIpDaily.allowed) {
+      return fail("rate_limited");
+    }
 
-    const target = await resolveLoginTarget(phone);
-    if (target.kind !== "ok") return targetFailure(target);
-
-    // Counted only here — after the number has matched a real customer — so
-    // someone hammering made-up numbers can't use up the day's budget and lock
-    // real customers out. A hard ceiling on SMS spend if anything ever goes
-    // wrong upstream; past it, customers simply use email or Google.
+    // The hard ceiling on SMS spend if anything ever goes wrong upstream (or is
+    // being abused): past it nothing is sent, the admins are emailed once, and
+    // customers fall back to email or Google. Counted per real send attempt.
     const budget = await checkRateLimit("phone-otp-global:day", RATE_LIMITS.phoneOtpSendGlobalDaily);
     if (!budget.allowed) return fail("rate_limited");
 
@@ -221,8 +212,10 @@ export interface VerifyPhoneLoginInput {
 }
 
 /**
- * Step 2 — "here's the code". On success the customer is signed in (session
- * cookies set), their guest cart is merged, and the caller can navigate on.
+ * Step 2 — "here's the code". A linked number signs the customer in (session
+ * cookies set, guest cart merged). A number nobody has linked yet comes back as
+ * `{ ok: true, needsEmail: true }` with a short-lived signed cookie recording
+ * that this browser proved it — the email step finishes the job.
  */
 export async function verifyPhoneLoginOtp(input: VerifyPhoneLoginInput): Promise<PhoneLoginResult> {
   try {
@@ -254,10 +247,24 @@ export async function verifyPhoneLoginOtp(input: VerifyPhoneLoginInput): Promise
     // Single use: if a concurrent request already redeemed this code, stop.
     if (!(await consumeLoginCode(claimed.id))) return fail("expired");
 
-    // Re-check who this number belongs to NOW — an account could have been
-    // banned, or the number added to a second account, since the SMS went out.
+    // Who has this number NOW — an account could have been banned, or the
+    // number moved, since the SMS went out.
     const target = await resolveLoginTarget(phone);
-    if (target.kind !== "ok") return targetFailure(target);
+    if (target.kind === "not_allowed") return fail("not_allowed");
+
+    if (target.kind === "none") {
+      // The number is proven but belongs to nobody yet. Remember that in this
+      // browser only, for a few minutes — the email step links it.
+      const cookieStore = await cookies();
+      cookieStore.set(PHONE_PROOF_COOKIE, signPhoneProof(config.otpSecret, phone), {
+        httpOnly: true,
+        sameSite: "lax",
+        secure: process.env.NODE_ENV === "production",
+        path: "/",
+        maxAge: PHONE_PROOF_TTL_SECONDS,
+      });
+      return { ok: true, needsEmail: true, maskedPhone: maskIndianMobile(phone) };
+    }
 
     if (!(await signInAsCustomer(target.customerId, target.email, phone))) {
       return fail("error");

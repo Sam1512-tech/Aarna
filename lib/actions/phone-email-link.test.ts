@@ -1,0 +1,254 @@
+/**
+ * Wiring test for the second half of first-time mobile sign-in
+ * (lib/actions/phone-email-link.ts): the email step that ties a proven number to
+ * an account.
+ *
+ * Runs the REAL actions and the REAL proof-cookie code; the email sign-in
+ * (lib/actions/auth.ts), the database and the cookie jar are fakes that follow
+ * the same contracts. What's asserted is what would really have happened — most
+ * importantly the cases where NOTHING may happen: no proof → no email code is
+ * sent or checked; a wrong email code → the number is not linked and the proof
+ * isn't spent; and the number that gets linked is only ever the one in the
+ * signed cookie, never anything the browser sends.
+ */
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { PHONE_PROOF_COOKIE, signPhoneProof } from "@/lib/auth/phone-proof";
+
+const SECRET = "k".repeat(48);
+const PHONE = "9876543210";
+const CUSTOMER = "c1c1c1c1-0000-4000-8000-000000000001";
+const EMAIL = "asha@example.com";
+
+const h = vi.hoisted(() => ({
+  jar: new Map<string, string>(),
+  order: [] as string[],
+  state: {
+    sendResult: { ok: true, message: "Check your inbox" } as { ok: boolean; message?: string },
+    /** What verifyEmailOtp answers — the account whose email code was just verified. */
+    verifyResult: { ok: true, userId: "c1c1c1c1-0000-4000-8000-000000000001", email: "asha@example.com" } as {
+      ok: boolean;
+      message?: string;
+      userId?: string;
+      email?: string;
+    },
+    verifyThrows: false,
+    /** Who the browser's session cookies say is signed in — which must NEVER be used to pick the account. */
+    sessionCustomer: { id: "d9d9d9d9-0000-4000-8000-000000000009", email: "someone-else@example.com" } as null | { id: string; email: string },
+    admins: new Set<string>(),
+    saveThrows: false,
+  },
+  calls: {
+    sendEmailOtp: [] as string[],
+    verifyEmailOtp: [] as Array<{ email: string; code: string }>,
+    saved: [] as Array<{ customerId: string; phone: string }>,
+  },
+}));
+
+vi.mock("next/headers", () => ({
+  cookies: async () => ({
+    get: (name: string) => (h.jar.has(name) ? { name, value: h.jar.get(name)! } : undefined),
+    set: (name: string, value: string) => void h.jar.set(name, value),
+    delete: (name: string) => void h.jar.delete(name),
+  }),
+}));
+
+vi.mock("@/lib/actions/auth", () => ({
+  sendEmailOtp: async (email: string) => {
+    h.order.push("sendEmailOtp");
+    h.calls.sendEmailOtp.push(email);
+    return h.state.sendResult;
+  },
+  verifyEmailOtp: async (input: { email: string; code: string }) => {
+    h.order.push("verifyEmailOtp");
+    if (h.state.verifyThrows) throw new Error(`boom for ${input.email}`);
+    h.calls.verifyEmailOtp.push(input);
+    return h.state.verifyResult;
+  },
+  // If the code ever asks "who is signed in?" it gets a DIFFERENT account — a test below
+  // would then see the number linked to the wrong one.
+  getCurrentCustomer: async () => {
+    h.order.push("getCurrentCustomer");
+    return h.state.sessionCustomer;
+  },
+}));
+
+vi.mock("@/lib/db/queries/phone-login", () => ({
+  isAdminAccount: async (id: string) => h.state.admins.has(id),
+  saveVerifiedPhone: async (customerId: string, phone: string) => {
+    h.order.push("save");
+    if (h.state.saveThrows) throw new Error(`Failed query: insert ... params: ${customerId},${phone}`);
+    h.calls.saved.push({ customerId, phone });
+  },
+}));
+
+import { sendEmailCodeForPhone, verifyEmailAndLinkPhone } from "./phone-email-link";
+
+let errorLog: ReturnType<typeof vi.spyOn>;
+
+/** The browser holds a fresh proof for `phone`. */
+function holdProof(phone = PHONE, secret = SECRET, at = Date.now()) {
+  h.jar.set(PHONE_PROOF_COOKIE, signPhoneProof(secret, phone, at));
+}
+
+beforeEach(() => {
+  vi.stubEnv("PHONE_LOGIN_ENABLED", "true");
+  vi.stubEnv("MSG91_AUTH_KEY", "AUTHKEY");
+  vi.stubEnv("MSG91_OTP_TEMPLATE_ID", "TMPL");
+  vi.stubEnv("PHONE_OTP_SECRET", SECRET);
+  vi.stubEnv("SUPABASE_SERVICE_ROLE_KEY", "service-role");
+  vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "https://x.supabase.co");
+
+  h.jar.clear();
+  h.order = [];
+  h.state.sendResult = { ok: true, message: "Check your inbox" };
+  h.state.verifyResult = { ok: true, userId: CUSTOMER, email: EMAIL };
+  h.state.verifyThrows = false;
+  h.state.admins = new Set();
+  h.state.saveThrows = false;
+  h.calls.sendEmailOtp = [];
+  h.calls.verifyEmailOtp = [];
+  h.calls.saved = [];
+  errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
+});
+
+describe("sendEmailCodeForPhone", () => {
+  it("does nothing at all when the feature is switched off", async () => {
+    vi.stubEnv("PHONE_LOGIN_ENABLED", "");
+    holdProof();
+    expect(await sendEmailCodeForPhone(EMAIL)).toMatchObject({ ok: false, code: "unavailable" });
+    expect(h.calls.sendEmailOtp).toEqual([]);
+  });
+
+  it("without a proven number it sends NO email — so the endpoint can't be used as a free email-code sender", async () => {
+    expect(await sendEmailCodeForPhone(EMAIL)).toMatchObject({ ok: false, code: "proof_expired" });
+    expect(h.calls.sendEmailOtp).toEqual([]);
+  });
+
+  it.each([
+    ["expired", () => holdProof(PHONE, SECRET, Date.now() - 11 * 60_000)],
+    ["signed with another secret", () => holdProof(PHONE, "z".repeat(48))],
+    ["tampered with", () => h.jar.set(PHONE_PROOF_COOKIE, signPhoneProof(SECRET, PHONE).replace(PHONE, "9123456780"))],
+    ["garbage", () => h.jar.set(PHONE_PROOF_COOKIE, "not-a-proof")],
+  ])("a proof that is %s is refused", async (_n, setUp) => {
+    setUp();
+    expect(await sendEmailCodeForPhone(EMAIL)).toMatchObject({ ok: false, code: "proof_expired" });
+    expect(h.calls.sendEmailOtp).toEqual([]);
+  });
+
+  it("with a valid proof it sends the ordinary email sign-in code to the typed address", async () => {
+    holdProof();
+    expect(await sendEmailCodeForPhone("Asha@Example.com")).toMatchObject({ ok: true });
+    expect(h.calls.sendEmailOtp).toEqual(["Asha@Example.com"]); // normalising is sendEmailOtp's job
+  });
+
+  it("does not spend the proof — the person may still need to fix a typo and resend", async () => {
+    holdProof();
+    await sendEmailCodeForPhone(EMAIL);
+    expect(h.jar.has(PHONE_PROOF_COOKIE)).toBe(true);
+  });
+
+  it("passes a refusal from email sign-in (invalid address, rate limit) back to the person", async () => {
+    holdProof();
+    h.state.sendResult = { ok: false, message: "Please enter a valid email" };
+    expect(await sendEmailCodeForPhone("nope")).toMatchObject({ ok: false, message: "Please enter a valid email" });
+  });
+});
+
+describe("verifyEmailAndLinkPhone", () => {
+  it("does nothing at all when the feature is switched off", async () => {
+    vi.stubEnv("PHONE_LOGIN_ENABLED", "");
+    holdProof();
+    expect(await verifyEmailAndLinkPhone({ email: EMAIL, code: "123456" })).toMatchObject({ ok: false, code: "unavailable" });
+    expect(h.calls.verifyEmailOtp).toEqual([]);
+  });
+
+  it("without a proven number the email code is not even checked — nobody gets signed in half-way", async () => {
+    expect(await verifyEmailAndLinkPhone({ email: EMAIL, code: "123456" })).toMatchObject({ ok: false, code: "proof_expired" });
+    expect(h.calls.verifyEmailOtp).toEqual([]);
+    expect(h.calls.saved).toEqual([]);
+  });
+
+  it("an expired proof is refused BEFORE the email code is spent", async () => {
+    holdProof(PHONE, SECRET, Date.now() - 11 * 60_000);
+    expect(await verifyEmailAndLinkPhone({ email: EMAIL, code: "123456" })).toMatchObject({ ok: false, code: "proof_expired" });
+    expect(h.order).not.toContain("verifyEmailOtp");
+  });
+
+  it("a wrong email code links nothing and keeps the proof, so the person can try again", async () => {
+    holdProof();
+    h.state.verifyResult = { ok: false, message: "Invalid or expired code" };
+    const r = await verifyEmailAndLinkPhone({ email: EMAIL, code: "000000" });
+    expect(r).toMatchObject({ ok: false, code: "bad_code", message: "Invalid or expired code" });
+    expect(h.calls.saved).toEqual([]);
+    expect(h.jar.has(PHONE_PROOF_COOKIE)).toBe(true);
+  });
+
+  it("the right email code signs in as that email's account AND links the proven number to it, in that order", async () => {
+    holdProof();
+    const r = await verifyEmailAndLinkPhone({ email: EMAIL, code: "123456" });
+    expect(r).toEqual({ ok: true, linked: true, maskedPhone: "+91 ••••••3210" });
+    expect(h.calls.verifyEmailOtp).toEqual([{ email: EMAIL, code: "123456" }]);
+    expect(h.calls.saved).toEqual([{ customerId: CUSTOMER, phone: PHONE }]);
+    expect(h.order.indexOf("verifyEmailOtp")).toBeLessThan(h.order.indexOf("save"));
+  });
+
+  it("links the account the email code was verified for — NOT whoever the session cookies say is signed in", async () => {
+    holdProof();
+    // The browser still carries an older session for someone else (h.state.sessionCustomer).
+    await verifyEmailAndLinkPhone({ email: EMAIL, code: "123456" });
+    expect(h.calls.saved).toEqual([{ customerId: CUSTOMER, phone: PHONE }]);
+    expect(h.calls.saved[0].customerId).not.toBe(h.state.sessionCustomer!.id);
+    expect(h.order).not.toContain("getCurrentCustomer");
+  });
+
+  it("links the number from the SIGNED COOKIE only — a number smuggled into the request is ignored", async () => {
+    holdProof("9876543210");
+    await verifyEmailAndLinkPhone({ email: EMAIL, code: "123456", phone: "9999999999" } as never);
+    expect(h.calls.saved).toEqual([{ customerId: CUSTOMER, phone: "9876543210" }]);
+  });
+
+  it("the proof is single use: once linked, it can't be spent again", async () => {
+    holdProof();
+    await verifyEmailAndLinkPhone({ email: EMAIL, code: "123456" });
+    expect(h.jar.has(PHONE_PROOF_COOKIE)).toBe(false);
+    h.calls.saved = [];
+    h.calls.verifyEmailOtp = [];
+    expect(await verifyEmailAndLinkPhone({ email: EMAIL, code: "123456" })).toMatchObject({ ok: false, code: "proof_expired" });
+    expect(h.calls.saved).toEqual([]);
+    expect(h.calls.verifyEmailOtp).toEqual([]);
+  });
+
+  it("an ADMIN account signs in by email as usual but is never linked to a number — and the proof is still cleared", async () => {
+    holdProof();
+    h.state.admins = new Set([CUSTOMER]);
+    expect(await verifyEmailAndLinkPhone({ email: EMAIL, code: "123456" })).toEqual({ ok: true, linked: false });
+    expect(h.calls.saved).toEqual([]);
+    expect(h.jar.has(PHONE_PROOF_COOKIE)).toBe(false);
+  });
+
+  it("if the number can't be saved the person is still signed in and told to add it from their profile — and the log has no number", async () => {
+    holdProof();
+    h.state.saveThrows = true;
+    expect(await verifyEmailAndLinkPhone({ email: EMAIL, code: "123456" })).toEqual({ ok: true, linked: false });
+    const logged = JSON.stringify(errorLog.mock.calls);
+    expect(logged).not.toContain(PHONE);
+    expect(logged).not.toContain(CUSTOMER);
+    expect(logged).toContain("phone-email-link");
+  });
+
+  it("no account id came back with the verified code → still signed in, not linked", async () => {
+    holdProof();
+    h.state.verifyResult = { ok: true };
+    expect(await verifyEmailAndLinkPhone({ email: EMAIL, code: "123456" })).toEqual({ ok: true, linked: false });
+    expect(h.calls.saved).toEqual([]);
+  });
+
+  it("an unexpected crash is a generic error — the message never echoes the email it was handling", async () => {
+    holdProof();
+    h.state.verifyThrows = true;
+    const r = await verifyEmailAndLinkPhone({ email: EMAIL, code: "123456" });
+    expect(r).toMatchObject({ ok: false, code: "error" });
+    expect(JSON.stringify(r)).not.toContain(EMAIL);
+    expect(JSON.stringify(errorLog.mock.calls)).not.toContain(EMAIL);
+  });
+});

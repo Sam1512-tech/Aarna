@@ -14,7 +14,7 @@ until every step below is done and `PHONE_LOGIN_ENABLED=true` is set.
 | Content template `Aarna Login OTP 6` | **Active, approved 23 Dec 2026 17:36 IST** (applied 16:00 the same day, no remarks) — **Template ID `1777179802184463900`**, reference `11-2FJEBMXZZS6FZ`. The first five attempts were rejected, see step 1.5 |
 | MSG91 (workspace `aarna9`): account verified, sender ID `AARNLB` mapped to the entity, OTP template `Aarna_Login_OTP` (**MSG91 template ID `6b2bbe9fd6c55aa37908f584`**, "Approved by MSG91"), Authkey `aarnawebsite` created (rule User, IP Security off) | **Done 23 Dec 2026** — see step 2. No SMS has been sent yet |
 | `customer_verified_phones` table | **Done 23 Dec 2026** — created on the live database (0 rows, primary key + customer foreign key + unique phone, row-level security on with no policies). Both tables the feature needs now exist; see step 4 |
-| Vercel env vars | **partly done** — `MSG91_OTP_TEMPLATE_ID` set (Production, 23 Dec); `SUPABASE_SERVICE_ROLE_KEY` already present (since 28 Jul). **Still to add:** `MSG91_AUTH_KEY` (copy icon next to the key in MSG91 → Settings → Authkey) and `PHONE_OTP_SECRET`; both are secrets pasted by the account holder. Step 3 has the detail |
+| Vercel env vars | **Done 23 Dec 2026** (Production) — `MSG91_OTP_TEMPLATE_ID` (Config), `MSG91_AUTH_KEY` and `PHONE_OTP_SECRET` (both Secret, pasted by the account holder); `SUPABASE_SERVICE_ROLE_KEY` was already there (since 28 Jul). Vercel hides secret values, so only that the rows exist was checked. `PHONE_LOGIN_ENABLED` is deliberately **not** set. Step 3 has the detail |
 | Merge of the code (#349, then #350), test on production, flag on | not started |
 
 The wording of the DLT template **cannot be edited once approved** — a different
@@ -23,62 +23,72 @@ approved text and is final; the MSG91 copy of it (step 2.3) has to match it exac
 
 ## What it does (and deliberately doesn't)
 
-- A customer taps **"Or sign in with your mobile number"** on `/login`, enters their
-  10-digit number, gets a 6-digit SMS, types it in, and is signed in as **their
-  existing account** — same orders, addresses, wishlist and cart as signing in with
-  email or Google.
-- It works for a number that is the phone on a **paid order** the customer placed
-  (paid, partly refunded or refunded; a cash-on-delivery order counts once it has
-  been delivered and paid). Deliberately **not** the profile phone or saved
-  addresses: a signed-in customer types those in with nothing checking them, so
-  anyone with a free account could attach a stranger's number and make us text
-  it. A paid order costs real money, which is what keeps SMS spend and misuse
-  bounded. On the live data this covers 214 of the 215 paying customers (the
-  other has a UAE number — only Indian mobiles are accepted). Customers who
-  registered but never completed an order use email or Google, as before.
-- Stored numbers are only trusted when they look like a real Indian mobile (10
-  digits starting 6–9, optionally with a leading `0` / `91` / `+91`), so a
-  foreign number, junk text or a typo with an extra digit can never match by
-  accident of its last 10 digits.
-- It **never creates a new account.** Every order, invoice, return and refund email
-  in this shop needs a customer email, so a phone-only account would break them.
-- **A brand-new visitor** (no order yet) gets mobile sign-in in two steps: sign up
-  with email (or Google) as usual — which verifies their email — and then, signed in,
-  open **Your profile → Mobile sign-in → Add mobile number**, type the number and the
-  6-digit SMS code. That proves they hold the number, and from then on it signs them
-  in as that same account. (The card only appears when mobile sign-in is switched
-  on, and never for admin accounts.) The number is stored in its own table,
-  `customer_verified_phones` — one number per account, and a number belongs to
-  only one account.
-- **A verified number wins** over order history, and **the latest proof wins over an
-  earlier claim**: if a second account types the SMS code for a number another
-  account had verified, the number moves to the second one (the first just loses
-  mobile sign-in and keeps email / Google). Reason: operators recycle numbers, and
-  "first claim wins for ever" would let a number's new holder sign in as its
-  previous owner. A family that shared one number stops being "ambiguous" the moment
-  one of them verifies it.
-- **No SMS is sent** (so no credits are spent) when the number:
-  - matches no customer — they're told to use email or Google;
-  - matches **two or more** customers (a shared family number — about 6 numbers /
-    12 customers today) — never guesses, tells them to use email or Google;
-  - belongs to an **admin** account (admins keep email / Google — a SIM swap must
-    not become admin access);
-  - belongs to an account whose email was never confirmed, or that is banned.
-    (These last two get exactly the same "couldn't find an account" reply as an
-    unknown number, so the form can't be used to find out who is an admin.)
-- A **site-wide ceiling of 300 login SMS a day** stops sending and emails the
-  admins once — real use is a handful a day, so hitting it means something is
-  wrong. Customers just use email / Google meanwhile. It resets at midnight UTC
-  (5:30 AM IST).
-- **"Add mobile number" is the one place a signed-in customer can make us text a
-  number they typed**, so it has extra brakes: only a signed-in, email-confirmed,
-  non-admin account; **5 codes a day per account**; its **own site-wide budget of
-  100 SMS a day** (separate from the 300 above, so abuse of one can never lock
-  customers out of the other); the per-number (5 per 15 min, 10 per day) and per-IP
-  caps are *shared* with sign-in. Worst case, one determined person with many free
-  accounts could cost about ₹20 a day before the 100 ceiling stops it, and could
-  text one stranger at most 10 codes a day. The code is bound to the account that
-  asked for it, and a sign-in code can't be typed into "add number" or vice versa.
+**Phone first.** A customer taps **"Or sign in with your mobile number"** on `/login`,
+enters their 10-digit number and types the 6-digit SMS. What happens next depends on
+whether that number is **linked** to an account (someone has verified it before):
+
+- **Linked** → they are signed in as that account — same orders, addresses, wishlist
+  and cart as email or Google. Two steps, every time.
+- **Not linked yet — the first time a number is used —** the SMS code has proved they
+  hold the SIM, but the number belongs to nobody yet. The next screen says "Your
+  number is verified. **Add your email** — we'll send a code to confirm it", and mails
+  a 6-digit code to it. Typing the right code signs them in as the account that email
+  belongs to **and links the number to it, in the same step**:
+  - an **existing customer** types the email they ordered with → their past orders,
+    addresses and wishlist are right there;
+  - a **new visitor** types any email → a new account with a *verified* email (exactly
+    what email sign-in already creates).
+
+  From then on it is just the number and the SMS. They do this once.
+- **Both proofs are needed**, which is the whole point: the SMS proves the SIM, the
+  email code proves the inbox. A number is **never** matched to an account because it
+  appears on an order, a profile or an address — those are typed in with nothing
+  checking them, so a gift recipient, a relative, or the new holder of a recycled
+  number would otherwise be able to sign in as the buyer. (An earlier version of this
+  feature did match on a paid order's phone; it was dropped on 23 Dec 2026 for that
+  reason, in favour of the email step.)
+- It **never creates an account from a number alone.** Every order, invoice, return
+  and refund email in this shop needs a customer email, so a phone-only account would
+  break them. The email step is what guarantees one.
+- How the two halves connect: after the right SMS code for an unlinked number we set a
+  short-lived (10 minutes), signed, HttpOnly cookie that holds **only that number**
+  (`aarna_phone_proof`, keyed by `PHONE_OTP_SECRET`). The email step reads the number
+  from that cookie — never from anything the browser sends — and links it in the same
+  server action that checks the email code, to the account that code signed in. So a
+  proof can't be attached to a different account, can't be replayed (it is cleared on
+  use), and can't be forged or extended.
+- Numbers are stored in their own table, `customer_verified_phones` — **one number per
+  account, and a number belongs to one account.** **The latest proof wins**: if a
+  second account verifies a number another account had verified, it moves to the
+  second one (the first just loses mobile sign-in and keeps email / Google). Reason:
+  operators recycle numbers, and "first claim wins for ever" would let a number's new
+  holder sign in as its previous owner.
+- Only real Indian mobiles are accepted (10 digits starting 6–9, optionally typed with
+  a leading `0` / `91` / `+91`).
+- **Admin accounts keep email / Google.** An admin who goes through the email step
+  still signs in by email as usual, but the number is **not** linked; and a linked
+  number whose account is an admin, banned, or has an unconfirmed email never signs
+  anyone in (it gets "we can't sign you in with this number" — a SIM swap must not
+  become admin access).
+- **A code is texted to any valid Indian mobile** (a first-time visitor has no account
+  to look up), and the reply is the same whether or not the number is known, so the
+  form can't be used to find out which numbers have accounts. That makes SMS spend the
+  thing to bound, so there are four brakes on sending: **5 per 15 min and 10 per day
+  per number**, **15 per 15 min and 40 per day per IP**, and a **site-wide ceiling of
+  1,000 login SMS a day** that stops sending and emails the admins once (real use is a
+  few dozen a day, so hitting it means something is wrong; customers just use email /
+  Google meanwhile; it resets at midnight UTC, 5:30 AM IST). At roughly ₹0.20 an SMS
+  the worst case is about ₹200 a day, and the real hard stop is the MSG91 balance.
+- **"Add mobile number" under Your profile still exists**, for someone already signed
+  in (by email or Google) who wants to add or change their number without going through
+  the email step — the account's email is already verified, so the SMS code is what
+  proves the number. Its card only appears when mobile sign-in is switched on, and never
+  for admin accounts. Extra brakes: only a signed-in, email-confirmed, non-admin
+  account; **5 codes a day per account**; its **own site-wide budget of 100 SMS a day**
+  (separate from the 1,000 above, so abuse of one can never lock customers out of the
+  other); and the per-number and per-IP caps above are *shared* with sign-in. The code is
+  bound to the account that asked for it, and a sign-in code can't be typed into "add
+  number" or vice versa.
 
 ## One-time setup (Sam does this on Arpitha's behalf)
 
@@ -274,17 +284,17 @@ fees change — if something here disagrees with the portal, trust the portal.
 
 | Variable | Value | State (23 Dec 2026) |
 |---|---|---|
-| `MSG91_AUTH_KEY` | the Authkey `aarnawebsite` from step 2.4 (copy icon in MSG91 → Settings → Authkey). **Secret** — paste it straight into Vercel as a *Secret* variable; never into the repo or chat | **to do** |
+| `MSG91_AUTH_KEY` | the Authkey `aarnawebsite` from step 2.4 (copy icon in MSG91 → Settings → Authkey). **Secret** — paste it straight into Vercel as a *Secret* variable; never into the repo or chat | **set** — Production, 23 Dec 2026, saved as a *Secret* variable (pasted by Sam) |
 | `MSG91_OTP_TEMPLATE_ID` | `6b2bbe9fd6c55aa37908f584` (from step 2.3; MSG91's own ID, not the DLT one) | **set** — Production, saved as a readable *Config* variable (it isn't a secret) |
-| `PHONE_OTP_SECRET` | any new random string, ≥ 32 chars — `openssl rand -hex 32`. Don't reuse another secret. A *Secret* variable | **to do** |
+| `PHONE_OTP_SECRET` | any new random string, ≥ 32 chars — `openssl rand -hex 32`. Don't reuse another secret. A *Secret* variable | **set** — Production, 23 Dec 2026 (generated with `openssl rand -hex 32` straight to the clipboard and pasted by Sam, so it was never displayed or stored anywhere else) |
 | `SUPABASE_SERVICE_ROLE_KEY` | Supabase → Project Settings → API → `service_role` (**secret** — also in `.env.local`) | **already there** — present in Vercel Production since 28 Jul |
 | `PHONE_LOGIN_ENABLED` | leave **unset** until the test in step 5 passes, then set to `true` | unset (correct for now) |
 
 Paste values one at a time (bulk paste corrupts them — see CLAUDE.md). A stray
 space/newline is trimmed, and an empty value counts as unset. **A Vercel variable only
-takes effect on a new deployment**, so redeploy after the last one is added (the
-variables set so far need none yet: the code that reads them isn't deployed and the
-flag is off). Vercel asks for the authenticator code to *reveal* a saved value, so a
+takes effect on a new deployment**, so redeploy after the last one is added (all of
+them are in now; no redeploy is needed until the code is merged, and `PHONE_LOGIN_ENABLED`
+is the last one to set). Vercel asks for the authenticator code to *reveal* a saved value, so a
 Config variable can be checked later only with that code.
 
 ### 4. Database tables (additive; run BEFORE turning the feature on)
@@ -307,19 +317,22 @@ up after 3 seconds if `customers` is locked rather than ever blocking live traff
 1. Deploy with `PHONE_LOGIN_ENABLED` still **unset**. Confirm `/login` looks exactly as
    before and `/login/phone` shows the site's "page not found" page (no sign-in form).
 2. Set `PHONE_LOGIN_ENABLED=true`, redeploy.
-3. On `/login` you should now see "Or sign in with your mobile number". Use **your own
-   number**, which must be on one of your own past orders (an account that is *not*
-   an admin account — admins are refused by design).
-4. You should get the SMS within seconds and land signed in on `/account`, with your
-   order history. If no SMS arrives, see Troubleshooting.
-5. Try a number that isn't a customer's: you must see the "couldn't find an account"
-   message and **no SMS must arrive**.
-6. Test the new-visitor path: with a brand-new email account (or a second test
-   account), open **Your profile**, see the "Mobile sign-in" card, **Add mobile
-   number**, type a number you hold, enter the SMS code, and see "Done". Sign out,
-   then sign in at `/login/phone` with that number — you must land in the same
-   account. Then **Remove** the number and confirm `/login/phone` no longer
-   recognises it (unless it is on a paid order).
+3. On `/login` you should now see "Or sign in with your mobile number".
+4. **First time, existing customer:** use **your own number** and sign in at
+   `/login/phone`. You get the SMS within seconds; after the code you land on "Add your
+   email". Type the email of an account that is **not** an admin account (admins are
+   signed in by email but never linked, by design) and that has past orders, then the
+   email code. You must land signed in on `/account` with that account's order history.
+   If no SMS arrives, see Troubleshooting.
+5. **Second time:** sign out, sign in again at `/login/phone` with the same number. The
+   SMS code alone must sign you straight in — no email screen.
+6. **A wrong email code** must leave you on that screen and must **not** link the number:
+   sign out and use the number again, and you are asked for an email again.
+7. **New visitor:** with a number you hold that isn't linked to anything, go through
+   the same screens with a brand-new email address. You must end up in a new, empty
+   account. (Delete that test account afterwards in Supabase.)
+8. **Remove** the number under Your profile → Mobile sign-in, then try `/login/phone`
+   again: the number is no longer recognised and the email step comes back.
 
 To switch it off at any time: unset `PHONE_LOGIN_ENABLED` and redeploy. The button and
 page disappear; nothing else is affected.
@@ -329,32 +342,41 @@ page disappear; nothing else is affected.
 - 6 random digits, stored only as a keyed hash (`HMAC-SHA256` with `PHONE_OTP_SECRET`),
   valid 10 minutes, **5 wrong guesses kills the code**, single use, and a newer code
   retires older ones.
-- Rate limits on sending (per number, per number per day, per IP) and on guessing
-  (per number, per IP); an admin alert email fires the first time a limit is breached.
+- Rate limits on sending (per number, per number per day, per IP, per IP per day, and a
+  site-wide daily ceiling) and on guessing (per number, per IP); an admin alert email
+  fires the first time a limit is breached.
 - MSG91 is only the courier. We never use its "verify" endpoint. MSG91 reports errors
   as HTTP 200 with `type: "error"`, so only an explicit `type: "success"` counts as sent.
-- Who a number belongs to is re-checked when the code is redeemed, and the session
-  that results is checked to be for that exact customer, or it is signed straight back out.
+- Who a number belongs to is looked up only **after** the right code is typed (never
+  before sending), is based only on numbers someone verified, and is re-checked at that
+  moment; the session that results is checked to be for that exact customer, or it is
+  signed straight back out.
+- The proof that links a first-time number is a signed HttpOnly cookie holding only the
+  number, valid 10 minutes, cleared when used, and it is spent in the same server action
+  that verifies the email code — it can't be applied to a different account later.
 
 ## Known limits (decisions, not bugs)
 
-- **A number is a key to the account, and the number isn't verified at checkout.**
-  If a customer once gave a friend's or relative's number as the delivery phone, or
-  the carrier later re-issues an old number to someone new (typically after ~90 days
-  of inactivity), whoever holds that number can sign in as that customer — and see
-  their orders and addresses. That is the nature of "link by number". The obvious
-  mitigation, not built yet: email the account's address on every mobile sign-in
-  ("you just signed in with your mobile number — wasn't you?").
+- **A number is a key to the account once it is linked.** If the carrier later
+  re-issues a linked number to someone new (typically after ~90 days of inactivity), its
+  new holder can sign in as the previous owner by SMS alone — that is the nature of SMS
+  login. The obvious mitigation, not built yet: email the account's address on every
+  mobile sign-in ("you just signed in with your mobile number — wasn't you?"). Because
+  the latest proof wins, the previous owner can take the number back the same way.
+- **Anyone can make us text any Indian number** (the first-time path has no account to
+  check against). It is bounded (per number 5 per 15 min / 10 per day, per IP 40 per
+  day, 1,000 a day site-wide) but not zero; the only real fix is a CAPTCHA, which waits
+  on a Cloudflare / Turnstile account (see CLAUDE.md, "Risks to Watch"). The email step
+  can likewise make us mail a sign-in code to any address that has typed — the same as
+  ordinary email sign-in, with the same rate limits.
 - Anyone who knows a customer's number can use up that number's attempts, so the
   real owner sees "too many attempts" for up to 15 minutes. Email and Google
   sign-in are unaffected.
-- A number shared by two customers can't be used (it never guesses which) — unless
-  one of them verifies it under Your profile, after which it is theirs.
-- **"Add mobile number" lets a signed-in customer make us text a number they
-  typed** — the same code a sign-in sends, to someone who didn't ask. It is bounded
-  (5 a day per account, 10 a day to any one number, 100 a day site-wide) but not
-  zero; the only real fix is a CAPTCHA, which waits on a Cloudflare / Turnstile
-  account (see CLAUDE.md, "Risks to Watch").
+- An existing customer is asked for their email **once**, on the first mobile sign-in.
+  That is deliberate (it is the proof that they own the account), but it is a step they
+  didn't have before.
+- On `/login` the mobile option is a small text link under the email form. Making it
+  the primary option is a design decision for the frontend (Vismaya), not done here.
 - Each account holds **one** verified number; changing it replaces the old one.
 - **Adding or removing a number sends no email to the account's address**, and doesn't
   ask the person to re-confirm with their password or an email code. Someone with a
@@ -379,6 +401,8 @@ page disappear; nothing else is affected.
 | "We couldn't send the code right now" | MSG91 refused it — check the Vercel logs for `[phone-login] SMS send failed` (the reason MSG91 gave is logged, never the code). Usual causes: wrong `MSG91_OTP_TEMPLATE_ID`, template not mapped to the DLT template, no credit, sender header not linked, or the Authkey's rule (`User`) not being allowed to send — see the fallback at the end of step 2.4. |
 | Customer says the SMS never arrived | MSG91 accepted it but the carrier dropped it — almost always a DLT template/wording mismatch. MSG91 dashboard → *OTP logs* shows delivery status. |
 | Customer says phone sign-in "stopped working" for a number that used to | Someone else verified that number under their own profile since (it moves to the latest proof). They can sign in with email / Google, or verify the number again under Your profile. |
-| "linked to more than one account" | The number is on two different customers (shared family number). By design it won't pick one — use email or Google. |
-| "This account can't sign in with a mobile number" | Admin account, unconfirmed email, or banned. |
-| Customers says "no account found" but they have ordered | The number they typed differs from the one on the order (or the order was never paid). They can sign in by email/Google; the order phone is what's matched. |
+| "We can't sign you in with this number" | The account this number is linked to is an admin account, has an unconfirmed email, or is banned. |
+| Customer is asked for their email on **every** sign-in | The number isn't being saved. Check the Vercel logs for `[phone-email-link] could not save the verified number`, and that the `customer_verified_phones` table exists (step 4). They end up signed in either way. An admin email is never linked, by design. |
+| "That took a little too long, so we need to check your number again" | The 10-minute "number verified" step lapsed before the email code was entered. They start again from the number. |
+| Customer says they never got the email code | The email step uses the ordinary email sign-in code: check Resend and the Supabase Send-Email hook, exactly as for email login. |
+| Customer says it asked for their email but they have ordered before | They typed an email that isn't the one on their account, so a new account was made. They sign in by email with the original address and add the number under Your profile → Mobile sign-in; the latest proof wins, so it moves to that account by itself (the stray new account can be left alone). |

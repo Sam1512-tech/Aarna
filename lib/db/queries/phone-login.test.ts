@@ -1,8 +1,8 @@
 /**
  * Unit tests for the parts of lib/db/queries/phone-login.ts that are decisions
- * rather than SQL: which lookup wins, what happens if the verified-numbers table
- * doesn't exist yet, and the order of the statements that move a number. The SQL
- * itself was run against a real database by hand (a session-local temp table).
+ * rather than SQL: a number belongs ONLY to whoever verified it (never to an
+ * order's phone), and the order of the statements that move a number. The SQL
+ * itself is run against a real database by hand, not by a committed test.
  */
 import { PgDialect } from "drizzle-orm/pg-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -36,7 +36,7 @@ vi.mock("@/lib/db", () => ({
   },
 }));
 
-import { findCustomerIdsByPhone, saveVerifiedPhone } from "./phone-login";
+import { findCustomerIdByPhone, saveVerifiedPhone } from "./phone-login";
 
 const dialect = new PgDialect();
 h.renderSql = (q) => dialect.sqlToQuery(q as Parameters<PgDialect["sqlToQuery"]>[0]).sql;
@@ -51,38 +51,31 @@ beforeEach(() => {
   h.inTransaction = 0;
 });
 
-describe("findCustomerIdsByPhone", () => {
-  it("a verified owner wins outright — order history isn't even consulted", async () => {
+describe("findCustomerIdByPhone", () => {
+  it("returns the customer who verified the number", async () => {
     h.script = [[{ id: V }]];
-    expect(await findCustomerIdsByPhone("9876543210")).toEqual([V]);
+    expect(await findCustomerIdByPhone("9876543210")).toBe(V);
     expect(h.executed).toHaveLength(1);
     expect(h.executed[0]).toContain("customer_verified_phones");
   });
 
-  it("no verified owner → falls back to paid-order history", async () => {
-    h.script = [[], [{ id: A }]];
-    expect(await findCustomerIdsByPhone("9876543210")).toEqual([A]);
-    expect(h.executed).toHaveLength(2);
-    expect(h.executed[1]).toContain("FROM orders");
-  });
-
-  it("if the verified-numbers table doesn't exist yet, order-number sign-in still works", async () => {
-    const missing = Object.assign(new Error("Failed query: ..."), { cause: { code: "42P01" } });
-    h.script = [missing, [{ id: A }]];
-    expect(await findCustomerIdsByPhone("9876543210")).toEqual([A]);
-  });
-
-  it("…also when the driver error carries the code directly", async () => {
-    const missing = Object.assign(new Error("relation does not exist"), { code: "42P01" });
-    h.script = [missing, [{ id: A }]];
-    expect(await findCustomerIdsByPhone("9876543210")).toEqual([A]);
-  });
-
-  it("any OTHER database error is a real outage and surfaces — it is not silently read as 'no verified number'", async () => {
-    const outage = Object.assign(new Error("terminating connection"), { cause: { code: "57P01" } });
-    h.script = [outage, [{ id: A }]];
-    await expect(findCustomerIdsByPhone("9876543210")).rejects.toBe(outage);
+  it("nobody has verified it → null, and the order history is never consulted (an order's phone proves nothing)", async () => {
+    h.script = [[], [{ id: A }]]; // a second result is on offer — it must not be read
+    expect(await findCustomerIdByPhone("9876543210")).toBeNull();
     expect(h.executed).toHaveLength(1);
+    expect(h.executed[0]).not.toMatch(/orders/i);
+  });
+
+  it("a database error surfaces — it is never read as 'nobody owns this number'", async () => {
+    const outage = Object.assign(new Error("terminating connection"), { cause: { code: "57P01" } });
+    h.script = [outage];
+    await expect(findCustomerIdByPhone("9876543210")).rejects.toBe(outage);
+  });
+
+  it("even a missing table surfaces (it is created before this code deploys; hiding it would hide a broken deploy)", async () => {
+    const missing = Object.assign(new Error("relation does not exist"), { cause: { code: "42P01" } });
+    h.script = [missing];
+    await expect(findCustomerIdByPhone("9876543210")).rejects.toBe(missing);
   });
 });
 

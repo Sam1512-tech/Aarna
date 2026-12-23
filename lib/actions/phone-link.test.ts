@@ -66,6 +66,7 @@ vi.mock("@/lib/security/rate-limit", () => ({
     phoneOtpSendByPhone: "sendByPhone",
     phoneOtpSendByPhoneDaily: "sendByPhoneDaily",
     phoneOtpSendByIp: "sendByIp",
+    phoneOtpSendByIpDaily: "sendByIpDaily",
     phoneOtpSendGlobalDaily: "sendGlobalDaily",
     phoneOtpVerifyByPhone: "verifyByPhone",
     phoneOtpVerifyByIp: "verifyByIp",
@@ -249,6 +250,7 @@ describe("sendPhoneLinkOtp", () => {
         `phone-otp:phone:${PHONE}`,
         `phone-otp-day:phone:${PHONE}`,
         "phone-otp:ip:203.0.113.9",
+        "phone-otp-day:ip:203.0.113.9",
         "phone-link-global:day",
       ]),
     );
@@ -265,6 +267,7 @@ describe("sendPhoneLinkOtp", () => {
       "phone-otp:phone:",
       "phone-otp-day:phone:",
       "phone-otp:ip:",
+      "phone-otp-day:ip:",
       "phone-link-global:day",
     ]) {
       h.state.rateDeny = [denied];

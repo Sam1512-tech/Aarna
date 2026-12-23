@@ -10,10 +10,12 @@
  * which SMS went out, which session was minted, and — most of all — the cases
  * where NOTHING must happen.
  *
- * It guards the rules in the header of lib/actions/phone-auth.ts: no SMS and no
- * session for a number that isn't exactly one eligible customer; a code that
+ * It guards the rules in the header of lib/actions/phone-auth.ts: a number that
+ * nobody has verified is NEVER mapped to an account (it gets a signed
+ * "number proven" cookie and is sent on to the email step instead); a code that
  * can't be guessed, reused or replayed; and a session only ever for the
- * customer the number belongs to.
+ * customer who verified the number — never for an admin, banned or unconfirmed
+ * account.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -33,8 +35,8 @@ const h = vi.hoisted(() => {
     expired: boolean;
   }
   const state = {
-    /** phone → customer ids that "own" it (what findCustomerIdsByPhone returns). */
-    owners: {} as Record<string, string[]>,
+    /** phone → the customer who verified it (what findCustomerIdByPhone returns). */
+    owners: {} as Record<string, string>,
     admins: new Set<string>(),
     /** What the Supabase admin API returns for getUserById. */
     authUser: null as null | Record<string, unknown>,
@@ -46,7 +48,7 @@ const h = vi.hoisted(() => {
     secondsSinceLast: null as number | null,
     /** Rate-limit keys starting with any of these are refused (each limiter is switched off independently). */
     rateDeny: [] as string[],
-    /** Makes the number lookup blow up, like a database outage would. */
+    /** Makes the "who owns this number" lookup blow up, like a database outage would. */
     lookupError: null as null | Error,
     smsShouldFail: false,
     /** Simulates a concurrent request redeeming the code between the guess check and the consume. */
@@ -63,7 +65,11 @@ const h = vi.hoisted(() => {
       verifyOtp: [] as unknown[],
       signOut: 0,
       mergeCart: 0,
+      /** Every cookie the actions set, in order. */
+      cookieSets: [] as Array<{ name: string; value: string; options: Record<string, unknown> }>,
     },
+    /** The browser's cookie jar, as the server actions see it. */
+    jar: new Map<string, string>(),
     mergeCart: vi.fn(),
   };
 });
@@ -75,11 +81,25 @@ vi.mock("@/lib/actions/cart", () => ({
   },
 }));
 
+vi.mock("next/headers", () => ({
+  cookies: async () => ({
+    get: (name: string) => (h.jar.has(name) ? { name, value: h.jar.get(name)! } : undefined),
+    set: (name: string, value: string, options: Record<string, unknown>) => {
+      h.calls.cookieSets.push({ name, value, options });
+      h.jar.set(name, value);
+    },
+    delete: (name: string) => {
+      h.jar.delete(name);
+    },
+  }),
+}));
+
 vi.mock("@/lib/security/rate-limit", () => ({
   RATE_LIMITS: {
     phoneOtpSendByPhone: "sendByPhone",
     phoneOtpSendByPhoneDaily: "sendByPhoneDaily",
     phoneOtpSendByIp: "sendByIp",
+    phoneOtpSendByIpDaily: "sendByIpDaily",
     phoneOtpSendGlobalDaily: "sendGlobalDaily",
     phoneOtpVerifyByPhone: "verifyByPhone",
     phoneOtpVerifyByIp: "verifyByIp",
@@ -101,10 +121,10 @@ vi.mock("@/lib/msg91", () => ({
 }));
 
 vi.mock("@/lib/db/queries/phone-login", () => ({
-  findCustomerIdsByPhone: async (phone: string) => {
+  findCustomerIdByPhone: async (phone: string) => {
     h.calls.order.push("lookup");
     if (h.state.lookupError) throw h.state.lookupError;
-    return h.state.owners[phone] ?? [];
+    return h.state.owners[phone] ?? null;
   },
   isAdminAccount: async (id: string) => h.state.admins.has(id),
   issueLoginCode: async (i: { id: string; phone: string; codeHash: string; cooldownSeconds: number }) => {
@@ -169,6 +189,7 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 
 import { sendPhoneLoginOtp, verifyPhoneLoginOtp } from "./phone-auth";
+import { PHONE_PROOF_COOKIE, readPhoneProof } from "@/lib/auth/phone-proof";
 
 let errorLog: ReturnType<typeof vi.spyOn>;
 
@@ -184,7 +205,7 @@ beforeEach(() => {
   vi.stubEnv("SUPABASE_SERVICE_ROLE_KEY", "service-role");
   vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "https://x.supabase.co");
 
-  h.state.owners = { [PHONE]: [CUSTOMER] };
+  h.state.owners = { [PHONE]: CUSTOMER };
   h.state.admins = new Set();
   h.state.authUser = confirmedUser();
   h.state.authLookupError = null;
@@ -211,6 +232,8 @@ beforeEach(() => {
   h.calls.verifyOtp = [];
   h.calls.signOut = 0;
   h.calls.mergeCart = 0;
+  h.calls.cookieSets = [];
+  h.jar.clear();
   h.mergeCart.mockReset();
   errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
 });
@@ -247,20 +270,23 @@ describe("sendPhoneLoginOtp", () => {
     ["per number", `phone-otp:phone:`],
     ["per number per day", `phone-otp-day:phone:`],
     ["per IP", `phone-otp:ip:`],
-  ])("refuses when the limit %s is hit — before any lookup or SMS (each limiter on its own)", async (_name, deny) => {
+    ["per IP per day", `phone-otp-day:ip:`],
+  ])("refuses when the limit %s is hit — before any SMS or code (each limiter on its own)", async (_name, deny) => {
     h.state.rateDeny = [deny];
     const r = await sendPhoneLoginOtp(PHONE);
     expect(r).toMatchObject({ ok: false, code: "rate_limited" });
-    expect(h.calls.order).not.toContain("lookup");
+    expect(h.calls.order).not.toContain("issue");
     expect(h.calls.sms).toEqual([]);
+    expect(h.state.codes).toEqual([]);
   });
 
-  it("counts every send against all three limits, keyed by number, number-per-day and IP", async () => {
+  it("counts every send against all four limits, keyed by number, number-per-day, IP and IP-per-day", async () => {
     await sendPhoneLoginOtp(PHONE);
-    expect(h.calls.rateKeys.slice(0, 3)).toEqual([
+    expect(h.calls.rateKeys.slice(0, 4)).toEqual([
       `phone-otp:phone:${PHONE}`,
       `phone-otp-day:phone:${PHONE}`,
       "phone-otp:ip:203.0.113.9",
+      "phone-otp-day:ip:203.0.113.9",
     ]);
   });
 
@@ -272,68 +298,40 @@ describe("sendPhoneLoginOtp", () => {
     expect(h.calls.order).not.toContain("issue");
   });
 
-  it("the site-wide budget is only spent on a real send — made-up numbers can't use it up", async () => {
-    h.state.owners = {};
+  it("the site-wide budget is only spent on a real send attempt — a malformed number or a per-number refusal can't use it up", async () => {
+    await sendPhoneLoginOtp("12345");
+    expect(h.calls.rateKeys).not.toContain("phone-otp-global:day");
+
+    h.state.rateDeny = ["phone-otp:phone:"];
     await sendPhoneLoginOtp(PHONE);
     expect(h.calls.rateKeys).not.toContain("phone-otp-global:day");
-    h.state.owners = { [PHONE]: [OTHER, CUSTOMER] }; // ambiguous: also no SMS
-    await sendPhoneLoginOtp(PHONE);
-    expect(h.calls.rateKeys).not.toContain("phone-otp-global:day");
-    h.state.owners = { [PHONE]: [CUSTOMER] };
+
+    h.state.rateDeny = [];
     await sendPhoneLoginOtp(PHONE);
     expect(h.calls.rateKeys).toContain("phone-otp-global:day");
   });
 
-  it("counts a 'no account' attempt against the limits too (so the lookup can't be used to probe numbers)", async () => {
-    h.state.owners = {};
+  it("never looks up who owns the number before texting — so it can't be used to probe which numbers have accounts", async () => {
     await sendPhoneLoginOtp(PHONE);
-    expect(h.calls.rateKeys.length).toBe(3);
-    expect(h.calls.order.indexOf("rate")).toBeLessThan(h.calls.order.indexOf("lookup"));
+    expect(h.calls.order).not.toContain("lookup");
+    expect(h.state.lookupError).toBeNull();
+    // A lookup outage therefore can't even affect sending.
+    h.state.lookupError = new Error("db down");
+    h.state.secondsSinceLast = null;
+    expect((await sendPhoneLoginOtp("9123456780")).ok).toBe(true);
   });
 
-  it("sends NO SMS to a number that matches no customer", async () => {
-    h.state.owners = {};
-    expect(await sendPhoneLoginOtp(PHONE)).toMatchObject({ ok: false, code: "no_account" });
-    expect(h.calls.sms).toEqual([]);
-    expect(h.state.codes).toEqual([]);
-  });
-
-  it("sends NO SMS to a number shared by two customers — it never guesses which", async () => {
-    h.state.owners = { [PHONE]: [CUSTOMER, OTHER] };
-    expect(await sendPhoneLoginOtp(PHONE)).toMatchObject({ ok: false, code: "ambiguous" });
-    expect(h.calls.sms).toEqual([]);
-    expect(h.state.codes).toEqual([]);
-  });
-
-  it("sends NO SMS for an admin account — and answers exactly like 'no account' so it can't be probed", async () => {
-    h.state.admins = new Set([CUSTOMER]);
-    expect(await sendPhoneLoginOtp(PHONE)).toMatchObject({ ok: false, code: "no_account" });
-    expect(h.calls.sms).toEqual([]);
-  });
-
-  it("sends NO SMS when the account's email was never confirmed", async () => {
-    h.state.authUser = confirmedUser({ email_confirmed_at: null });
-    expect(await sendPhoneLoginOtp(PHONE)).toMatchObject({ ok: false, code: "no_account" });
-    expect(h.calls.sms).toEqual([]);
-  });
-
-  it("sends NO SMS to a banned account (but a ban that has lapsed is fine)", async () => {
-    h.state.authUser = confirmedUser({ banned_until: new Date(Date.now() + 3600_000).toISOString() });
-    expect(await sendPhoneLoginOtp(PHONE)).toMatchObject({ ok: false, code: "no_account" });
-    expect(h.calls.sms).toEqual([]);
-
-    h.state.authUser = confirmedUser({ banned_until: new Date(Date.now() - 3600_000).toISOString() });
-    expect((await sendPhoneLoginOtp(PHONE)).ok).toBe(true);
-  });
-
-  it("sends NO SMS when the customer has no auth account (404), and reports a real lookup outage as an error — not as 'not allowed'", async () => {
-    h.state.authUser = null;
-    h.state.authLookupError = { status: 404, message: "User not found" };
-    expect(await sendPhoneLoginOtp(PHONE)).toMatchObject({ ok: false, code: "no_account" });
-
-    h.state.authLookupError = { status: 500, message: "upstream down" };
-    expect(await sendPhoneLoginOtp(PHONE)).toMatchObject({ ok: false, code: "error" });
-    expect(h.calls.sms).toEqual([]);
+  it("texts a number nobody has linked (a first-time visitor) — and the reply is IDENTICAL to a linked number's", async () => {
+    h.state.owners = { [PHONE]: CUSTOMER }; // PHONE is linked, NEW_PHONE is not
+    const NEW_PHONE = "9123456780";
+    const known = await sendPhoneLoginOtp(PHONE);
+    const unknown = await sendPhoneLoginOtp(NEW_PHONE);
+    expect(known.ok).toBe(true);
+    expect(unknown.ok).toBe(true);
+    expect(h.calls.sms.map((m) => m.mobile)).toEqual([PHONE, NEW_PHONE]);
+    // Same shape, same fields — only the masked number itself differs.
+    expect(Object.keys(unknown).sort()).toEqual(Object.keys(known).sort());
+    expect(unknown.message).toBe(`We've sent a 6-digit code to ${unknown.maskedPhone}.`);
   });
 
   it("enforces the resend cooldown — no second code, no second SMS", async () => {
@@ -454,7 +452,7 @@ describe("verifyPhoneLoginOtp", () => {
 
   it("a code texted to one number can't be used on another number that has no code of its own", async () => {
     const code = await sendAndGetCode();
-    h.state.owners["9123456780"] = [OTHER];
+    h.state.owners["9123456780"] = OTHER;
     expect(await verifyPhoneLoginOtp({ phone: "9123456780", code })).toMatchObject({ ok: false, code: "expired" });
   });
 
@@ -462,7 +460,7 @@ describe("verifyPhoneLoginOtp", () => {
     const code = await sendAndGetCode();
     const stored = h.state.codes[0];
     const OTHER_PHONE = "9123456780";
-    h.state.owners[OTHER_PHONE] = [CUSTOMER];
+    h.state.owners[OTHER_PHONE] = CUSTOMER;
     // Same id, same hash — only the number differs (a mixed-up / tampered row).
     h.state.codes.push({ id: stored.id, phone: OTHER_PHONE, hash: stored.hash, attempts: 0, consumed: false, expired: false });
     expect(await verifyPhoneLoginOtp({ phone: OTHER_PHONE, code })).toMatchObject({ ok: false, code: "bad_code" });
@@ -503,26 +501,38 @@ describe("verifyPhoneLoginOtp", () => {
     expect(h.calls.verifyOtp).toEqual([]);
   });
 
-  it("re-checks who owns the number at redeem time: it was unique when the SMS went out, now it's shared → no session", async () => {
+  it("uses whoever owns the number at redeem time, not whoever owned it when the SMS went out", async () => {
     const code = await sendAndGetCode();
-    h.state.owners = { [PHONE]: [CUSTOMER, OTHER] };
-    expect(await verifyPhoneLoginOtp({ phone: PHONE, code })).toMatchObject({ ok: false, code: "ambiguous" });
-    expect(h.calls.generateLink).toEqual([]);
-    expect(h.calls.verifyOtp).toEqual([]);
+    // The number was re-verified by someone else in between.
+    h.state.owners = { [PHONE]: OTHER };
+    h.state.authUser = confirmedUser({ id: OTHER, email: "other@example.com" });
+    h.state.generateLink = {
+      data: { properties: { hashed_token: "H2", verification_type: "recovery" }, user: { id: OTHER } },
+      error: null,
+    };
+    h.state.verifyOtp = { data: { user: { id: OTHER } }, error: null };
+    expect(await verifyPhoneLoginOtp({ phone: PHONE, code })).toEqual({ ok: true });
+    expect(h.calls.generateLink).toEqual([{ type: "magiclink", email: "other@example.com" }]);
   });
 
-  it("re-checks eligibility at redeem time: the account became an admin / was banned → no session", async () => {
-    let code = await sendAndGetCode();
-    h.state.admins = new Set([CUSTOMER]);
-    expect(await verifyPhoneLoginOtp({ phone: PHONE, code })).toMatchObject({ ok: false, code: "no_account" });
+  it.each([
+    ["became an admin", () => { h.state.admins = new Set([CUSTOMER]); }],
+    ["was banned", () => { h.state.authUser = confirmedUser({ banned_until: new Date(Date.now() + 3600_000).toISOString() }); }],
+    ["has an unconfirmed email", () => { h.state.authUser = confirmedUser({ email_confirmed_at: null }); }],
+    ["has no email at all", () => { h.state.authUser = confirmedUser({ email: null }); }],
+  ])("re-checks eligibility at redeem time: the linked account %s → no session, no proof cookie", async (_name, change) => {
+    const code = await sendAndGetCode();
+    change();
+    expect(await verifyPhoneLoginOtp({ phone: PHONE, code })).toMatchObject({ ok: false, code: "not_allowed" });
+    expect(h.calls.generateLink).toEqual([]);
     expect(h.calls.verifyOtp).toEqual([]);
+    expect(h.calls.cookieSets).toEqual([]); // not treated as "nobody has this number" either
+  });
 
-    h.state.admins = new Set();
-    h.state.secondsSinceLast = null;
-    code = await sendAndGetCode();
-    h.state.authUser = confirmedUser({ banned_until: new Date(Date.now() + 3600_000).toISOString() });
-    expect(await verifyPhoneLoginOtp({ phone: PHONE, code })).toMatchObject({ ok: false, code: "no_account" });
-    expect(h.calls.verifyOtp).toEqual([]);
+  it("a ban that has lapsed no longer blocks sign-in", async () => {
+    const code = await sendAndGetCode();
+    h.state.authUser = confirmedUser({ banned_until: new Date(Date.now() - 3600_000).toISOString() });
+    expect(await verifyPhoneLoginOtp({ phone: PHONE, code })).toEqual({ ok: true });
   });
 
   it("refuses to sign in if the minted token belongs to a DIFFERENT user than the matched customer", async () => {
@@ -566,15 +576,18 @@ describe("verifyPhoneLoginOtp", () => {
     expect(await verifyPhoneLoginOtp({ phone: PHONE, code })).toEqual({ ok: true });
   });
 
-  it("a database failure is logged WITHOUT the number, email or code hash it was carrying", async () => {
+  it("a database failure is logged WITHOUT the number, email or code hash it was carrying — and signs nobody in", async () => {
+    const code = await sendAndGetCode();
     // Drizzle's real error message is "Failed query: <sql> params: <params>".
     h.state.lookupError = new Error(`Failed query: select ... params: ${PHONE},${EMAIL},deadbeefhash`);
-    expect(await sendPhoneLoginOtp(PHONE)).toMatchObject({ ok: false, code: "error" });
+    expect(await verifyPhoneLoginOtp({ phone: PHONE, code })).toMatchObject({ ok: false, code: "error" });
     const logged = JSON.stringify(errorLog.mock.calls);
     expect(logged).not.toContain(PHONE);
     expect(logged).not.toContain(EMAIL);
     expect(logged).not.toContain("deadbeefhash");
     expect(logged).toContain("phone-login"); // …but it IS logged
+    expect(h.calls.verifyOtp).toEqual([]);
+    expect(h.calls.cookieSets).toEqual([]); // an outage must never be read as "nobody owns this"
   });
 
   it("an unexpected crash is reported as a generic error, never thrown at the page", async () => {
@@ -582,5 +595,79 @@ describe("verifyPhoneLoginOtp", () => {
     h.state.generateLink = null; // makes the fake blow up
     const r = await verifyPhoneLoginOtp({ phone: PHONE, code });
     expect(r).toMatchObject({ ok: false });
+  });
+});
+
+describe("verifyPhoneLoginOtp — a number nobody has linked yet (first-time sign-in)", () => {
+  const NEW_PHONE = "9123456780";
+
+  it("the right SMS code proves the number but signs NOBODY in: it asks for an email and sets a signed proof cookie", async () => {
+    const code = await sendAndGetCode(NEW_PHONE);
+    const r = await verifyPhoneLoginOtp({ phone: NEW_PHONE, code });
+    expect(r).toEqual({ ok: true, needsEmail: true, maskedPhone: "+91 ••••••6780" });
+
+    // No account was touched: no session minted, no cart merged.
+    expect(h.calls.generateLink).toEqual([]);
+    expect(h.calls.verifyOtp).toEqual([]);
+    expect(h.calls.mergeCart).toBe(0);
+
+    // The proof cookie is signed, bound to THIS number, short-lived and private.
+    expect(h.calls.cookieSets).toHaveLength(1);
+    const c = h.calls.cookieSets[0];
+    expect(c.name).toBe(PHONE_PROOF_COOKIE);
+    expect(readPhoneProof(SECRET, c.value)).toBe(NEW_PHONE);
+    expect(readPhoneProof("z".repeat(48), c.value)).toBeNull(); // another secret can't mint or read it
+    expect(c.options).toMatchObject({ httpOnly: true, sameSite: "lax", path: "/", maxAge: 600 });
+    // The reply never carries the proof or the code.
+    expect(JSON.stringify(r)).not.toContain(c.value);
+    expect(JSON.stringify(r)).not.toContain(code);
+  });
+
+  it("a wrong code gets no cookie — the proof is only earned by the right code", async () => {
+    const code = await sendAndGetCode(NEW_PHONE);
+    const wrong = code === "000000" ? "000001" : "000000";
+    expect(await verifyPhoneLoginOtp({ phone: NEW_PHONE, code: wrong })).toMatchObject({ ok: false, code: "bad_code" });
+    expect(h.calls.cookieSets).toEqual([]);
+    expect(h.jar.size).toBe(0);
+  });
+
+  it("one SMS code earns one proof: replaying it mints no second cookie", async () => {
+    const code = await sendAndGetCode(NEW_PHONE);
+    expect((await verifyPhoneLoginOtp({ phone: NEW_PHONE, code })).ok).toBe(true);
+    h.calls.cookieSets = [];
+    expect(await verifyPhoneLoginOtp({ phone: NEW_PHONE, code })).toMatchObject({ ok: false, code: "expired" });
+    expect(h.calls.cookieSets).toEqual([]);
+  });
+
+  it("a number whose linked account no longer exists is a stale row, not an owner — it can be linked again", async () => {
+    h.state.owners = { [NEW_PHONE]: CUSTOMER };
+    h.state.authUser = null;
+    h.state.authLookupError = { status: 404, message: "User not found" };
+    const code = await sendAndGetCode(NEW_PHONE);
+    expect(await verifyPhoneLoginOtp({ phone: NEW_PHONE, code })).toMatchObject({ ok: true, needsEmail: true });
+    expect(h.calls.cookieSets).toHaveLength(1);
+  });
+
+  it("a real Supabase outage while checking the owner is an error — not 'nobody owns this number'", async () => {
+    h.state.owners = { [NEW_PHONE]: CUSTOMER };
+    h.state.authUser = null;
+    h.state.authLookupError = { status: 500, message: "upstream down" };
+    const code = await sendAndGetCode(NEW_PHONE);
+    expect(await verifyPhoneLoginOtp({ phone: NEW_PHONE, code })).toMatchObject({ ok: false, code: "error" });
+    expect(h.calls.cookieSets).toEqual([]);
+  });
+
+  it("a LINKED number's sign-in never sets a proof cookie", async () => {
+    const code = await sendAndGetCode();
+    expect(await verifyPhoneLoginOtp({ phone: PHONE, code })).toEqual({ ok: true });
+    expect(h.calls.cookieSets).toEqual([]);
+  });
+
+  it("the proof only ever names the number whose code was typed, even if another number is linked", async () => {
+    h.state.owners = { [PHONE]: CUSTOMER };
+    const code = await sendAndGetCode(NEW_PHONE);
+    await verifyPhoneLoginOtp({ phone: NEW_PHONE, code });
+    expect(readPhoneProof(SECRET, h.calls.cookieSets[0].value)).toBe(NEW_PHONE);
+    expect(readPhoneProof(SECRET, h.calls.cookieSets[0].value)).not.toBe(PHONE);
   });
 });
