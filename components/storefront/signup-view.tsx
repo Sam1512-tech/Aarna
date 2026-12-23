@@ -325,7 +325,9 @@ export function SignupView({
 
         <div className="mt-10 flex items-center gap-2 text-xs text-charcoal/45">
           <ShieldCheck className="h-3.5 w-3.5 text-cocoa" aria-hidden="true" />
-          Secure sign-up · we never share your details
+          {phoneLoginEnabled && method === "mobile"
+            ? "Secure sign-up · we never store your code"
+            : "Secure sign-up · we never share your details"}
         </div>
 
         <p className="mt-6 text-center text-xs text-charcoal/50">

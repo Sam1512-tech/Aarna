@@ -450,7 +450,7 @@ export function PhoneSignIn({ nextPath, mode = "signin" }: PhoneSignInProps) {
           <SubmitButton
             id="phone-email-otp-form-submit"
             disabled={!emailOtpIsValid || pending}
-            label={pending ? "Verifying…" : "Verify & sign in"}
+            label={pending ? "Verifying…" : mode === "signup" ? "Verify & create account" : "Verify & sign in"}
           />
 
           {error ? (
