@@ -9,6 +9,7 @@ import {
   buildInvoiceData,
   checkCouponPerCustomerOverage,
   incrementCouponUsage,
+  releaseOrderHold,
 } from "@/lib/db/queries/orders";
 import { getCreditNotesForOrder } from "@/lib/db/queries/credit-notes";
 import { sendEmail } from "@/lib/resend";
@@ -290,113 +291,64 @@ export async function updateOrderFulfillmentStatus(
 ) {
   const admin = await requireAdmin();
 
-  const existing = await db
-    .select({
-      fulfillmentStatus: orders.fulfillmentStatus,
-      orderNumber: orders.orderNumber,
-    })
-    .from(orders)
-    .where(eq(orders.id, orderId))
-    .limit(1);
+  const { updated, changed } = await db.transaction(async (tx) => {
+    // Locked, so a double click, a second admin or a courier update waits here
+    // and then sees what this one did, instead of both acting on the old status.
+    const [order] = await tx
+      .select({
+        orderNumber: orders.orderNumber,
+        paymentStatus: orders.paymentStatus,
+        fulfillmentStatus: orders.fulfillmentStatus,
+        stockReserved: orders.stockReserved,
+      })
+      .from(orders)
+      .where(eq(orders.id, orderId))
+      .limit(1)
+      .for("update");
+    if (!order) throw new ActionError("Order not found");
 
-  if (!existing[0]) throw new ActionError("Order not found");
+    assertValidTransition(order.fulfillmentStatus, newStatus);
+    const changed = order.fulfillmentStatus !== newStatus;
 
-  const fromStatus = existing[0].fulfillmentStatus;
-  assertValidTransition(fromStatus, newStatus);
+    // Cancelling puts the pieces back on sale, in this same transaction so the
+    // order can't end up cancelled with its stock lost. An unpaid order gives up
+    // its hold (payment "failed"), so if the customer still pays, markOrderPaid
+    // knows to take the pieces again. "failed" already means the pieces are back.
+    if (changed && newStatus === "cancelled") {
+      const wasUnpaid = await releaseOrderHold(orderId, tx);
+      if (!wasUnpaid && order.stockReserved && order.paymentStatus !== "failed") {
+        const items = await tx
+          .select({ variantId: orderItems.variantId, quantity: orderItems.quantity })
+          .from(orderItems)
+          .where(eq(orderItems.orderId, orderId));
+        await applyStockMovement(items, 1, "return", order.orderNumber, tx);
+      }
+    }
 
-  // Conditional on the exact fulfillment_status we just validated the
-  // transition from — this is what actually closes the race, not the
-  // validation above. Two concurrent requests (double-click, two admin
-  // tabs) can both read the same starting status and both pass
-  // assertValidTransition before either write lands; only the request whose
-  // WHERE clause still matches when it reaches Postgres actually flips the
-  // row. The loser gets zero rows back from .returning() and must bail out
-  // before running the restock branch below — same "only proceed if this
-  // specific update actually changed a row" pattern as
-  // markOrderPaid/incrementCouponUsage in lib/db/queries/orders.ts.
-  const [updated] = await db
-    .update(orders)
-    .set({
-      fulfillmentStatus: newStatus,
-      updatedAt: new Date(),
-      // coalesce — delivered: [] in FORWARD_TRANSITIONS means this can only
-      // be reached once per order, but coalesce keeps it safe regardless.
-      ...(newStatus === "delivered"
-        ? { deliveredAt: sql`coalesce(${orders.deliveredAt}, now())` }
-        : {}),
-    })
-    .where(and(eq(orders.id, orderId), eq(orders.fulfillmentStatus, fromStatus)))
-    .returning();
-
-  if (!updated) {
-    throw new ActionError(
-      "Order status changed since this page loaded — refresh and try again",
-    );
-  }
-
-  // Cancelling an order whose stock is still genuinely held restores it —
-  // the goods never left the warehouse. Checked via
-  // `stockReserved && paymentStatus !== "failed"`, NOT a plain
-  // paymentStatus === "paid" check (the original code) or a plain
-  // stockReserved check (a first attempt at this fix, which reintroduced a
-  // real double-restock bug — see below).
-  //
-  // Plain paymentStatus === "paid" silently leaked stock forever on a
-  // cancelled COD order — a cod_pending order has its stock reserved at
-  // checkout (initCheckout) exactly like a prepaid one, but never passes
-  // through paymentStatus "paid" until applyDelhiveryStatus confirms
-  // delivery, and most COD cancellations happen well before that
-  // (pre-shipment).
-  //
-  // Plain stockReserved alone double-restocks: that column is set once at
-  // checkout and NEVER reset back to false anywhere in the codebase — not
-  // by releaseExpiredCheckoutHolds, not by markOrderPaymentFailed, both of
-  // which already restock a stale/failed order's stock and flip
-  // paymentStatus to "failed" in the process. A prepaid order abandoned
-  // mid-checkout, released by either of those, still reads stockReserved:
-  // true forever — so an admin cancelling that same order later (a real,
-  // UI-reachable "pending" -> "cancelled" transition, independent of
-  // payment status) would restock it a SECOND time, inflating real saleable
-  // stock. paymentStatus === "failed" is exactly the signal
-  // markOrderPaid's own needsStockDecrement logic already uses to detect
-  // "this order's reservation was already released" — reusing the same
-  // signal here (in its negated form: skip restocking when it's true)
-  // closes the same gap for the cancel path.
-  //
-  // Also gated on `fromStatus !== newStatus` — canTransitionFulfillment
-  // treats a same-status call as a valid no-op transition (by design, for
-  // idempotent webhook resends), so a *fully sequential* second "Cancel"
-  // click — the first request already completed and committed before the
-  // second one is even sent, not a byte-exact overlap — would read
-  // fromStatus "cancelled" fresh, and the WHERE clause above would then
-  // genuinely match "cancelled" again (it's not a stale read, that really
-  // is the row's current value), returning a row from `updated` a second
-  // time. Without this extra check the WHERE-clause guard above only
-  // closes the perfectly-overlapping-request race, not the equally-likely
-  // "click, then click again a moment later" case the finding is actually
-  // named after — confirmed live: a strictly sequential second call still
-  // matched the WHERE clause and re-ran this branch before this guard was
-  // added. Requiring a genuine state change closes both.
-  if (
-    fromStatus !== newStatus &&
-    newStatus === "cancelled" &&
-    updated.stockReserved &&
-    updated.paymentStatus !== "failed"
-  ) {
-    const items = await db
-      .select({ variantId: orderItems.variantId, quantity: orderItems.quantity })
-      .from(orderItems)
-      .where(eq(orderItems.orderId, orderId));
-    await applyStockMovement(items, 1, "return", existing[0].orderNumber);
-  }
+    const [updated] = await tx
+      .update(orders)
+      .set({
+        fulfillmentStatus: newStatus,
+        updatedAt: new Date(),
+        // coalesce: setting "delivered" again must not move the delivery date.
+        ...(newStatus === "delivered"
+          ? { deliveredAt: sql`coalesce(${orders.deliveredAt}, now())` }
+          : {}),
+      })
+      .where(eq(orders.id, orderId))
+      .returning();
+    return { updated, changed };
+  });
 
   revalidatePath("/studio/orders");
-  revalidatePath(`/studio/orders/${existing[0].orderNumber}`);
+  revalidatePath(`/studio/orders/${updated.orderNumber}`);
   revalidatePath("/account/orders"); // customer-facing order list
 
-  await logAdminAction(admin.id, "order.fulfillment_status_update", "order", orderId, {
-    newStatus,
-  });
+  if (changed) {
+    await logAdminAction(admin.id, "order.fulfillment_status_update", "order", orderId, {
+      newStatus,
+    });
+  }
 
   return updated;
 }
