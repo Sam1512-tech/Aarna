@@ -96,6 +96,15 @@ export function manualShipmentProblem(carrier: string, trackingReference = ""): 
   return null;
 }
 
+/**
+ * True for a courier's name typed where the AWB goes ("porter"). That is how
+ * Porter deliveries were often recorded, and a name isn't a number: it repeats
+ * from order to order, and Delhivery can't track it. Every waybill has digits.
+ */
+export function isCourierName(awb: string): boolean {
+  return !/\d/.test(awb);
+}
+
 /** The value saved for a shipment sent outside Delhivery: `MANUAL:Porter · ORD-9921`. */
 export function manualShipmentReference(carrier: string, trackingReference = ""): string {
   return (

@@ -5,6 +5,8 @@ import { RateProductButton } from "@/components/storefront/rate-product-button";
 import { ReturnExchangeItemButton } from "@/components/storefront/return-exchange-item-button";
 import { getMyOrders, getMyReturns } from "@/lib/actions/account";
 import { getReviewableItems } from "@/lib/actions/reviews";
+import { isCourierName } from "@/lib/orders/shipping-rules";
+import { isManualShipmentRef, MANUAL_SHIPMENT_PREFIX } from "@/lib/returns/manual-shipment";
 import { formatINR } from "@/lib/utils";
 
 const RETURN_WINDOW_DAYS = 3;
@@ -225,9 +227,9 @@ export default async function AccountOrdersPage() {
                   </span>
                 </div>
                 {order.awbNumber && order.awbNumber !== "PENDING" ? (
-                  order.awbNumber.startsWith("MANUAL:") ? (
+                  isManualShipmentRef(order.awbNumber) || isCourierName(order.awbNumber) ? (
                     <span className="text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/55">
-                      Shipped · {order.awbNumber.slice("MANUAL:".length)}
+                      Shipped · {order.awbNumber.replace(MANUAL_SHIPMENT_PREFIX, "")}
                     </span>
                   ) : (
                     <Link

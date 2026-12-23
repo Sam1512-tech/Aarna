@@ -26,6 +26,7 @@ import {
 import { isCalledOff } from "@/lib/orders/called-off";
 import {
   AWB_MAX_LENGTH,
+  isCourierName,
   manualShipmentProblem,
   manualShipmentReference,
   shipmentLabel,
@@ -380,11 +381,13 @@ export async function attachAwbNumber(
 ) {
   const admin = await requireAdmin();
 
-  const awb = awbNumber.trim();
-  if (!awb) throw new ActionError("AWB number is required");
+  const typed = awbNumber.trim();
+  if (!typed) throw new ActionError("AWB number is required");
+  const byHand = isCourierName(typed);
+  const awb = byHand ? manualShipmentReference(typed) : typed;
   if (awb.length > AWB_MAX_LENGTH) {
     throw new ActionError(
-      `That's ${awb.length} characters, too long for an AWB number. Check it wasn't pasted or scanned twice.`,
+      `That's ${typed.length} characters, too long for an AWB number. Check it wasn't pasted or scanned twice.`,
     );
   }
 
@@ -417,11 +420,13 @@ export async function attachAwbNumber(
       );
     }
 
-    const [other] = await tx
-      .select({ orderNumber: orders.orderNumber })
-      .from(orders)
-      .where(and(eq(orders.awbNumber, awb), ne(orders.id, orderId)))
-      .limit(1);
+    const [other] = byHand
+      ? []
+      : await tx
+          .select({ orderNumber: orders.orderNumber })
+          .from(orders)
+          .where(and(eq(orders.awbNumber, awb), ne(orders.id, orderId)))
+          .limit(1);
     if (other) {
       throw new ActionError(`AWB ${awb} is already on order ${other.orderNumber}. Check the number.`);
     }

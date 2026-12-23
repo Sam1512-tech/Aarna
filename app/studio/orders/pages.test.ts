@@ -99,4 +99,26 @@ describe("the customer's orders", () => {
     ]);
     expect(await myOrders()).toMatch(/Placed 5 Dec/);
   });
+
+  it.each([
+    ["55173410002726", true],
+    ["MANUAL:Porter · ORD-9921", false],
+    ["porter", false], // how older Porter deliveries were typed in
+  ])("only links to Delhivery for a real courier number (%s)", async (awbNumber, linked) => {
+    h.getMyOrders.mockResolvedValueOnce([
+      {
+        id: "o1",
+        orderNumber: "AARNA-1",
+        createdAt: new Date("2026-12-04T20:00:00Z"),
+        paymentStatus: "paid",
+        fulfillmentStatus: "shipped",
+        awbNumber,
+        total: 214800,
+        items: [],
+      },
+    ]);
+    const page = await myOrders();
+    expect(page.includes("delhivery.com")).toBe(linked);
+    expect(page).not.toContain("MANUAL:");
+  });
 });

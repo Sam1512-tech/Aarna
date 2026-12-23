@@ -352,6 +352,13 @@ describe("attachAwbNumber", () => {
     expect(h.order!.awbNumber).toBe("OLD");
   });
 
+  it("takes a courier's name typed there as a parcel sent by hand, as often as it's used", async () => {
+    given({});
+    h.otherOrder = "AARNA-2";
+    await attachAwbNumber("o1", " porter ");
+    expect(h.order).toMatchObject({ awbNumber: "MANUAL:porter", fulfillmentStatus: "shipped" });
+  });
+
   it("makes two orders being given the same AWB take turns, before looking for it", async () => {
     given({});
     await attachAwbNumber("o1", "WB1");
