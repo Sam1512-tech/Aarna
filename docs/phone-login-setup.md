@@ -13,8 +13,9 @@ until every step below is done and `PHONE_LOGIN_ENABLED=true` is set.
 | Link in the SMS (CTA whitelisting) | **Done** — `https://aarnalabel.shopaarna.in/login` registered as CTA `Aarna Label Login` (ID `1714128822691325406`), Active. The site forwards that address to `https://shopaarna.in/login` (see "The link in the SMS" below) |
 | Content template `Aarna Login OTP 6` | **Active, approved 23 Dec 2026 17:36 IST** (applied 16:00 the same day, no remarks) — **Template ID `1777179802184463900`**, reference `11-2FJEBMXZZS6FZ`. The first five attempts were rejected, see step 1.5 |
 | MSG91 (workspace `aarna9`): account verified, sender ID `AARNLB` mapped to the entity, OTP template `Aarna_Login_OTP` (**MSG91 template ID `6b2bbe9fd6c55aa37908f584`**, "Approved by MSG91"), Authkey `aarnawebsite` created (rule User, IP Security off) | **Done 23 Dec 2026** — see step 2. No SMS has been sent yet |
-| Vercel env vars | **not started** — the account holder pastes `MSG91_AUTH_KEY` (copy icon next to the key in MSG91 → Settings → Authkey); step 3 lists the rest |
-| `customer_verified_phones` table, merge of the code (#349, #350), test on production, flag on | not started |
+| `customer_verified_phones` table | **Done 23 Dec 2026** — created on the live database (0 rows, primary key + customer foreign key + unique phone, row-level security on with no policies). Both tables the feature needs now exist; see step 4 |
+| Vercel env vars | **partly done** — `MSG91_OTP_TEMPLATE_ID` set (Production, 23 Dec); `SUPABASE_SERVICE_ROLE_KEY` already present (since 28 Jul). **Still to add:** `MSG91_AUTH_KEY` (copy icon next to the key in MSG91 → Settings → Authkey) and `PHONE_OTP_SECRET`; both are secrets pasted by the account holder. Step 3 has the detail |
+| Merge of the code (#349, then #350), test on production, flag on | not started |
 
 The wording of the DLT template **cannot be edited once approved** — a different
 sentence means a new template and a fresh approval. The wording in step 1.5 is the
@@ -271,28 +272,36 @@ fees change — if something here disagrees with the portal, trust the portal.
 
 ### 3. Environment variables (Vercel → Project → Settings → Environment Variables → *Production*)
 
-| Variable | Value |
-|---|---|
-| `MSG91_AUTH_KEY` | the Authkey `aarnawebsite` from step 2.4 (copy icon in MSG91 → Settings → Authkey). **Secret** — paste it straight into Vercel; never into the repo or chat |
-| `MSG91_OTP_TEMPLATE_ID` | `6b2bbe9fd6c55aa37908f584` (from step 2.3; MSG91's own ID, not the DLT one) |
-| `PHONE_OTP_SECRET` | any new random string, ≥ 32 chars — `openssl rand -hex 32`. Don't reuse another secret. |
-| `SUPABASE_SERVICE_ROLE_KEY` | Supabase → Project Settings → API → `service_role` (**secret** — also in `.env.local`). **Check it exists in Vercel Production** — nothing else in the app used it before this feature. |
-| `PHONE_LOGIN_ENABLED` | leave **unset** until the test in step 5 passes, then set to `true` |
+| Variable | Value | State (23 Dec 2026) |
+|---|---|---|
+| `MSG91_AUTH_KEY` | the Authkey `aarnawebsite` from step 2.4 (copy icon in MSG91 → Settings → Authkey). **Secret** — paste it straight into Vercel as a *Secret* variable; never into the repo or chat | **to do** |
+| `MSG91_OTP_TEMPLATE_ID` | `6b2bbe9fd6c55aa37908f584` (from step 2.3; MSG91's own ID, not the DLT one) | **set** — Production, saved as a readable *Config* variable (it isn't a secret) |
+| `PHONE_OTP_SECRET` | any new random string, ≥ 32 chars — `openssl rand -hex 32`. Don't reuse another secret. A *Secret* variable | **to do** |
+| `SUPABASE_SERVICE_ROLE_KEY` | Supabase → Project Settings → API → `service_role` (**secret** — also in `.env.local`) | **already there** — present in Vercel Production since 28 Jul |
+| `PHONE_LOGIN_ENABLED` | leave **unset** until the test in step 5 passes, then set to `true` | unset (correct for now) |
 
 Paste values one at a time (bulk paste corrupts them — see CLAUDE.md). A stray
-space/newline is trimmed, and an empty value counts as unset.
+space/newline is trimmed, and an empty value counts as unset. **A Vercel variable only
+takes effect on a new deployment**, so redeploy after the last one is added (the
+variables set so far need none yet: the code that reads them isn't deployed and the
+flag is off). Vercel asks for the authenticator code to *reveal* a saved value, so a
+Config variable can be checked later only with that code.
 
 ### 4. Database tables (additive; run BEFORE turning the feature on)
 - `scripts/apply-phone-login-codes-schema.ts` creates `phone_login_codes` (already
   applied). It must exist **before** the code deploys (the daily cleanup cron deletes
   from it — though that step is isolated and can't break the other cron jobs).
 - `scripts/apply-customer-verified-phones-schema.ts` creates
-  `customer_verified_phones` (**not yet applied** — run `npx tsx
-  scripts/apply-customer-verified-phones-schema.ts` once, and check it prints RLS
-  enabled). Nothing reads it while `PHONE_LOGIN_ENABLED` is unset, so the code can
-  deploy first; but it **must exist before the flag is switched on**, or sign-in by
-  number errors out (and the profile card quietly hides itself).
-Both are one new table each, re-runnable, and touch nothing existing.
+  `customer_verified_phones` (**applied 23 Dec 2026** with `npx tsx
+  scripts/apply-customer-verified-phones-schema.ts` — it printed 0 rows and RLS
+  enabled; checked afterwards: columns `customer_id` (uuid, primary key, references
+  `customers`, deleted with the customer), `phone` (varchar(10), unique),
+  `verified_at`; row-level security on with no policies; the live site was unaffected).
+  It must exist before the flag is switched on or sign-in by number errors out (and
+  the profile card quietly hides itself) — it does now.
+Both are one new table each, re-runnable, and touch nothing existing. Because the dev
+database serves production, running one is a live-database change; the script gives
+up after 3 seconds if `customers` is locked rather than ever blocking live traffic.
 
 ### 5. Test on production before telling anyone
 1. Deploy with `PHONE_LOGIN_ENABLED` still **unset**. Confirm `/login` looks exactly as
