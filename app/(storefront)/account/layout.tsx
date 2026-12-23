@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import { AccountShell } from "@/components/storefront/account-shell";
 import { getCurrentCustomer } from "@/lib/actions/auth";
+import { shouldShowMobilePrompt } from "@/lib/auth/mobile-prompt-server";
 
 export default async function AccountLayout({
   children,
@@ -20,5 +21,16 @@ export default async function AccountLayout({
   const displayName =
     customer.fullName || customer.email?.split("@")[0] || "friend";
 
-  return <AccountShell displayName={displayName}>{children}</AccountShell>;
+  // A nudge for customers with no verified mobile number. Never breaks the page:
+  // any failure or slow lookup just means "no nudge".
+  const showMobilePrompt = await shouldShowMobilePrompt({
+    id: customer.id,
+    email: customer.email,
+  }).catch(() => false);
+
+  return (
+    <AccountShell displayName={displayName} showMobilePrompt={showMobilePrompt}>
+      {children}
+    </AccountShell>
+  );
 }

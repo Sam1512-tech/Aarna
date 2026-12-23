@@ -141,7 +141,11 @@ export function AccountMobileSignin({ linkedMasked }: AccountMobileSigninProps) 
     "text-[11px] font-medium uppercase tracking-[0.18em] text-cocoa transition duration-500 hover:text-cocoa/70 disabled:opacity-50";
 
   return (
-    <section className="mt-12 max-w-md border-t border-cocoa/15 pt-8" aria-labelledby="mobile-signin-heading">
+    <section
+      id="mobile-signin"
+      className="mt-12 max-w-md scroll-mt-36 border-t border-cocoa/15 pt-8"
+      aria-labelledby="mobile-signin-heading"
+    >
       <p
         id="mobile-signin-heading"
         className="text-[11px] font-medium uppercase tracking-[0.18em] text-charcoal/55"
