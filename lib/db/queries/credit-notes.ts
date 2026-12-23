@@ -53,8 +53,8 @@ export function buildCreditNoteData(
     pincode: string;
   };
 
-  const fmt = (d: Date) =>
-    d.toLocaleDateString("en-IN", { day: "2-digit", month: "2-digit", year: "numeric" });
+  const fmt = (d: Date, timeZone?: string) =>
+    d.toLocaleDateString("en-IN", { day: "2-digit", month: "2-digit", year: "numeric", timeZone });
 
   // Same function the original invoice was built with — re-derived here
   // rather than stored, since it's a pure function of data already on the
@@ -65,8 +65,11 @@ export function buildCreditNoteData(
 
   return {
     creditNoteNumber: creditNote.creditNoteNumber,
-    creditNoteDate: fmt(creditNote.createdAt),
+    // Indian time: the server runs in UTC, which is a day behind until 5:30 AM.
+    creditNoteDate: fmt(creditNote.createdAt, "Asia/Kolkata"),
     originalInvoiceNumber: order.invoiceNumber ?? "—",
+    // Written exactly as buildInvoiceData writes it, so it matches the invoice
+    // the customer holds.
     originalInvoiceDate: order.placedAt ? fmt(order.placedAt) : "—",
     orderNumber: order.orderNumber,
     customer: {
@@ -90,6 +93,8 @@ export function buildCreditNoteData(
     sgst: creditNote.sgst,
     igst: creditNote.igst,
     refundedAmount: creditNote.refundedAmount,
+    // Only a COD refund, sent by hand over UPI, has no Razorpay refund.
+    refundMethod: creditNote.razorpayRefundId ? "razorpay" : "upi",
     needsReview: creditNote.needsReview,
   };
 }
