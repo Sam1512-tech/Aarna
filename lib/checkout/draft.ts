@@ -88,10 +88,14 @@ export function resolveCheckoutDraft(
   const sameDefault = draft.openedWith === (opening?.id ?? null);
   const typed = addressValues(draft.values);
 
-  // Everything that isn't the address (GST number, WhatsApp…) always comes back.
+  // Everything that isn't the address (GST number…) always comes back.
   const values: Record<string, unknown> = { ...draft.values };
   delete values.email;
   for (const field of ADDRESS_FIELDS) delete values[field];
+  // Ordering saves the WhatsApp box to the customer's profile, so an old draft must
+  // never tick it again for someone who has switched it off there since. An
+  // unticked box does come back: losing a "no" on reload would be the worse error.
+  if (values.whatsappOptIn !== false) delete values.whatsappOptIn;
 
   const withSaved = (saved: SavedAddress, details: AddressValues): RestoredDraft => ({
     addressId: saved.id,

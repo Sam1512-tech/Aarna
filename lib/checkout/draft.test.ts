@@ -109,6 +109,13 @@ describe("typing a new address", () => {
   });
 });
 
+describe("the WhatsApp box", () => {
+  it("can come back unticked, but a draft never ticks it — the profile may have been switched off since", () => {
+    expect(reopen([HOME], "home", { ...form(HOME), whatsappOptIn: true })?.values).not.toHaveProperty("whatsappOptIn");
+    expect(reopen([HOME], "home", { ...form(HOME), whatsappOptIn: false })?.values.whatsappOptIn).toBe(false);
+  });
+});
+
 describe("storage", () => {
   let store: Map<string, string>;
   beforeEach(() => {

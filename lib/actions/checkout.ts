@@ -17,6 +17,7 @@ import {
   generateInvoicePdf,
   invoiceSequenceName,
 } from "@/lib/invoice/generate";
+import { saveWhatsAppChoice } from "@/lib/db/queries/whatsapp-preference";
 import { sendEmail } from "@/lib/resend";
 import { notifyWhatsApp, firstNameFromAddress, rupees } from "@/lib/whatsapp/notify";
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
@@ -341,6 +342,9 @@ export async function initCheckout(
           : {}),
       })
       .returning({ id: orders.id });
+
+    // The tick box here and the switch on the profile are the same setting.
+    await saveWhatsAppChoice(tx, customerId, input.whatsappOptIn);
 
     // Snapshot cart items into order_items (SKU pulled from skuByVariantId)
     await tx.insert(orderItems).values(

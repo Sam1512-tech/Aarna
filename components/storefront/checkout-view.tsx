@@ -101,7 +101,7 @@ interface CheckoutViewProps {
   cart: CartState;
   /** Whose checkout this is — the saved draft belongs to one customer. */
   customerId: string;
-  prefill: { email: string; phone: string; fullName: string };
+  prefill: { email: string; phone: string; fullName: string; whatsappOptIn: boolean };
   /** Saved addresses from the account address book — empty if the customer
    *  has none yet. Purely a convenience layer over the same manual form. */
   addresses: AddressRow[];
@@ -200,7 +200,7 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
       city: initialAddress?.city ?? "",
       state: initialAddress?.state ?? "",
       pincode: initialAddress?.pincode ?? "",
-      whatsappOptIn: true,
+      whatsappOptIn: prefill.whatsappOptIn,
       saveAddress: false,
       gstNumber: "",
     },
