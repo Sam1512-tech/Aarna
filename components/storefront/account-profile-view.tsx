@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 import { updateProfile } from "@/lib/actions/account";
 import { actionErrorMessage } from "@/lib/action-error";
+import { normalizeIndianMobile } from "@/lib/auth/phone-format";
 
 interface AccountProfileViewProps {
   fullName: string;
@@ -26,7 +27,11 @@ export function AccountProfileView({
   const [saved, setSaved] = useState(false);
 
   const trimmedName = fullName.trim();
-  const canSave = trimmedName.length >= 3 && !pending;
+  // Blank is fine (it removes the number); anything else has to be a real mobile.
+  const phoneOk = phone.trim() === "" || normalizeIndianMobile(phone) !== null;
+  // Same minimum as Create account, so nobody's own name is refused here.
+  const nameOk = trimmedName.length >= 2;
+  const canSave = nameOk && phoneOk && !pending;
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -37,9 +42,12 @@ export function AccountProfileView({
       try {
         await updateProfile({
           fullName: trimmedName,
-          phone: phone.trim() || undefined,
+          // "" removes the saved number — leaving it out used to keep the old
+          // one while the page said "Saved".
+          phone: phone.trim(),
           whatsappOptIn,
         });
+        setPhone(normalizeIndianMobile(phone) ?? "");
         setSaved(true);
         // The "Welcome back, {name}" header lives in the server-rendered
         // account layout — refresh so it picks up the name we just saved.
@@ -70,7 +78,7 @@ export function AccountProfileView({
             }}
             className="mt-1.5 block w-full rounded-xl border border-cocoa/20 bg-cream px-4 py-2.5 text-base text-charcoal outline-none transition duration-500 focus:border-cocoa"
           />
-          {trimmedName.length > 0 && trimmedName.length < 3 ? (
+          {trimmedName.length > 0 && !nameOk ? (
             <p className="mt-1.5 text-xs text-burnt-red">
               Please enter your full name
             </p>
@@ -83,7 +91,8 @@ export function AccountProfileView({
           </span>
           <input
             type="tel"
-            inputMode="numeric"
+            inputMode="tel"
+            autoComplete="tel"
             value={phone}
             onChange={(e) => {
               setPhone(e.target.value);
@@ -91,6 +100,11 @@ export function AccountProfileView({
             }}
             className="mt-1.5 block w-full rounded-xl border border-cocoa/20 bg-cream px-4 py-2.5 text-base text-charcoal outline-none transition duration-500 focus:border-cocoa"
           />
+          {!phoneOk ? (
+            <p className="mt-1.5 text-xs text-burnt-red">
+              Enter a valid 10-digit Indian mobile number
+            </p>
+          ) : null}
         </label>
 
         <label className="flex cursor-pointer items-start gap-3 pt-1">

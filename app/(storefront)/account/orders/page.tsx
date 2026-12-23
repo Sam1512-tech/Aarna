@@ -27,6 +27,7 @@ const FULFILLMENT_LABEL: Record<string, string> = {
   pending: "Preparing",
   processing: "Processing",
   shipped: "Shipped",
+  out_for_delivery: "Out for delivery",
   delivered: "Delivered",
   cancelled: "Cancelled",
   returned: "Returned",

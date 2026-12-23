@@ -5,6 +5,7 @@ import { CheckoutView } from "@/components/storefront/checkout-view";
 import { getCart } from "@/lib/actions/cart";
 import { getCurrentCustomer } from "@/lib/actions/auth";
 import { getMyAddresses } from "@/lib/actions/account";
+import { getVerifiedPhone } from "@/lib/db/queries/phone-login";
 
 export const metadata: Metadata = {
   title: "Checkout",
@@ -26,7 +27,10 @@ export default async function CheckoutPage() {
   }
 
   const prefillEmail = customer.email ?? "";
-  const prefillPhone = customer.phone ?? "";
+  // Someone who signs in by mobile has proved a number without ever typing one
+  // into their profile — offer that one. A convenience: a failure means no prefill.
+  const prefillPhone =
+    customer.phone || (await getVerifiedPhone(customer.id).catch(() => null)) || "";
   const prefillName = customer.fullName ?? "";
 
   // Saved addresses are a convenience, not a requirement — fail to an empty
@@ -41,6 +45,7 @@ export default async function CheckoutPage() {
       />
       <CheckoutView
         cart={cart}
+        customerId={customer.id}
         prefill={{
           email: prefillEmail,
           phone: prefillPhone,
