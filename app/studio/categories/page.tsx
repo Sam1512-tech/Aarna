@@ -2,6 +2,7 @@ import Link from "next/link";
 import type { Metadata } from "next";
 import {
   AdminEmpty,
+  AdminLoadError,
   AdminPageHeader,
   StatusPill,
   tableClasses,
@@ -13,11 +14,12 @@ import {
   getAdminCategories,
   reorderCategories,
 } from "@/lib/actions/admin/categories";
+import { loadFailed } from "@/lib/admin/load";
 
 export const metadata: Metadata = { title: "Admin · categories" };
 
 export default async function AdminCategoriesPage() {
-  const categories = await getAdminCategories().catch(() => []);
+  const categories = await getAdminCategories().catch(loadFailed("categories"));
   const t = tableClasses();
 
   return (
@@ -30,7 +32,9 @@ export default async function AdminCategoriesPage() {
       />
 
       <div className="mt-6">
-        {categories.length === 0 ? (
+        {categories === null ? (
+          <AdminLoadError what="categories" />
+        ) : categories.length === 0 ? (
           <AdminEmpty
             title="No categories yet"
             description="Add at least one category so products have somewhere to live on the storefront."

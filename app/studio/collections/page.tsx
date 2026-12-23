@@ -2,6 +2,7 @@ import Link from "next/link";
 import type { Metadata } from "next";
 import {
   AdminEmpty,
+  AdminLoadError,
   AdminPageHeader,
   StatusPill,
   tableClasses,
@@ -12,11 +13,12 @@ import {
   deleteCollection,
   getAdminCollections,
 } from "@/lib/actions/admin/collections";
+import { loadFailed } from "@/lib/admin/load";
 
 export const metadata: Metadata = { title: "Admin · collections" };
 
 export default async function AdminCollectionsPage() {
-  const collections = await getAdminCollections().catch(() => []);
+  const collections = await getAdminCollections().catch(loadFailed("collections"));
   const t = tableClasses();
 
   return (
@@ -32,7 +34,9 @@ export default async function AdminCollectionsPage() {
       />
 
       <div className="mt-6">
-        {collections.length === 0 ? (
+        {collections === null ? (
+          <AdminLoadError what="collections" />
+        ) : collections.length === 0 ? (
           <AdminEmpty
             title="No collections yet"
             description="Collections let you group pieces together for the storefront (e.g. 'slow essentials')."

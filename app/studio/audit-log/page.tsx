@@ -1,14 +1,17 @@
 import type { Metadata } from "next";
 import {
   AdminEmpty,
+  AdminLoadError,
   AdminPageHeader,
   tableClasses,
 } from "@/components/admin/admin-primitives";
 import { AutoSubmitForm } from "@/components/admin/auto-submit-form";
+import { Pagination } from "@/components/admin/pagination";
 import {
   getAdminAuditLog,
   getAuditLogEntityTypes,
 } from "@/lib/actions/admin/audit-log";
+import { loadFailed } from "@/lib/admin/load";
 
 export const metadata: Metadata = { title: "Admin · audit log" };
 
@@ -48,17 +51,14 @@ export default async function AdminAuditLogPage({
   const entityType = params.entityType?.trim() || undefined;
 
   const [result, entityTypes] = await Promise.all([
-    getAdminAuditLog({ entityType, page, pageSize: 50 }).catch(() => ({
-      items: [],
-      total: 0,
-      page: 1,
-      pageSize: 50,
-    })),
-    getAuditLogEntityTypes().catch(() => []),
+    getAdminAuditLog({ entityType, page, pageSize: 50 }).catch(
+      loadFailed("the audit log"),
+    ),
+    getAuditLogEntityTypes().catch(loadFailed("audit log entity types")),
   ]);
 
   const t = tableClasses();
-  const totalPages = Math.max(1, Math.ceil(result.total / result.pageSize));
+  const totalPages = result ? Math.max(1, Math.ceil(result.total / result.pageSize)) : 1;
 
   return (
     <div>
@@ -68,7 +68,7 @@ export default async function AdminAuditLogPage({
         intro="Every product, order, coupon, and content change made from this admin panel — who did it and when."
       />
 
-      <AutoSubmitForm className="mt-6">
+      <AutoSubmitForm className="mt-6 flex flex-wrap items-end gap-3">
         <label className="block max-w-xs">
           <span className="block text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/72">
             entity type
@@ -79,17 +79,25 @@ export default async function AdminAuditLogPage({
             className="mt-1.5 block rounded-xl border border-cocoa/20 bg-cream px-4 py-2.5 text-base text-charcoal outline-none transition duration-500 focus:border-cocoa sm:text-sm"
           >
             <option value="">all</option>
-            {entityTypes.map((et) => (
+            {(entityTypes ?? []).map((et) => (
               <option key={et} value={et}>
                 {et.replaceAll("_", " ")}
               </option>
             ))}
           </select>
         </label>
+        <button
+          type="submit"
+          className="rounded-full bg-cocoa px-4 py-2 text-[11px] font-medium uppercase tracking-[0.16em] text-cream transition duration-500 hover:bg-cocoa/90"
+        >
+          filter
+        </button>
       </AutoSubmitForm>
 
       <div className="mt-6">
-        {result.items.length === 0 ? (
+        {result === null ? (
+          <AdminLoadError what="the audit log" />
+        ) : result.items.length === 0 ? (
           <AdminEmpty
             title="No activity yet"
             description="Admin changes will show up here as they happen."
@@ -133,11 +141,12 @@ export default async function AdminAuditLogPage({
         )}
       </div>
 
-      {totalPages > 1 ? (
-        <p className="mt-6 text-center text-xs text-charcoal/50">
-          Page {result.page} of {totalPages} · {result.total} total
-        </p>
-      ) : null}
+      <Pagination
+        page={page}
+        totalPages={totalPages}
+        basePath="/studio/audit-log"
+        params={{ entityType }}
+      />
     </div>
   );
 }

@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { db, schema } from "@/lib/db";
 import { requireAdmin } from "@/lib/actions/auth";
 import { ActionError } from "@/lib/action-error";
+import { logAdminAction } from "@/lib/audit/log-admin-action";
 
 const { homepageVideoSlots } = schema;
 
@@ -49,7 +50,7 @@ export async function upsertHomepageVideoSlot(
   position: HomepageVideoPosition,
   input: UpsertHomepageVideoSlotInput,
 ): Promise<HomepageVideoSlot> {
-  await requireAdmin();
+  const admin = await requireAdmin();
 
   const videoUrl = input.videoUrl?.trim()
     ? validateUrl(input.videoUrl, "Video URL")
@@ -79,5 +80,8 @@ export async function upsertHomepageVideoSlot(
     .returning();
 
   revalidateHomepageVideoConsumers();
+  await logAdminAction(admin.id, "homepage_video.update", "homepage_video", row.id, {
+    changes: { ...input, position },
+  });
   return row;
 }

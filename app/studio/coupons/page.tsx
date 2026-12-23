@@ -2,6 +2,7 @@ import Link from "next/link";
 import type { Metadata } from "next";
 import {
   AdminEmpty,
+  AdminLoadError,
   AdminPageHeader,
   StatusPill,
   tableClasses,
@@ -10,6 +11,7 @@ import { AutoSubmitForm } from "@/components/admin/auto-submit-form";
 import { DeleteButton } from "@/components/admin/delete-button";
 import { Pagination } from "@/components/admin/pagination";
 import { deleteCoupon, getAdminCoupons } from "@/lib/actions/admin/coupons";
+import { loadFailed } from "@/lib/admin/load";
 import { couponEnd } from "@/lib/coupons/dates";
 import { formatINR } from "@/lib/utils";
 
@@ -50,10 +52,10 @@ export default async function AdminCouponsPage({
     onlyExpired,
     page,
     pageSize: 30,
-  }).catch(() => ({ items: [], total: 0, page: 1, pageSize: 30 }));
+  }).catch(loadFailed("coupons"));
 
   const t = tableClasses();
-  const totalPages = Math.max(1, Math.ceil(result.total / result.pageSize));
+  const totalPages = result ? Math.max(1, Math.ceil(result.total / result.pageSize)) : 1;
   // Server component — Date.now() at request time is intentional.
   // eslint-disable-next-line react-hooks/purity
   const nowMs = Date.now();
@@ -96,7 +98,9 @@ export default async function AdminCouponsPage({
       </AutoSubmitForm>
 
       <div className="mt-6">
-        {result.items.length === 0 ? (
+        {result === null ? (
+          <AdminLoadError what="coupons" />
+        ) : result.items.length === 0 ? (
           <AdminEmpty
             title="No coupons yet"
             description="Add a code — flat amount or percentage — to offer at checkout."
@@ -175,7 +179,7 @@ export default async function AdminCouponsPage({
       </div>
 
       <Pagination
-        page={result.page}
+        page={page}
         totalPages={totalPages}
         basePath="/studio/coupons"
         params={{ search, active: onlyActive ? "1" : undefined, expired: onlyExpired ? "1" : undefined }}
