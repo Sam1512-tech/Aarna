@@ -1,13 +1,34 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@/lib/db", async () => (await import("@/lib/test/fake-db")).fakeDbModule());
+const h = vi.hoisted(() => ({
+  fake: null as unknown as ReturnType<typeof import("@/lib/test-utils/fake-db").createFakeDb>,
+  replies: {} as Record<string, unknown[]>,
+}));
+vi.mock("@/lib/db", async () => ({
+  get db() {
+    return h.fake.db;
+  },
+  schema: await import("@/lib/db/schema"),
+}));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("@/lib/actions/auth", () => ({ requireAdmin: vi.fn(async () => ({ id: "admin-1" })) }));
 vi.mock("@/lib/audit/log-admin-action", () => ({ logAdminAction: vi.fn() }));
 
 import { istDayEnd, istDayStart } from "@/lib/ist";
-import { fakeDb } from "@/lib/test/fake-db";
+import { createFakeDb } from "@/lib/test-utils/fake-db";
 import { createCoupon, updateCoupon } from "./coupons";
+
+/** Queues the rows (or the error) for the next query of a kind, e.g. "select products". */
+const reply = (kind: string, rows: unknown) => void (h.replies[kind] ??= []).push(rows);
+const ran = (kind: string) => h.fake.queries.filter((q) => `${q.op} ${q.table}` === kind);
+function resetDb() {
+  h.replies = {};
+  h.fake = createFakeDb((q) => {
+    const rows = h.replies[`${q.op} ${q.table}`]?.shift();
+    if (rows instanceof Error) throw rows;
+    return rows;
+  });
+}
 
 const row = {
   id: "c-1",
@@ -24,7 +45,7 @@ const row = {
 };
 
 beforeEach(() => {
-  fakeDb.reset();
+  resetDb();
   // 23 Dec 2026, 10:00 in India
   vi.useFakeTimers({ now: new Date("2026-12-23T04:30:00.000Z") });
 });
@@ -35,11 +56,11 @@ describe("createCoupon", () => {
     createCoupon({ code: "DIWALI", type: "percent", value: 10, ...over });
 
   it("accepts a one-day coupon for today", async () => {
-    fakeDb.reply("insert coupons", [row]);
+    reply("insert coupons", [row]);
     const startsAt = istDayStart("2026-12-23");
     const expiresAt = istDayEnd("2026-12-23");
     await create({ startsAt, expiresAt });
-    expect(fakeDb.ran("insert coupons")[0].data).toMatchObject({ startsAt, expiresAt });
+    expect(ran("insert coupons")[0].values).toMatchObject({ startsAt, expiresAt });
   });
 
   it("refuses dates in the past and an expiry before the start", async () => {
@@ -48,7 +69,7 @@ describe("createCoupon", () => {
     await expect(
       create({ startsAt: istDayStart("2026-12-26"), expiresAt: istDayEnd("2026-12-25") }),
     ).rejects.toThrow(/on or after the start date/);
-    expect(fakeDb.ran("insert coupons")).toHaveLength(0);
+    expect(ran("insert coupons")).toHaveLength(0);
   });
 
   it("refuses 12.5 percent instead of rounding it", async () => {
@@ -58,41 +79,41 @@ describe("createCoupon", () => {
 
 describe("updateCoupon", () => {
   it("saves a running coupon whose start was stored the old way", async () => {
-    fakeDb.reply("select coupons", [{ ...row, startsAt: new Date("2026-09-01T00:00:00.000Z") }]);
-    fakeDb.reply("update coupons", [row]);
+    reply("select coupons", [{ ...row, startsAt: new Date("2026-09-01T00:00:00.000Z") }]);
+    reply("update coupons", [row]);
     await updateCoupon("c-1", { startsAt: istDayStart("2026-09-01"), value: 15 });
-    expect(fakeDb.ran("update coupons")).toHaveLength(1);
+    expect(ran("update coupons")).toHaveLength(1);
   });
 
   it("still refuses moving the start to another past day", async () => {
-    fakeDb.reply("select coupons", [{ ...row, startsAt: new Date("2026-09-01T00:00:00.000Z") }]);
+    reply("select coupons", [{ ...row, startsAt: new Date("2026-09-01T00:00:00.000Z") }]);
     await expect(
       updateCoupon("c-1", { startsAt: istDayStart("2026-09-02") }),
     ).rejects.toThrow(/in the past/);
   });
 
   it("refuses a new code once the coupon has been used", async () => {
-    fakeDb.reply("select coupons", [{ ...row, usedCount: 3 }]);
+    reply("select coupons", [{ ...row, usedCount: 3 }]);
     await expect(updateCoupon("c-1", { code: "WELCOME15" })).rejects.toThrow(/code can't change/);
-    expect(fakeDb.ran("update coupons")).toHaveLength(0);
+    expect(ran("update coupons")).toHaveLength(0);
   });
 
   it("refuses a new code when an unpaid order already carries the old one", async () => {
-    fakeDb.reply("select coupons", [row]);
-    fakeDb.reply("select orders", [{ id: "o-1" }]);
+    reply("select coupons", [row]);
+    reply("select orders", [{ id: "o-1" }]);
     await expect(updateCoupon("c-1", { code: "WELCOME15" })).rejects.toThrow(/code can't change/);
-    expect(fakeDb.ran("select orders")[0].params).toEqual(["WELCOME10"]);
+    expect(ran("select orders")[0].where).toContain("'WELCOME10'");
   });
 
   it("renames a coupon nobody has used, and saves a used one with its code unchanged", async () => {
-    fakeDb.reply("select coupons", [row]);
-    fakeDb.reply("update coupons", [row]);
+    reply("select coupons", [row]);
+    reply("update coupons", [row]);
     await updateCoupon("c-1", { code: "welcome15" });
-    expect(fakeDb.ran("update coupons")[0].data).toEqual({ code: "WELCOME15" });
+    expect(ran("update coupons")[0].set).toEqual({ code: "WELCOME15" });
 
-    fakeDb.reply("select coupons", [{ ...row, usedCount: 3 }]);
-    fakeDb.reply("update coupons", [row]);
+    reply("select coupons", [{ ...row, usedCount: 3 }]);
+    reply("update coupons", [row]);
     await updateCoupon("c-1", { code: "WELCOME10", isActive: false });
-    expect(fakeDb.ran("update coupons")).toHaveLength(2);
+    expect(ran("update coupons")).toHaveLength(2);
   });
 });
