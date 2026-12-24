@@ -233,6 +233,15 @@ export default async function AdminReturnsPage({
               // Both a passed and a failed inspection leave the status at
               // "refunded"; only a pass has a replacement to send.
               const failedQc = r.qcOutcome === "fail";
+              // Delhivery files a pickup under the order, not the piece, so one
+              // booked for this piece may be showing on the order's other one.
+              const otherPickup = enriched.find(
+                (o) =>
+                  o.orderId === r.orderId &&
+                  o.id !== r.id &&
+                  o.reversePickupAwb &&
+                  (o.status === "approved" || o.status === "picked"),
+              )?.reversePickupAwb;
               const awaitingReplacement =
                 r.type === "exchange" && r.status === "refunded" && r.qcOutcome === "pass";
               return (
@@ -400,10 +409,12 @@ export default async function AdminReturnsPage({
                         <p className="mt-1 font-mono text-xs tabular-nums text-charcoal/70">
                           AWB {r.reversePickupAwb}
                         </p>
-                        <p className="mt-1 text-xs leading-5 text-charcoal/55">
-                          If Delhivery cancels it, book the next one in their panel.
-                          Approving again won&apos;t.
-                        </p>
+                        {r.status === "approved" ? (
+                          <p className="mt-1 text-xs leading-5 text-charcoal/55">
+                            If Delhivery cancels it, book another in their panel. The new
+                            number then shows here.
+                          </p>
+                        ) : null}
                       </div>
                       <Link
                         href={`https://www.delhivery.com/track-v2/package/${encodeURIComponent(r.reversePickupAwb)}`}
@@ -419,15 +430,14 @@ export default async function AdminReturnsPage({
                   {r.status === "approved" && !r.reversePickupAwb ? (
                     <div className="mt-4 rounded-xl border border-burnt-red/20 bg-burnt-red/4 px-4 py-3">
                       <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-burnt-red">
-                        Pickup not booked
+                        No pickup yet
                       </p>
                       <p className="mt-1.5 text-sm leading-6 text-charcoal/70">
-                        We have no pickup number for this. Look for{" "}
-                        {r.orderNumber}-RVP in Delhivery&apos;s panel first: if a pickup
-                        is there, the courier is coming and there&apos;s nothing to do. If
-                        not, arrange one yourself, or set the status back to requested
-                        and approve it once more (the customer gets the approval message
-                        again).
+                        {otherPickup
+                          ? `Pickup ${otherPickup} is booked for this order and shown on its other piece. If it's for both, there's nothing to do. If not, book another in Delhivery's panel.`
+                          : `Look for ${r.orderNumber} in Delhivery's panel. If no pickup is booked there, book one.`}{" "}
+                        It shows here within about 5 minutes, once you refresh the page. If
+                        the piece is coming back another way, there&apos;s nothing to do.
                       </p>
                     </div>
                   ) : null}

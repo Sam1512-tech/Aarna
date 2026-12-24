@@ -4,7 +4,7 @@ import { and, desc, eq, inArray, isNull, like, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { db, schema } from "@/lib/db";
 import { requireAdmin } from "@/lib/actions/auth";
-import { requestReversePickup, fetchWaybill, createShipment } from "@/lib/delhivery";
+import { fetchWaybill, createShipment } from "@/lib/delhivery";
 import { UnclearBookingError } from "@/lib/delhivery/unclear-booking";
 import { createRefund, razorpayApiErrorDetail } from "@/lib/razorpay";
 import { insertCodRefundCreditNote, updateOrderRefundStatus } from "@/lib/db/queries/orders";
@@ -148,8 +148,8 @@ export async function getAdminReturns(filters: AdminReturnFilters = {}) {
         quantity: orderItems.quantity,
         lineTotal: orderItems.lineTotal,
         discount: orders.discount,
-        // The courier pickup booked when the request was approved. Null on an
-        // approved request means the booking failed and needs arranging by hand.
+        // The courier pickup booked in Delhivery's panel, noted here by
+        // syncReturnPickups. Null on an approved request: none found so far.
         reversePickupAwb: returns.delhiveryReversePickupId,
         // Set on a "received" request when its refund went out but the
         // inspection result wasn't saved.
@@ -252,8 +252,7 @@ export async function updateReturnStatus(
     throw new ActionError("Add a note so the customer knows why");
   }
 
-  // Pull the return + its order (for WhatsApp, refund-amount basis, and the
-  // reverse-pickup address).
+  // Pull the return + its order (for WhatsApp and the refund-amount basis).
   const [row] = await db
     .select({
       status: returns.status,
@@ -296,8 +295,8 @@ export async function updateReturnStatus(
 
   // Written only if the status is still the one read above: two clicks (or two
   // tabs) get one winner, and a request another action has since moved on
-  // (refunded, shipped) is left alone. Must come before the pickup is booked,
-  // so only the winner books one.
+  // (refunded, shipped) is left alone. Must come before the messages below, so
+  // only the winner sends one.
   const [updated] = await db
     .update(returns)
     .set({
@@ -328,10 +327,10 @@ export async function updateReturnStatus(
   revalidatePath("/studio/returns");
   revalidatePath("/account/returns");
 
-  // A pickup already booked means this was approved before (then moved back and
-  // approved again): the courier is coming and the customer already knows.
+  // Approving books no pickup: that's done in Delhivery's panel, and
+  // syncReturnPickups finds it. One already found means this was approved before
+  // (then moved back and approved again), so the customer already knows.
   if (status === "approved" && row.status !== "approved" && !row.reversePickupAwb) {
-    await bookReversePickup(returnId, row);
     await notifyWhatsApp({
       orderId: row.orderId,
       phone: row.phone,
@@ -378,48 +377,6 @@ export async function updateReturnStatus(
   });
 
   return updated;
-}
-
-/**
- * Asks Delhivery to collect the piece from the customer and notes the pickup
- * number on the return. Never throws: the approval stands either way, and the
- * returns page tells the admin when an approved request has no pickup.
- */
-async function bookReversePickup(
-  returnId: string,
-  row: { orderNumber: string; shippingAddress: unknown },
-): Promise<void> {
-  let waybill: string | undefined;
-  try {
-    const address = row.shippingAddress as AddressInput;
-    ({ waybill } = await requestReversePickup({
-      orderNumber: row.orderNumber,
-      customerName: address.fullName,
-      customerAddress: [address.line1, address.line2].filter(Boolean).join(", "),
-      customerPincode: address.pincode,
-      customerCity: address.city,
-      customerState: address.state,
-      customerPhone: address.phone,
-    }));
-  } catch (err) {
-    console.error(`[returns] reverse pickup booking failed for ${returnId}:`, err);
-    return;
-  }
-
-  try {
-    await db
-      .update(returns)
-      .set({ delhiveryReversePickupId: waybill })
-      .where(eq(returns.id, returnId));
-  } catch (err) {
-    console.error(`[returns] pickup ${waybill} booked for ${returnId} but not saved:`, err);
-    await alertAdminSuspiciousActivity({
-      event: "Return pickup booked but not saved",
-      detail: `Delhivery will collect the return for order ${row.orderNumber} (pickup ${waybill}), but saving that number failed. The returns page will say no pickup is booked. Don't book another one.`,
-    }).catch((alertErr) => {
-      console.error("[returns] unsaved-pickup alert failed:", alertErr);
-    });
-  }
 }
 
 export interface MarkReturnQcInput {

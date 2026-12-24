@@ -29,37 +29,35 @@ const EXCHANGE = {
   desiredStock: 0,
 };
 
-async function see(over: object): Promise<string> {
-  h.rows = [
-    {
-      id: "ret-1",
-      status: "requested",
-      type: "return",
-      reason: "Too loose",
-      reasonCategory: "size_fit",
-      refundAmount: 70100,
-      photos: [],
-      rejectionReason: null,
-      adminNote: null,
-      qcOutcome: null,
-      createdAt: new Date(),
-      resolvedAt: null,
-      paymentMethod: "prepaid",
-      orderId: "order-1",
-      orderNumber: "AARNA-000123",
-      productTitle: "Aura Dress",
-      quantity: 1,
-      lineTotal: 100000,
-      paidAmount: 80000,
-      discount: 40000,
-      reversePickupAwb: null,
-      outboundAwb: null,
-      replacementReserved: false,
-      ...over,
-    },
-  ];
+const see = (...rows: object[]): Promise<string> => {
+  h.rows = rows.map((over) => ({
+    id: "ret-1",
+    status: "requested",
+    type: "return",
+    reason: "Too loose",
+    reasonCategory: "size_fit",
+    refundAmount: 70100,
+    photos: [],
+    rejectionReason: null,
+    adminNote: null,
+    qcOutcome: null,
+    createdAt: new Date(),
+    resolvedAt: null,
+    paymentMethod: "prepaid",
+    orderId: "order-1",
+    orderNumber: "AARNA-000123",
+    productTitle: "Aura Dress",
+    quantity: 1,
+    lineTotal: 100000,
+    paidAmount: 80000,
+    discount: 40000,
+    reversePickupAwb: null,
+    outboundAwb: null,
+    replacementReserved: false,
+    ...over,
+  }));
   return render();
-}
+};
 
 async function render() {
   const page = (await AdminReturnsPage({ searchParams: Promise.resolve({}) })) as ReactElement;
@@ -101,15 +99,33 @@ describe("an exchange after inspection", () => {
 
 describe("the courier pickup", () => {
   it("shows its number once booked", async () => {
-    expect(await see({ status: "approved", reversePickupAwb: "PICKUP-1" })).toContain("AWB PICKUP-1");
+    const text = await see({ status: "approved", reversePickupAwb: "PICKUP-1" });
+    expect(text).toContain("AWB PICKUP-1");
+    expect(text).toContain("If Delhivery cancels it, book another");
+    expect(text).not.toContain("No pickup yet");
+    // The courier already has it.
+    const picked = await see({ status: "picked", reversePickupAwb: "PICKUP-1" });
+    expect(picked).toContain("AWB PICKUP-1");
+    expect(picked).not.toContain("book another");
   });
 
-  it("says so when an approved request has none", async () => {
+  it("says to look in Delhivery's panel before booking one, when there's none", async () => {
     const text = await see({ status: "approved" });
-    expect(text).toContain("Pickup not booked");
-    // Delhivery may have booked it all the same: look before trying again.
-    expect(text).toContain("Look for AARNA-000123-RVP in Delhivery's panel first");
-    expect(await see({ status: "requested" })).not.toContain("Pickup not booked");
+    expect(text).toContain("No pickup yet");
+    expect(text).toContain("Look for AARNA-000123 in Delhivery's panel. If no pickup is booked there, book one.");
+    expect(await see({ status: "requested" })).not.toContain("No pickup yet");
+  });
+
+  it("names the pickup on the order's other piece, which may be for this one", async () => {
+    const NAMED = "Pickup PICKUP-1 is booked for this order and shown on its other piece.";
+    const other = { id: "ret-2", reversePickupAwb: "PICKUP-1" };
+    expect(await see({ status: "approved" }, { ...other, status: "approved" })).toContain(NAMED);
+    expect(
+      await see({ status: "approved" }, { id: "ret-3", status: "approved" }, { ...other, status: "picked" }),
+    ).toContain(NAMED);
+    // Not one that's over, and not another order's.
+    expect(await see({ status: "approved" }, { ...other, status: "refunded" })).not.toContain(NAMED);
+    expect(await see({ status: "approved" }, { ...other, status: "approved", orderId: "order-2" })).not.toContain(NAMED);
   });
 });
 

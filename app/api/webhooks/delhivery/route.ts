@@ -96,8 +96,8 @@ export async function POST(req: Request) {
   }
   if (!result.matched && !exchangeResult.matched) {
     // Doesn't necessarily mean anything's wrong — Delhivery pushes status
-    // for reverse pickups too (returns.delhiveryReversePickupId), which
-    // nothing currently tracks — but a real, valid push vanishing with zero
+    // for return pickups too (returns.delhiveryReversePickupId), which only
+    // the 5-minute check looks at (lib/returns/pickups.ts) — but a real, valid push vanishing with zero
     // trace is exactly the failure class this whole status-sync feature
     // exists to catch for orders (see the AARNA-001023 incident in
     // CLAUDE.md). Logged, not alerted — this fires routinely for genuinely
