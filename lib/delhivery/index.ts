@@ -295,16 +295,10 @@ export async function createShipment(
   // reporting a per-shipment failure inside the response body (bad pincode,
   // serviceability issue, etc.) — an HTTP-level success here does NOT mean
   // the shipment was actually accepted. Checking only `pkg.waybill`'s
-  // presence isn't enough either: confirmed live (Aug 12, investigating the
-  // reverse-pickup path below) that Delhivery ECHOES BACK a `waybill` field
-  // even on a genuine per-shipment failure (`status: "Fail"`,
-  // `success: false`) — that exact response shape is what let
-  // requestReversePickup silently save 5 real, completely fake AWBs before
-  // this was caught. This forward path uses the identical response shape
-  // and the identical `!pkg?.waybill`-only check, so it's exposed to the
-  // same risk even though no failure has surfaced here yet in practice —
-  // hardened defensively rather than waiting for it to actually happen on
-  // a real order.
+  // presence isn't enough either: confirmed live (Aug 12, on a refused return
+  // pickup) that Delhivery ECHOES BACK a `waybill` field even on a genuine
+  // per-shipment failure (`status: "Fail"`, `success: false`). Five returns
+  // were given completely fake AWBs that way before it was caught.
   const result = await delhiveryFetch<{
     success?: boolean;
     rmk?: string;
@@ -354,118 +348,43 @@ export async function trackShipment(waybill: string) {
   );
 }
 
-// ── Reverse pickup (returns) ────────────────────────────────────────────────
+// ── Return pickups ─────────────────────────────────────────────────────────
 
-// Registered studio address — same one on every GST invoice
-// (lib/invoice/template.tsx). Reverse pickups return here regardless of
-// which customer address the item ships from, so it's fine to inline
-// rather than plumb through another env var.
-const RETURN_TO = {
-  name: "Aarna Label",
-  address: "No. 3571, 1st H Cross, Behind Girinagar Police Station, Giri Nagar",
-  city: "Bengaluru",
-  state: "Karnataka",
-  pincode: "560085",
-  phone: "7975639485",
-};
-
-export interface ReversePickupInput {
-  orderNumber: string;
-  waybill?: string;
-  customerName: string;
-  customerAddress: string;
-  customerPincode: string;
-  customerCity: string;
-  customerState: string;
-  customerPhone: string;
+export interface ReturnPickup {
+  awb: string;
+  /** "done": the piece is already back at the studio. "cancelled": Delhivery
+   *  cancelled or closed it, so nobody is coming. */
+  state: "open" | "done" | "cancelled";
 }
 
 /**
- * Books a reverse pickup (RVP) — a courier collects the item FROM the
- * customer and delivers it back TO the studio. Same /api/cmu/create.json
- * endpoint as an outbound shipment, but with the roles reversed: `add`/
- * `pin`/`city`/`state`/`phone` describe where the courier picks up FROM
- * (the customer), and `return_*` describes where it's going TO (the
- * studio) — that's what tells Delhivery this is a return, not a delivery.
+ * The pickups booked for an order, where the courier collects a piece FROM the
+ * customer. They're booked in Delhivery's panel (Initiate Return), which files
+ * them under the order's own number, next to the original delivery.
  *
- * Confirmed live (Aug 12) against a real, currently-rejected pickup for a
- * real order: Delhivery's /api/cmu/create.json ECHOES BACK a `waybill`
- * field even when the package genuinely failed (`status: "Fail"`,
- * `success: false`, a real rejection in `remarks`) — including when no
- * waybill was even submitted in the request. A truthy `pkg.waybill` alone
- * is NOT proof of success; every reverse pickup this function ever booked
- * before this fix (5 real returns, going back to Jul 30) turned out to be
- * fake — Delhivery's own tracking API has never heard of any of those
- * AWBs. `status`/`success` must be checked, not just waybill presence —
- * the same class of bug createShipment's own comment already flags for the
- * forward-shipment path.
+ * The site used to try booking them itself, as `<order>-RVP`. Delhivery refused
+ * every one ("wrong shipment type for waybill"), so don't bring that back next
+ * to this: if it ever worked, the customer would get two couriers.
  */
-export async function requestReversePickup(input: ReversePickupInput) {
-  const pickupName = process.env.DELHIVERY_PICKUP_NAME;
-  if (!pickupName) throw new Error("DELHIVERY_PICKUP_NAME not set.");
+export async function findReturnPickups(orderNumber: string): Promise<ReturnPickup[]> {
+  const answer = await delhiveryFetch<{
+    ShipmentData?: {
+      Shipment?: { AWB?: string; OrderType?: string; Status?: { StatusType?: string } };
+    }[];
+    Error?: string;
+  }>(`/api/v1/packages/json/?ref_ids=${encodeURIComponent(orderNumber)}`);
 
-  const waybill = input.waybill ?? (await fetchWaybill());
-
-  const payload = {
-    pickup_location: { name: pickupName },
-    shipments: [
-      {
-        name: input.customerName,
-        order: `${input.orderNumber}-RVP`,
-        waybill,
-        add: input.customerAddress,
-        pin: input.customerPincode,
-        city: input.customerCity,
-        state: input.customerState,
-        country: "India",
-        phone: input.customerPhone,
-        payment_mode: "Pickup",
-        shipment_type: "Return",
-        return_add: RETURN_TO.address,
-        return_pin: RETURN_TO.pincode,
-        return_city: RETURN_TO.city,
-        return_state: RETURN_TO.state,
-        return_country: "India",
-        return_phone: RETURN_TO.phone,
-        return_name: RETURN_TO.name,
-      },
-    ],
-  };
-
-  const body = new URLSearchParams({
-    format: "json",
-    data: JSON.stringify(payload),
-  });
-
-  const result = await delhiveryFetch<{
-    success?: boolean;
-    rmk?: string;
-    packages?: Array<{ waybill?: string; status?: string; remarks?: string[] }>;
-  }>(`/api/cmu/create.json`, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: body.toString(),
-  });
-
-  // Checked against the confirmed failure signal (status "Fail", top-level
-  // success:false) rather than requiring an exact success string — the
-  // live-observed failure response is what's proven, and rejecting on a
-  // known-bad signal is safer than assuming the exact spelling of a
-  // known-good one and risking false negatives on a genuine success.
-  const pkg = result.packages?.[0];
-  const failed =
-    !pkg?.waybill ||
-    result.success === false ||
-    (typeof pkg.status === "string" && pkg.status.toLowerCase() === "fail");
-  if (failed) {
-    throw new Error(
-      `Delhivery reverse pickup failed: ${
-        pkg?.remarks?.join(", ") || result.rmk || "no waybill returned"
-      }`,
-    );
+  if (!answer.ShipmentData) {
+    // How it says it has nothing under this number, e.g. an order sent by Porter.
+    if (/no such waybill or order id/i.test(answer.Error ?? "")) return [];
+    throw new Error(`Delhivery gave no shipments for ${orderNumber}: ${answer.Error ?? "no reason"}`);
   }
 
-  return { waybill: pkg.waybill };
+  return answer.ShipmentData.flatMap(({ Shipment: s }) => {
+    if (!s?.AWB || s.OrderType !== "Pickup") return [];
+    const type = s.Status?.StatusType;
+    return [{ awb: s.AWB, state: type === "CN" ? "cancelled" : type === "DL" ? "done" : "open" }];
+  });
 }
 
 // ── Status mapping (used by the webhook) ────────────────────────────────────

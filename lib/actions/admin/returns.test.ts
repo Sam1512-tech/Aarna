@@ -88,7 +88,6 @@ vi.mock("@/lib/db", () => {
 });
 vi.mock("@/lib/actions/auth", () => ({ requireAdmin: h.requireAdmin }));
 vi.mock("@/lib/delhivery", () => ({
-  requestReversePickup: async () => ({ waybill: "AWB-TEST" }),
   fetchWaybill: h.fetchWaybill,
   createShipment: h.createShipment,
 }));

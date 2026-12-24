@@ -1,6 +1,6 @@
 /**
  * The admin return actions where money, stock or a real parcel is at stake:
- * inspection, refunds, exchange stock, pickups and replacement shipments.
+ * inspection, refunds, exchange stock and replacement shipments.
  *
  * Runs the REAL actions and the real queries behind them against a small
  * in-memory shop that undoes a failed transaction. Razorpay, Delhivery and
@@ -21,9 +21,10 @@ const h = vi.hoisted(() => ({
   messages: [] as { templateKey: string; bodyValues: string[] }[],
   alerts: [] as { event: string; detail: string }[],
   createRefund: vi.fn(),
-  requestReversePickup: vi.fn(),
   fetchWaybill: vi.fn(),
   createShipment: vi.fn(),
+  /** Any other request to Delhivery. */
+  delhivery: vi.fn(),
 }));
 
 vi.mock("@/lib/db", async () => ({
@@ -35,8 +36,8 @@ vi.mock("@/lib/db", async () => ({
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("next/server", () => ({ after: (fn: () => unknown) => fn() }));
 vi.mock("@/lib/actions/auth", () => ({ requireAdmin: async () => ({ id: "admin-1" }) }));
-vi.mock("@/lib/delhivery", () => ({
-  requestReversePickup: h.requestReversePickup,
+vi.mock("@/lib/delhivery", async (orig) => ({
+  ...(await orig<typeof import("@/lib/delhivery")>()),
   fetchWaybill: h.fetchWaybill,
   createShipment: h.createShipment,
 }));
@@ -110,7 +111,10 @@ beforeEach(() => {
     h.refunds.push(refund);
     return refund;
   });
-  h.requestReversePickup.mockReset().mockResolvedValue({ waybill: "PICKUP-1" });
+  h.delhivery.mockReset();
+  vi.stubGlobal("fetch", h.delhivery);
+  vi.stubEnv("DELHIVERY_API_TOKEN", "test-token");
+  vi.stubEnv("DELHIVERY_PICKUP_NAME", "Studio");
   h.fetchWaybill.mockReset().mockResolvedValue("AWB-1");
   h.createShipment.mockReset().mockResolvedValue({ waybill: "AWB-1" });
   vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -534,35 +538,23 @@ describe("approving and rejecting", () => {
     }),
   );
 
-  it("books one pickup and sends one message for two clicks at once", async () => {
+  it("sends one message for two clicks at once", async () => {
     await Promise.allSettled([updateReturnStatus("ret-a", "approved"), updateReturnStatus("ret-a", "approved")]);
-    expect(h.requestReversePickup).toHaveBeenCalledTimes(1);
-    expect(templates()).toEqual(["return_approved"]);
-    expect(ret().delhiveryReversePickupId).toBe("PICKUP-1");
-  });
-
-  it("doesn't book a second pickup when it's moved back and approved again", async () => {
-    await updateReturnStatus("ret-a", "approved");
-    await updateReturnStatus("ret-a", "requested");
-    await updateReturnStatus("ret-a", "approved");
-    expect(h.requestReversePickup).toHaveBeenCalledTimes(1);
     expect(templates()).toEqual(["return_approved"]);
   });
 
-  it("does try again when the first booking failed, and says so on the page meanwhile", async () => {
-    h.requestReversePickup.mockRejectedValueOnce(new ActionError("Delhivery: not serviceable"));
+  it("asks Delhivery for nothing: the pickup is booked in its panel, and two would send two couriers", async () => {
     await updateReturnStatus("ret-a", "approved");
+    for (const call of [h.delhivery, h.fetchWaybill, h.createShipment]) expect(call).not.toHaveBeenCalled();
     expect((await getAdminReturns()).items[0]).toMatchObject({ status: "approved", reversePickupAwb: null });
-
-    await updateReturnStatus("ret-a", "requested");
-    await updateReturnStatus("ret-a", "approved");
-    expect(ret().delhiveryReversePickupId).toBe("PICKUP-1");
   });
 
-  it("tells the admins when a pickup was booked but its number couldn't be saved", async () => {
-    loseNextSave({ delhiveryReversePickupId: "PICKUP-1" });
+  it("doesn't message the customer again when a pickup is booked and it's approved a second time", async () => {
     await updateReturnStatus("ret-a", "approved");
-    expect(h.alerts[0].detail).toContain("PICKUP-1");
+    ret().delhiveryReversePickupId = "PICKUP-1"; // syncReturnPickups found it
+    await updateReturnStatus("ret-a", "requested");
+    await updateReturnStatus("ret-a", "approved");
+    expect(templates()).toEqual(["return_approved"]);
   });
 
   it("tells the customer why in words, and needs a note for 'other'", async () => {
