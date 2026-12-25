@@ -8,7 +8,7 @@ import { fetchWaybill, createShipment } from "@/lib/delhivery";
 import { UnclearBookingError } from "@/lib/delhivery/unclear-booking";
 import { createRefund, razorpayApiErrorDetail } from "@/lib/razorpay";
 import { insertCodRefundCreditNote, updateOrderRefundStatus } from "@/lib/db/queries/orders";
-import { applyStockMovement } from "@/lib/db/queries/inventory";
+import { applyStockMovement, lockVariants } from "@/lib/db/queries/inventory";
 import { postgresErrorCode } from "@/lib/db/postgres-error";
 import {
   findExchangeStock,
@@ -468,7 +468,7 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
   // silently remove that guarantee — recordRefund would then fall into its
   // (non-catastrophic, needsReview-flagged) fallback path instead, but only
   // sometimes and without any signal that the ordering assumption broke.
-  const { row, updated, finalRefund, alreadyRestocked } = await db.transaction(async (tx) => {
+  const { row, updated, finalRefund } = await db.transaction(async (tx) => {
     const [r] = await tx
       .select({
         status: returns.status,
@@ -606,6 +606,8 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
           "No replacement size/colour is recorded for this exchange, so there's nothing to send. Fail the inspection instead, with a refund if one is due, and contact the customer.",
         );
       }
+      // The replacement goes out and the returned piece comes in below.
+      await lockVariants([r.desiredVariantId, r.variantId], tx);
       const reserved = await takeExchangeStock(tx, {
         returnId,
         orderNumber: r.orderNumber,
@@ -617,6 +619,14 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
           `There isn't enough stock of the replacement size/colour (this exchange needs ${r.quantity}) — resolve that before passing QC (restock it, or fail QC and contact the customer).`,
         );
       }
+    }
+
+    // The piece is back and can be sold. Saved together with the result: on its
+    // own it could fail without anyone noticing, and the piece would stay off
+    // sale. If it does fail, trying again reuses the refund already sent.
+    // Not a second time, for an exchange whose first pass was undone.
+    if (input.outcome === "pass" && !alreadyRestocked) {
+      await applyStockMovement([{ variantId: r.variantId, quantity: r.quantity }], 1, "return", r.orderNumber, tx);
     }
 
     const nextStatus = codRefundPending ? "refund_pending" : "refunded";
@@ -641,25 +651,11 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
     // commits. For a refund it has already told us about, it won't come again.
     if (alreadySent) await updateOrderRefundStatus(tx, { id: r.orderId, discount: r.discount });
 
-    return { row: r, updated: u, finalRefund: computedRefund, alreadyRestocked };
+    return { row: r, updated: u, finalRefund: computedRefund };
   });
 
   revalidatePath("/studio/returns");
   revalidatePath("/account/returns");
-
-  if (input.outcome === "pass" && !alreadyRestocked) {
-    // The piece is physically back and passed inspection — restock the
-    // *returned* variant. (An exchange's replacement was taken above.) Not a
-    // second time, for an exchange whose first pass was undone.
-    await applyStockMovement(
-      [{ variantId: row.variantId, quantity: row.quantity }],
-      1,
-      "return",
-      row.orderNumber,
-    ).catch((err) => {
-      console.error("[returns] restock on QC pass failed:", err);
-    });
-  }
 
   if (input.outcome === "fail") {
     // Covers both a partial refund and a full deduction — previously a full
@@ -904,7 +900,7 @@ export async function recordReturnRefundedExternally(
     );
   }
 
-  const { row, updated } = await db.transaction(async (tx) => {
+  const updated = await db.transaction(async (tx) => {
     const [r] = await tx
       .select({
         status: returns.status,
@@ -977,7 +973,11 @@ export async function recordReturnRefundedExternally(
     // this return was settled, so the order's status was worked out without it.
     await updateOrderRefundStatus(tx, { id: r.orderId, discount: r.discount });
 
-    return { row: r, updated: u };
+    if (input.outcome === "pass") {
+      await applyStockMovement([{ variantId: r.variantId, quantity: r.quantity }], 1, "return", r.orderNumber, tx);
+    }
+
+    return u;
   }).catch((err: unknown) => {
     if (postgresErrorCode(err) === "23505") {
       throw new ActionError("That Razorpay refund ID is already recorded on another return");
@@ -987,23 +987,6 @@ export async function recordReturnRefundedExternally(
 
   revalidatePath("/studio/returns");
   revalidatePath("/account/returns");
-
-  if (input.outcome === "pass") {
-    // Best-effort, same reasoning as every other restock call in this
-    // file: the refund already genuinely happened, a bookkeeping failure
-    // here shouldn't look like the whole reconciliation failed.
-    await applyStockMovement(
-      [{ variantId: row.variantId, quantity: row.quantity }],
-      1,
-      "return",
-      row.orderNumber,
-    ).catch((err) => {
-      console.error(
-        `[returns] restock after recording an external refund failed (return ${returnId}):`,
-        err,
-      );
-    });
-  }
 
   await logAdminAction(admin.id, "return.record_external_refund", "return", returnId, {
     outcome: input.outcome,

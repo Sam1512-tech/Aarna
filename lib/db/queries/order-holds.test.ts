@@ -110,8 +110,8 @@ describe("getUnpaidOnlineOrders", () => {
 describe("applyStockMovement", () => {
   it("says how many pieces weren't there to take", async () => {
     h.stock = 1;
-    expect(await applyStockMovement([{ variantId: "v1", quantity: 3 }], -1, "sale", "N")).toEqual({ missing: 2 });
+    expect(await applyStockMovement([{ variantId: "v1", quantity: 3 }], -1, "sale", "N", h.fake.db as never)).toEqual({ missing: 2 });
     h.stock = 5;
-    expect(await applyStockMovement([{ variantId: "v1", quantity: 3 }], -1, "sale", "N")).toEqual({ missing: 0 });
+    expect(await applyStockMovement([{ variantId: "v1", quantity: 3 }], -1, "sale", "N", h.fake.db as never)).toEqual({ missing: 0 });
   });
 });

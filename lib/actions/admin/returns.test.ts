@@ -104,6 +104,7 @@ vi.mock("@/lib/db/queries/orders", () => ({
 }));
 vi.mock("@/lib/db/queries/inventory", () => ({
   applyStockMovement: h.applyStockMovement,
+  lockVariants: async () => {},
   // No replacement put aside yet, in every one of these tests.
   getStockTakenByOrder: async () => [],
 }));
