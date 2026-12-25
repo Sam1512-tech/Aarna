@@ -1,11 +1,12 @@
 "use client";
 
-import { useRef, useState, useTransition } from "react";
+import { useRef, useState } from "react";
 import { ImagePlus, Loader2, Trash2, RefreshCw } from "lucide-react";
 import {
   isWidgetConfigured,
   openCloudinaryWidget,
 } from "@/lib/cloudinary/widget-client";
+import { MAX_PICTURES_AT_ONCE, addInTurn } from "@/lib/images/add-in-turn";
 import { MAX_ORIGINAL_BYTES } from "@/lib/images/prepare-upload";
 
 const ACCEPT = "image/jpeg,image/png,image/webp,image/avif";
@@ -23,8 +24,18 @@ export type UploadImageFn = (file: File) => Promise<{ url: string }>;
 export interface CloudinaryImagePickerProps {
   /** Currently-saved URL. `null` when there's no image yet. */
   value: string | null;
-  onChange: (url: string | null) => void;
+  /** May save the picture itself: it's awaited, and an error it throws is shown here. */
+  onChange: (url: string | null) => void | Promise<void>;
   uploadImage: UploadImageFn;
+  /**
+   * Lets several pictures be picked at once (add-mode only, `value={null}`).
+   * They're uploaded and handed to `onChange` one after the other, in the order
+   * the browser lists them.
+   */
+  multiple?: boolean;
+  /** Called when adding starts and ends, for callers that hold other controls meanwhile. */
+  onStart?: () => void;
+  onDone?: (allAdded: boolean) => void;
   /**
    * Aspect ratio to preview/crop at, as `"width/height"` (e.g. `"4/5"`,
    * `"12/5"`, `"1/1"`). Applied as a real CSS `aspect-ratio` (not a Tailwind
@@ -44,7 +55,8 @@ export interface CloudinaryImagePickerProps {
  * Single-image picker shared by every admin form that stores a Cloudinary
  * image URL: category tiles, banner desktop/mobile images, collection hero
  * images, and (in "always empty" add-mode — pass `value={null}` and handle
- * persistence in `onChange`) each image in a product's gallery. Handles
+ * persistence in `onChange`) the images added to a product's gallery, several at
+ * a time with `multiple`. Handles
  * upload, preview, replace, and remove. Pure presentation — every
  * side-effect goes through props.
  *
@@ -61,14 +73,19 @@ export function CloudinaryImagePicker({
   value,
   onChange,
   uploadImage,
+  multiple = false,
+  onStart,
+  onDone,
   aspect = "4/5",
   label = "Image",
   hint,
   folder = "aarna/admin",
 }: CloudinaryImagePickerProps) {
   const inputRef = useRef<HTMLInputElement>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [pending, startTransition] = useTransition();
+  const [errors, setErrors] = useState<string[]>([]);
+  // Which picture of how many is being added; null when nothing is.
+  const [progress, setProgress] = useState<{ position: number; total: number } | null>(null);
+  const pending = progress !== null;
 
   const [aw, ah] = aspect.split("/").map(Number);
   const aspectStyle =
@@ -86,57 +103,67 @@ export function CloudinaryImagePicker({
    * — no path leaves images off Cloudinary.
    */
   async function pick() {
-    setError(null);
+    setErrors([]);
     if (!isWidgetConfigured()) {
       inputRef.current?.click();
       return;
     }
+    let result: Awaited<ReturnType<typeof openCloudinaryWidget>>;
     try {
       const cropAspectRatio = aspect.replace("/", ":");
-      const result = await openCloudinaryWidget({
+      result = await openCloudinaryWidget({
         folder,
         cropAspectRatio,
         showBrowse: true,
       });
-      if (result) {
-        onChange(result.url);
-      }
     } catch (err) {
       console.warn("[cloudinary-image-picker] widget failed, falling back", err);
       inputRef.current?.click();
+      return;
+    }
+    if (result) {
+      const { url } = result;
+      await addAll([{ name: "Picture" }], () => onChange(url));
     }
   }
 
-  async function handleFile(file: File | null | undefined) {
-    if (!file) return;
-    setError(null);
+  async function addAll<T extends { name: string }>(
+    pictures: T[],
+    add: (picture: T) => Promise<void> | void,
+  ) {
+    setErrors([]);
+    onStart?.();
+    const problems = await addInTurn(pictures, add, (position) =>
+      setProgress({ position, total: pictures.length }),
+    );
+    setProgress(null);
+    setErrors(problems);
+    onDone?.(problems.length === 0);
+  }
 
-    if (!ACCEPT.includes(file.type)) {
-      setError("Please pick a JPG, PNG, WEBP, or AVIF image");
+  function handleFiles(files: File[]) {
+    if (files.length === 0) return;
+    if (files.length > MAX_PICTURES_AT_ONCE) {
+      setErrors([`Pick ${MAX_PICTURES_AT_ONCE} images or fewer at a time`]);
       return;
     }
-    // Anything bigger than ~3.5 MB is shrunk in the browser before upload
-    // (uploadAdminImage), so this only stops an absurdly large original.
-    if (file.size > MAX_ORIGINAL_BYTES) {
-      setError(`${file.name} is over 30 MB`);
-      return;
-    }
-
-    startTransition(async () => {
-      try {
-        const { url } = await uploadImage(file);
-        onChange(url);
-      } catch (err) {
-        setError(
-          err instanceof Error ? err.message : "Upload failed — try again",
-        );
+    void addAll(files, async (file) => {
+      if (!ACCEPT.includes(file.type)) {
+        throw new Error("Please pick a JPG, PNG, WEBP, or AVIF image");
       }
+      // Anything bigger than ~3.5 MB is shrunk in the browser before upload
+      // (uploadAdminImage), so this only stops an absurdly large original.
+      if (file.size > MAX_ORIGINAL_BYTES) {
+        throw new Error(`${file.name} is over 30 MB`);
+      }
+      const { url } = await uploadImage(file);
+      await onChange(url);
     });
   }
 
   function clear() {
-    setError(null);
-    onChange(null);
+    setErrors([]);
+    void onChange(null);
   }
 
   return (
@@ -200,13 +227,20 @@ export function CloudinaryImagePicker({
             disabled={pending}
             className="flex h-full w-full flex-col items-center justify-center gap-2 border border-dashed border-cocoa/25 bg-cream text-cocoa transition duration-500 hover:border-cocoa hover:bg-cocoa/6 disabled:cursor-wait disabled:opacity-50"
           >
-            {pending ? (
-              <Loader2 className="h-6 w-6 animate-spin" aria-hidden="true" />
+            {progress ? (
+              <>
+                <Loader2 className="h-6 w-6 animate-spin" aria-hidden="true" />
+                {progress.total > 1 ? (
+                  <span className="text-[11px] uppercase tracking-[0.18em]">
+                    {`adding ${progress.position} of ${progress.total}…`}
+                  </span>
+                ) : null}
+              </>
             ) : (
               <>
                 <ImagePlus className="h-6 w-6" aria-hidden="true" />
                 <span className="text-[11px] uppercase tracking-[0.18em]">
-                  {pending ? "uploading…" : "add image"}
+                  {multiple ? "add images" : "add image"}
                 </span>
               </>
             )}
@@ -218,15 +252,21 @@ export function CloudinaryImagePicker({
         ref={inputRef}
         type="file"
         accept={ACCEPT}
+        multiple={multiple}
         hidden
         onChange={(e) => {
-          void handleFile(e.target.files?.[0]);
+          // Copied first: clearing the input empties its own list.
+          handleFiles(Array.from(e.target.files ?? []));
           e.target.value = "";
         }}
       />
 
-      {error ? (
-        <p className="mt-2 text-xs text-burnt-red">{error}</p>
+      {errors.length > 0 ? (
+        <div className="mt-2 space-y-1 text-xs text-burnt-red">
+          {errors.map((line, i) => (
+            <p key={i} className="break-words">{line}</p>
+          ))}
+        </div>
       ) : (
         <p className="mt-2 text-[10px] uppercase tracking-[0.14em] text-charcoal/40">
           JPG · PNG · WEBP · AVIF · big photos are resized for you · portrait works best

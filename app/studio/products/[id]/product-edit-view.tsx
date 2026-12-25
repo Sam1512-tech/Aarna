@@ -52,6 +52,7 @@ import {
 } from "@/lib/actions/admin/products";
 import { actionErrorMessage } from "@/lib/action-error";
 import { uploadAdminImage } from "@/lib/cloudinary/upload-client";
+import { MAX_PICTURES_AT_ONCE } from "@/lib/images/add-in-turn";
 import { RUPEE_INPUT_ERROR, paiseToRupeesInput, parseRupeesToPaise } from "@/lib/money";
 
 type ProductStatus = "draft" | "active" | "archived";
@@ -123,7 +124,7 @@ export function ProductEditView({
       <ImagesSection
         productId={product.id}
         images={product.images}
-        onChange={(images) => setProduct((p) => ({ ...p, images }))}
+        onChange={(update) => setProduct((p) => ({ ...p, images: update(p.images) }))}
       />
       <PrintTagsCard variants={product.variants} />
     </div>
@@ -867,40 +868,38 @@ function ImagesSection({
 }: {
   productId: string;
   images: Img[];
-  onChange: (imgs: Img[]) => void;
+  onChange: (update: (images: Img[]) => Img[]) => void;
 }) {
   const [alt, setAlt] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [pending, startTransition] = useTransition();
+  const [saving, startTransition] = useTransition();
+  const [adding, setAdding] = useState(false);
+  const pending = saving || adding;
 
   // The picker is always shown empty (`value={null}`) — this is an
-  // "add another" flow, not an edit-one-slot flow, so it never reflects an
-  // already-saved image back into itself. Each successful pick persists
-  // immediately via addProductImage and the picker resets for the next one.
-  function handlePicked(url: string | null) {
-    if (!url || pending) return;
-    setError(null);
-    startTransition(async () => {
-      try {
-        const created = await addProductImage(productId, {
-          url,
-          altText: alt.trim() || undefined,
-          sortOrder: images.length,
-        });
-        onChange([
-          ...images,
-          {
-            id: created.id,
-            url: created.url,
-            altText: created.altText ?? "",
-            sortOrder: created.sortOrder,
-          },
-        ]);
-        setAlt("");
-      } catch (err) {
-        setError(actionErrorMessage(err, "Couldn't add image"));
-      }
-    });
+  // "add more" flow, not an edit-one-slot flow, so it never reflects an
+  // already-saved image back into itself. Each picked image is saved as soon as
+  // it's uploaded. The server numbers it (after the last one): the images this
+  // was called with don't include the ones just added before it.
+  async function handlePicked(url: string | null) {
+    if (!url) return;
+    try {
+      const created = await addProductImage(productId, {
+        url,
+        altText: alt.trim() || undefined,
+      });
+      onChange((current) => [
+        ...current,
+        {
+          id: created.id,
+          url: created.url,
+          altText: created.altText ?? "",
+          sortOrder: created.sortOrder,
+        },
+      ]);
+    } catch (err) {
+      throw new Error(actionErrorMessage(err, "Couldn't add image"));
+    }
   }
 
   function handleRemove(id: string) {
@@ -908,7 +907,7 @@ function ImagesSection({
     startTransition(async () => {
       try {
         await removeProductImage(id);
-        onChange(images.filter((img) => img.id !== id));
+        onChange((current) => current.filter((img) => img.id !== id));
       } catch (err) {
         setError(actionErrorMessage(err, "Couldn't remove image"));
       }
@@ -936,7 +935,7 @@ function ImagesSection({
     // Show the new order straight away (numbered 0, 1, 2… exactly as the server
     // will store it); put the old one back if the save fails.
     const previous = images;
-    onChange(next.map((img, i) => ({ ...img, sortOrder: i })));
+    onChange(() => next.map((img, i) => ({ ...img, sortOrder: i })));
     setError(null);
     startTransition(async () => {
       try {
@@ -945,7 +944,7 @@ function ImagesSection({
           next.map((img) => img.id),
         );
       } catch (err) {
-        onChange(previous);
+        onChange(() => previous);
         setError(actionErrorMessage(err, "Couldn't save the new order"));
       }
     });
@@ -962,10 +961,20 @@ function ImagesSection({
           value={null}
           onChange={handlePicked}
           uploadImage={(file) => uploadAdminImage(file, "aarna/products")}
+          multiple
+          onStart={() => {
+            setAdding(true);
+            setError(null);
+          }}
+          onDone={(allAdded) => {
+            setAdding(false);
+            // Kept for another try at the ones that failed.
+            if (allAdded) setAlt("");
+          }}
           folder="aarna/products"
           aspect="4/5"
-          label="Add an image"
-          hint="Upload a photo — add as many as you need, one at a time."
+          label="Add images"
+          hint={`Pick one or more images, up to ${MAX_PICTURES_AT_ONCE} at a time. You can change their order below.`}
         />
         <label className="block">
           <span className="text-[11px] font-medium uppercase tracking-[0.18em] text-charcoal/55">
@@ -973,16 +982,21 @@ function ImagesSection({
           </span>
           <input
             value={alt}
+            disabled={adding}
             onChange={(e) => setAlt(e.target.value)}
             placeholder="optional — describes the image for accessibility/SEO"
             className={`mt-3 ${variantInputClass}`}
           />
           <p className="mt-2 text-xs text-charcoal/55">
-            Applies to the next image you add.
+            Applies to all the images you pick next.
           </p>
         </label>
       </div>
-      {pending ? <p className="mt-2 text-xs text-charcoal/55">Saving…</p> : null}
+      {pending ? (
+        <p className="mt-2 text-xs text-charcoal/55">
+          {adding ? "Adding images… keep this page open." : "Saving…"}
+        </p>
+      ) : null}
       {error ? <p className="mt-1 text-xs text-burnt-red">{error}</p> : null}
 
       {images.length === 0 ? (
