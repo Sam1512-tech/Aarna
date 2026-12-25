@@ -94,7 +94,9 @@ vi.mock("@/lib/delhivery", () => ({
 vi.mock("@/lib/razorpay", () => ({
   createRefund: h.createRefund,
   razorpayApiErrorDetail: () => null,
-  getRazorpayClient: () => ({ payments: { fetchMultipleRefund: async () => ({ items: [] }) } }),
+  getRazorpayClient: () => ({
+    payments: { fetch: async () => ({ amount_refunded: 0, refunds: { items: [] } }) },
+  }),
 }));
 vi.mock("@/lib/db/queries/orders", () => ({
   insertCodRefundCreditNote: vi.fn(),
