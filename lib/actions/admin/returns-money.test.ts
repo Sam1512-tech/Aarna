@@ -18,6 +18,8 @@ const h = vi.hoisted(() => ({
   refunds: [] as { id: string; amount: number; status: string; notes: Record<string, string> }[],
   razorpayDown: false,
   razorpayHangs: false,
+  /** Refunded according to the payment's total, but missing from its list. */
+  unlistedRefund: 0,
   messages: [] as { templateKey: string; bodyValues: string[] }[],
   alerts: [] as { event: string; detail: string }[],
   createRefund: vi.fn(),
@@ -46,10 +48,20 @@ vi.mock("@/lib/razorpay", () => ({
   razorpayApiErrorDetail: () => null,
   getRazorpayClient: () => ({
     payments: {
+      // What Razorpay's live account does with this one.
       fetchMultipleRefund: async () => {
+        throw { statusCode: 403, error: { description: "Access is forbidden" } };
+      },
+      fetch: async (_id: string, params?: Record<string, string>) => {
         if (h.razorpayDown) throw new Error("socket hang up");
         if (h.razorpayHangs) return new Promise(() => undefined);
-        return { items: h.refunds };
+        const total = h.refunds
+          .filter((r) => r.status !== "failed")
+          .reduce((sum, r) => sum + r.amount, 0);
+        return {
+          amount_refunded: total + h.unlistedRefund,
+          ...(params?.["expand[]"] === "refunds" ? { refunds: { items: h.refunds } } : {}),
+        };
       },
     },
   }),
@@ -104,6 +116,7 @@ beforeEach(() => {
   h.refunds = [];
   h.razorpayDown = false;
   h.razorpayHangs = false;
+  h.unlistedRefund = 0;
   h.messages = [];
   h.alerts = [];
   h.createRefund.mockReset().mockImplementation(async (_pay, amount, notes) => {
@@ -190,6 +203,13 @@ describe("a prepaid return passes inspection", () => {
 
   it("sends nothing while Razorpay can't be asked whether it was already refunded", async () => {
     h.razorpayDown = true;
+    expect(await message(markReturnQc("ret-a", { outcome: "pass" }))).toMatch(/Try again/);
+    expect(h.createRefund).not.toHaveBeenCalled();
+    expect(ret().status).toBe("received");
+  });
+
+  it("sends nothing when Razorpay's list leaves out some of what was refunded", async () => {
+    h.unlistedRefund = 50000;
     expect(await message(markReturnQc("ret-a", { outcome: "pass" }))).toMatch(/Try again/);
     expect(h.createRefund).not.toHaveBeenCalled();
     expect(ret().status).toBe("received");
