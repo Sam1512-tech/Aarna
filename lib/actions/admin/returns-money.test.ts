@@ -86,6 +86,7 @@ import {
   markReturnQc,
   recordCodRefundSent,
   recordReturnRefundedExternally,
+  undoExchangePass,
   updateReturnStatus,
 } from "./returns";
 
@@ -412,6 +413,16 @@ describe("a Cash on Delivery return", () => {
     expect(h.shop.state.creditNotes).toHaveLength(1);
   });
 
+  it("isn't confirmed while the order's cash was never marked as collected", async () => {
+    Object.assign(ret(), { status: "refund_pending", refundAmount: 70100 });
+    h.shop.state.order.paymentStatus = "cod_pending";
+    expect(await message(recordCodRefundSent("ret-a", {}))).toMatch(/mark cash collected/);
+    expect(h.shop.state.order.paymentStatus).toBe("cod_pending");
+    expect(ret().status).toBe("refund_pending");
+    expect(h.shop.state.refunds).toEqual([]);
+    expect(h.messages).toEqual([]);
+  });
+
   it("explains a reference that is too long, instead of failing for no visible reason", async () => {
     ret().status = "refund_pending";
     expect(await message(recordCodRefundSent("ret-a", { reference: "x".repeat(121) }))).toMatch(/120/);
@@ -496,6 +507,89 @@ describe("an exchange's replacement stock", () => {
     await createExchangeShipment("ret-a");
     expect(h.shop.state.stock.want).toBe(1);
     expect(h.shop.state.movements).toHaveLength(1);
+  });
+});
+
+describe("undoing the approval of an exchange", () => {
+  const passed = async (order: Record<string, unknown> = {}) => {
+    open(
+      {
+        items: [item("a", 100000, 2)],
+        returns: [returnOf("a", { type: "exchange", desiredVariantId: "want", refundAmount: 200000 })],
+        stock: { "variant-of-a": 0, want: 3 },
+      },
+      order,
+    );
+    await markReturnQc("ret-a", { outcome: "pass" });
+    expect(h.shop.state.stock).toEqual({ "variant-of-a": 2, want: 1 });
+  };
+
+  it("puts the whole replacement back on sale and reopens the request, telling nobody", async () => {
+    await passed({ discount: 40000 });
+    await undoExchangePass("ret-a");
+
+    expect(h.shop.state.stock).toEqual({ "variant-of-a": 2, want: 3 });
+    // 0 since the pass; now what was paid after the coupon, so a refund can be given.
+    expect(ret()).toMatchObject({ status: "received", qcOutcome: null, resolvedAt: null, refundAmount: 160000 });
+    expect((await getAdminReturns()).items[0]).toMatchObject({ replacementReserved: false, passUndone: true });
+    expect(h.messages).toEqual([]);
+    expect(h.createRefund).not.toHaveBeenCalled();
+  });
+
+  it("then lets it fail with a refund", async () => {
+    await passed();
+    await undoExchangePass("ret-a");
+    await markReturnQc("ret-a", { outcome: "fail", partialPercent: 100, note: NOTE });
+    expect(h.refunds.map((r) => r.amount)).toEqual([200000]);
+    expect(h.shop.state.stock).toEqual({ "variant-of-a": 2, want: 3 });
+  });
+
+  it("then lets it pass again: the replacement is held again, the returned piece not added twice", async () => {
+    await passed();
+    await undoExchangePass("ret-a");
+    await markReturnQc("ret-a", { outcome: "pass" });
+    expect(h.shop.state.stock).toEqual({ "variant-of-a": 2, want: 1 });
+    expect((await getAdminReturns()).items[0]).toMatchObject({ replacementReserved: true, passUndone: false });
+
+    await createExchangeShipment("ret-a");
+    expect(h.shop.state.stock.want).toBe(1);
+  });
+
+  it("gives the stock back once for two clicks at once", async () => {
+    await passed();
+    const results = await Promise.allSettled([undoExchangePass("ret-a"), undoExchangePass("ret-a")]);
+    expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(h.shop.state.stock.want).toBe(3);
+  });
+
+  it("reads the request with a lock, and changes it and the stock in one transaction", async () => {
+    await passed();
+    const before = h.shop.queries.length;
+    await undoExchangePass("ret-a");
+    const mine = h.shop.queries.slice(before);
+    expect(mine[0]).toMatchObject({ op: "select", table: "returns", forUpdate: true });
+    expect(mine[0].tx).not.toBeNull();
+    expect(mine.every((q) => q.tx === mine[0].tx)).toBe(true);
+  });
+
+  it.each([
+    ["one that was sent", { outboundAwb: "MANUAL:Porter" }, /already sent/],
+    ["one whose booking never finished saving", { outboundAwb: "PENDING" }, /already sent or/],
+    ["one that failed", { qcOutcome: "fail" as const }, /that passed/],
+    ["one still waiting for inspection", { status: "received", qcOutcome: null }, /that passed/],
+    ["a return", { type: "return" as const }, /Only an exchange/],
+  ])("is refused for %s", async (_name, over, text) => {
+    await passed();
+    Object.assign(ret(), over);
+    expect(await message(undoExchangePass("ret-a"))).toMatch(text);
+    expect(h.shop.state.stock.want).toBe(1);
+  });
+
+  it("is refused when nothing was put aside, so the returned piece can't be added twice", async () => {
+    await passed();
+    h.shop.state.movements = [];
+    expect(await message(undoExchangePass("ret-a"))).toMatch(/nothing to undo/);
+    expect(ret().status).toBe("refunded");
   });
 });
 

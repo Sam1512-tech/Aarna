@@ -23,6 +23,9 @@ export interface ReturnQcPanelProps {
     refundAnyway?: boolean;
   }) => Promise<void>;
   type: "return" | "exchange";
+  /** An exchange that passed before and had that undone: the piece the customer
+   *  sent back went on sale then, and still is. */
+  passUndone?: boolean;
 }
 
 /**
@@ -39,6 +42,7 @@ export function ReturnQcPanel({
   returnShippingFee,
   onSubmit,
   type,
+  passUndone = false,
 }: ReturnQcPanelProps) {
   const [outcome, setOutcome] = useState<"pass" | "fail" | null>(null);
   const [amountMode, setAmountMode] = useState<"percent" | "exact">("percent");
@@ -98,6 +102,13 @@ export function ReturnQcPanel({
         <p className="mt-1 text-xs leading-5 text-charcoal/60">
           Refund shown is after the {formatINR(returnShippingFee)} return
           shipping fee.
+        </p>
+      ) : null}
+      {passUndone ? (
+        <p className="mt-1 text-xs leading-5 text-charcoal/60">
+          This passed before, so the piece the customer sent back is already in
+          stock. If it can&apos;t be sold or goes back to them, take it out in
+          Inventory.
         </p>
       ) : null}
 
@@ -160,8 +171,9 @@ export function ReturnQcPanel({
       {outcome === "fail" ? (
         <div className="mt-4 space-y-3 rounded-xl border border-cocoa/12 bg-cream/70 px-4 py-3">
           <p className="text-xs leading-5 text-charcoal/60">
-            The customer is told the piece failed inspection, and it does not go
-            back into stock.
+            {passUndone
+              ? "The customer is told the piece failed inspection."
+              : "The customer is told the piece failed inspection, and it does not go back into stock."}
             {type === "return"
               ? " Only for a piece you can't resell: any coupon and the return shipping are already taken off the refund, so there's no need to fail a good one to correct the amount."
               : ""}

@@ -15,6 +15,7 @@ import { RecordExternalRefundTrigger } from "@/components/admin/record-external-
 import { ShipExchangeTrigger } from "@/components/admin/ship-exchange-trigger";
 import { ShipExchangeManuallyTrigger } from "@/components/admin/ship-exchange-manually-trigger";
 import { MarkExchangeDeliveredTrigger } from "@/components/admin/mark-exchange-delivered-trigger";
+import { UndoExchangePassTrigger } from "@/components/admin/undo-exchange-pass-trigger";
 import { isManualShipmentRef } from "@/lib/returns/manual-shipment";
 import { RecordCodRefundTrigger } from "@/components/admin/record-cod-refund-trigger";
 import { REJECT_REASONS } from "@/lib/returns/reject-reasons";
@@ -460,6 +461,7 @@ export default async function AdminReturnsPage({
                         refundAmount={r.refundAmount ?? r.paidAmount}
                         returnShippingFee={shippingFee}
                         type={r.type as "return" | "exchange"}
+                        passUndone={r.passUndone}
                       />
                       {/* COD has no Razorpay refund; its UPI refund is
                           confirmed after the inspection, below. */}
@@ -472,7 +474,20 @@ export default async function AdminReturnsPage({
                     </>
                   ) : null}
 
-                  {r.status === "refund_pending" ? (
+                  {/* recordCodRefundSent refuses until the cash is marked, so
+                      say it before the money is sent. */}
+                  {r.status === "refund_pending" && r.paymentStatus === "cod_pending" ? (
+                    <div className="mt-4 rounded-xl border border-burnt-red/20 bg-burnt-red/4 px-4 py-3">
+                      <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-burnt-red">
+                        Cash not marked as collected
+                      </p>
+                      <p className="mt-1.5 text-sm leading-6 text-charcoal/70">
+                        {`Don't send the refund yet. Open ${r.orderNumber} above and press "mark cash collected" once you have the cash. You can then send and confirm the refund here.`}
+                      </p>
+                    </div>
+                  ) : null}
+
+                  {r.status === "refund_pending" && r.paymentStatus !== "cod_pending" ? (
                     <RecordCodRefundTrigger returnId={r.id} refundUpiId={r.refundUpiId} />
                   ) : null}
 
@@ -480,6 +495,10 @@ export default async function AdminReturnsPage({
                     <>
                       <ShipExchangeTrigger returnId={r.id} />
                       <ShipExchangeManuallyTrigger returnId={r.id} />
+                      {/* Only a held replacement can be given back. */}
+                      {r.replacementReserved ? (
+                        <UndoExchangePassTrigger returnId={r.id} />
+                      ) : null}
                     </>
                   ) : null}
 

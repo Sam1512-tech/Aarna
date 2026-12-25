@@ -10,11 +10,13 @@ export function ReturnQcTrigger({
   refundAmount,
   returnShippingFee,
   type,
+  passUndone,
 }: {
   returnId: string;
   refundAmount: number;
   returnShippingFee: number;
   type: "return" | "exchange";
+  passUndone: boolean;
 }) {
   const router = useRouter();
 
@@ -23,6 +25,7 @@ export function ReturnQcTrigger({
       refundAmount={refundAmount}
       returnShippingFee={returnShippingFee}
       type={type}
+      passUndone={passUndone}
       onSubmit={async (payload) => {
         try {
           await markReturnQc(returnId, payload);

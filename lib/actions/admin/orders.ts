@@ -821,7 +821,7 @@ async function countCollectedOrder(order: {
 
 /**
  * Manual fallback for COD's automatic "cash collected" confirmation
- * (applyDelhiveryStatus's own newly-delivered branch, lib/db/queries/orders.ts) —
+ * (applyDelhiveryStatus, lib/db/queries/orders.ts) —
  * that already flips cod_pending -> paid the moment Delhivery confirms
  * delivery, so this button is redundant in the normal case by the time an
  * admin looks. It exists for an order set to delivered by hand before the cash

@@ -1,4 +1,4 @@
-import { eq, sql, type SQL } from "drizzle-orm";
+import { and, eq, gt, or, sql, type SQL } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
 import {
   COUNTED_PAYMENT_STATUSES,
@@ -9,7 +9,7 @@ import {
   type CustomerFilter,
 } from "@/lib/loyalty/fourth-order";
 
-const { orders, customers } = schema;
+const { orders, customers, messageLog } = schema;
 
 /**
  * What these queries need from a database handle — `db` in production, a
@@ -117,56 +117,105 @@ export interface FourthOrderMilestone {
   paymentMethod: "prepaid" | "cod";
 }
 
+/** message_log.template_key of the "4th order" email to the shop owner. */
+const FOURTH_ORDER_ALERT = "fourth_order_alert";
+
 /**
- * Null unless this order is its customer's 4th counted order. Called right
- * after an order starts counting (paid / COD delivered) to decide whether to
- * tell the admins. Because the ranking is derived from the data, not stored,
- * calling it twice for the same order gives the same answer — the "only once"
- * guarantee comes from its callers, which only run on the single committed
- * transition that makes the order count.
+ * Called when `orderId` has started to count (paid / COD cash collected): its
+ * customer's 4th order, if the shop owner still has to be told about it, or
+ * null. Handing it out records it in message_log, so each customer is announced
+ * once. The caller then says how the email went (finishFourthOrderAlert).
+ *
+ * The 4th order needn't be `orderId`. A COD order whose cash is marked days
+ * after its delivery is ranked by the delivery, in front of newer orders, and
+ * two orders can start to count in the same moment. So this asks "has the
+ * customer reached 4, and was that announced?", never "is this one the 4th?".
  */
-export async function getFourthOrderMilestone(
+export async function claimFourthOrderAlert(
   orderId: string,
-  exec: LoyaltyDb = db,
-): Promise<FourthOrderMilestone | null> {
-  const [order] = await exec
-    .select({
-      id: orders.id,
-      orderNumber: orders.orderNumber,
-      customerId: orders.customerId,
-      email: orders.email,
-      phone: orders.phone,
-      total: orders.total,
-      paymentMethod: orders.paymentMethod,
-    })
-    .from(orders)
-    .where(eq(orders.id, orderId))
-    .limit(1);
-  if (!order?.customerId) return null;
+  toAddress: string,
+): Promise<(FourthOrderMilestone & { logId: number }) | null> {
+  return db.transaction(async (tx) => {
+    const [counted] = await tx
+      .select({ customerId: orders.customerId })
+      .from(orders)
+      .where(eq(orders.id, orderId))
+      .limit(1);
+    const customerId = counted?.customerId;
+    if (!customerId) return null;
 
-  const ranked = (await exec.execute(sql`
-    with ranked as (${rankedCountedOrders(sql`o.customer_id = ${order.customerId}`)})
-    select id, qualified_at, rn from ranked where id = ${orderId}
-  `)) as unknown as RankedRow[];
-  const me = ranked[0];
-  if (!me || !isFourthOrderMilestone(me.rn, me.qualified_at)) return null;
+    // One at a time per customer: the second then sees what the first recorded.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`fourth-order:${customerId}`}))`);
 
-  const [customer] = await exec
-    .select({ fullName: customers.fullName, email: customers.email, phone: customers.phone })
-    .from(customers)
-    .where(eq(customers.id, order.customerId))
-    .limit(1);
+    const [fourth] = (await tx.execute(sql`
+      with ranked as (${rankedCountedOrders(sql`o.customer_id = ${customerId}`)})
+      select id, qualified_at, rn from ranked where rn = ${FOURTH_ORDER_RANK}
+    `)) as unknown as RankedRow[];
+    if (!fourth || !isFourthOrderMilestone(fourth.rn, fourth.qualified_at)) return null;
 
-  return {
-    orderId: order.id,
-    orderNumber: order.orderNumber,
-    customerId: order.customerId,
-    customerName: customer?.fullName ?? null,
-    email: customer?.email ?? order.email,
-    phone: customer?.phone ?? order.phone,
-    total: order.total,
-    paymentMethod: order.paymentMethod,
-  };
+    // One that failed, or was cut off before its email went out (still "queued"
+    // long after), doesn't count: the customer's next order tries again.
+    const [told] = await tx
+      .select({ id: messageLog.id })
+      .from(messageLog)
+      .innerJoin(orders, eq(orders.id, messageLog.orderId))
+      .where(
+        and(
+          eq(messageLog.templateKey, FOURTH_ORDER_ALERT),
+          or(
+            eq(messageLog.status, "sent"),
+            and(
+              eq(messageLog.status, "queued"),
+              gt(messageLog.createdAt, sql`now() - interval '10 minutes'`),
+            ),
+          ),
+          eq(orders.customerId, customerId),
+        ),
+      )
+      .limit(1);
+    if (told) return null;
+
+    const [order] = await tx
+      .select({
+        orderNumber: orders.orderNumber,
+        email: orders.email,
+        phone: orders.phone,
+        total: orders.total,
+        paymentMethod: orders.paymentMethod,
+      })
+      .from(orders)
+      .where(eq(orders.id, fourth.id))
+      .limit(1);
+    const [customer] = await tx
+      .select({ fullName: customers.fullName, email: customers.email, phone: customers.phone })
+      .from(customers)
+      .where(eq(customers.id, customerId))
+      .limit(1);
+    const [log] = await tx
+      .insert(messageLog)
+      .values({ channel: "email", toAddress, templateKey: FOURTH_ORDER_ALERT, orderId: fourth.id })
+      .returning({ id: messageLog.id });
+
+    return {
+      logId: log.id,
+      orderId: fourth.id,
+      orderNumber: order.orderNumber,
+      customerId,
+      customerName: customer?.fullName ?? null,
+      email: customer?.email ?? order.email,
+      phone: customer?.phone ?? order.phone,
+      total: order.total,
+      paymentMethod: order.paymentMethod,
+    };
+  });
+}
+
+/** Records whether the email claimed above was sent. */
+export async function finishFourthOrderAlert(logId: number, sent: boolean): Promise<void> {
+  await db
+    .update(messageLog)
+    .set({ status: sent ? "sent" : "failed", updatedAt: new Date() })
+    .where(eq(messageLog.id, logId));
 }
 
 export interface CustomerOrderSummary {

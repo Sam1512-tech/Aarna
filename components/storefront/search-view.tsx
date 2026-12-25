@@ -251,7 +251,7 @@ export function SearchView({
               <section>
                 <SectionLabel>
                   {matchedProducts.length}{" "}
-                  {matchedProducts.length === 1 ? "result" : "results"} for
+                  {matchedProducts.length === 1 ? "result" : "results"} for{" "}
                   &ldquo;{trimmed}&rdquo;
                 </SectionLabel>
                 <div className="mt-7 grid grid-cols-2 gap-x-5 gap-y-9 sm:grid-cols-3 lg:grid-cols-4">

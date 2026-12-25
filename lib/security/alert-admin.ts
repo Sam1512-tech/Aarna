@@ -73,6 +73,8 @@ export async function alertAdminSuspiciousActivity(context: {
  * absolute URL shown as a button-style link under them. `to`, when given,
  * sends to exactly those addresses INSTEAD of every admin (e.g. a message
  * meant for the shop owner only) — the admin list is not read at all then.
+ *
+ * Returns whether the email was accepted for sending.
  */
 export async function emailAdmins(message: {
   subject: string;
@@ -80,12 +82,12 @@ export async function emailAdmins(message: {
   lines: string[];
   link?: { href: string; label: string };
   to?: string[];
-}): Promise<void> {
+}): Promise<boolean> {
   try {
     const resend = getResendClient();
     if (!resend) {
       console.warn("[alert-admin] RESEND_API_KEY not set — admin email not sent:", message.subject);
-      return;
+      return false;
     }
 
     const recipientEmails =
@@ -94,7 +96,7 @@ export async function emailAdmins(message: {
         : (await db.select({ email: admins.email }).from(admins)).map((r) => r.email);
     if (recipientEmails.length === 0) {
       console.error("[alert-admin] no admins to email — admin email not sent:", message.subject);
-      return;
+      return false;
     }
 
     const paragraphs = message.lines.map((l) => `<p>${escapeHtml(l)}</p>`).join("");
@@ -114,8 +116,10 @@ export async function emailAdmins(message: {
       `,
     });
     if (error) console.error("[alert-admin] admin email not sent:", message.subject, error);
+    return !error;
   } catch (err) {
     console.error("[alert-admin] failed to send admin email:", err);
+    return false;
   }
 }
 

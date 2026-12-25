@@ -56,6 +56,18 @@ it("says there is nothing to refund on a cancelled COD order", () => {
   expect(html).not.toContain("refund due");
 });
 
+it("asks for the cash only while it is due", () => {
+  const cod = (over: Partial<Order>) => page({ paymentMethod: "cod", fulfillmentStatus: "delivered", ...over });
+  const DUE = "marked as collected. Press this once you have it.";
+  const AUTOMATIC = "own delivered update also marks it";
+  expect(cod({ paymentStatus: "cod_pending", awbNumber: "WB1" })).toContain(DUE);
+  expect(cod({ paymentStatus: "cod_pending", awbNumber: "WB1" })).toContain(AUTOMATIC);
+  // Nothing reports a delivery Delhivery didn't make.
+  expect(cod({ paymentStatus: "cod_pending", awbNumber: "MANUAL:Porter" })).not.toContain(AUTOMATIC);
+  expect(cod({ paymentStatus: "cod_pending", awbNumber: null })).not.toContain(AUTOMATIC);
+  expect(cod({ paymentStatus: "partially_refunded", awbNumber: "WB1" })).not.toContain(DUE);
+});
+
 it("offers the confirmation email again only while the order stands", () => {
   expect(page({})).toMatch(/resend confirmation/i);
   expect(page({ fulfillmentStatus: "cancelled" })).not.toMatch(/resend confirmation/i);
