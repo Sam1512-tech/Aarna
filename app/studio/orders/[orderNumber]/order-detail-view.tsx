@@ -780,7 +780,9 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
                   ? refund.text
                   : order.fulfillmentStatus !== "delivered"
                     ? "Confirms automatically once Delhivery reports this order delivered. If you set it to delivered yourself, you'll be asked about the cash."
-                    : "Delivered, but the cash isn't marked as collected. Press this once you have it."}
+                    : !cashDue
+                      ? "The cash was collected. This order has been refunded since, in full or in part."
+                      : `Delivered, but the cash isn't marked as collected. Press this once you have it.${hasRealAwb && !isManualAwb ? " Delhivery's own delivered update also marks it." : ""}`}
             </p>
           </Card>
         ) : null}

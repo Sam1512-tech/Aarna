@@ -81,6 +81,20 @@ describe("an exchange after inspection", () => {
     expect(text).not.toContain("Out of stock");
   });
 
+  it("that passed can have its approval undone only while the replacement is held", async () => {
+    const PASSED = { ...EXCHANGE, status: "refunded", qcOutcome: "pass" };
+    const UNDO = "Replacement not going out?";
+    expect(await see({ ...PASSED, replacementReserved: true })).toContain(UNDO);
+    expect(await see({ ...PASSED, replacementReserved: false })).not.toContain(UNDO);
+    expect(await see({ ...PASSED, replacementReserved: true, outboundAwb: "PENDING" })).not.toContain(UNDO);
+  });
+
+  it("that was undone says the customer's piece is already in stock", async () => {
+    const IN_STOCK = "already in stock";
+    expect(await see({ ...EXCHANGE, status: "received", passUndone: true })).toContain(IN_STOCK);
+    expect(await see({ ...EXCHANGE, status: "received", passUndone: false })).not.toContain(IN_STOCK);
+  });
+
   it("that failed can't be, and says why", async () => {
     const text = await see({ ...EXCHANGE, status: "refunded", qcOutcome: "fail", adminNote: "Marks on the collar" });
     expect(text).not.toMatch(SHIP);
@@ -138,6 +152,17 @@ describe("money", () => {
 
   it("promises no refund on a rejected request", async () => {
     expect(await see({ status: "rejected", rejectionReason: "not_eligible" })).not.toContain("Refund ₹");
+  });
+
+  it("asks for the cash to be marked before a Cash on Delivery refund is sent", async () => {
+    const COD = { paymentMethod: "cod", status: "refund_pending", qcOutcome: "pass" };
+    const due = await see({ ...COD, paymentStatus: "cod_pending" });
+    expect(due).toContain("Cash not marked as collected");
+    expect(due).not.toContain("Mark refund sent");
+
+    const paid = await see({ ...COD, paymentStatus: "paid" });
+    expect(paid).toContain("Mark refund sent");
+    expect(paid).not.toContain("Cash not marked");
   });
 
   it("offers to record a dashboard refund only where Razorpay was used", async () => {

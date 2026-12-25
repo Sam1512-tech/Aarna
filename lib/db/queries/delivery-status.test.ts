@@ -59,7 +59,9 @@ function answer(q: FakeQuery) {
   if (q.table !== "orders") return [];
   const id = /"orders"\."id" = '([^']*)'/.exec(q.where)?.[1];
   const awb = /"orders"\."awb_number" = '([^']*)'/.exec(q.where)?.[1];
-  const payment = /"orders"\."payment_status" = '([^']*)'/.exec(q.where)?.[1];
+  // Only the cash UPDATE is guarded by it alone; the sweep has it in an "or".
+  const payment =
+    q.op === "update" ? /"orders"\."payment_status" = '([^']*)'/.exec(q.where)?.[1] : undefined;
   const matching = h.orders.filter(
     (o) =>
       (!id || o.id === id) && (!awb || o.awbNumber === awb) && (!payment || o.paymentStatus === payment),
@@ -120,6 +122,16 @@ describe("applyDelhiveryStatus", () => {
     expect(h.notifyIfFourthOrder).not.toHaveBeenCalled();
   });
 
+  it("marks the cash when the update comes after an admin set it to delivered, without a second message", async () => {
+    given({ ...COD, fulfillmentStatus: "delivered", deliveredAt: new Date("2026-12-20") });
+    expect(await delivered()).toMatchObject({ applied: true, newlyDelivered: false });
+    await delivered();
+
+    expect(h.orders[0]).toMatchObject({ paymentStatus: "paid", deliveredAt: new Date("2026-12-20") });
+    expect(h.notifyIfFourthOrder).toHaveBeenCalledTimes(1);
+    expect(h.notifyWhatsApp).not.toHaveBeenCalled();
+  });
+
   it("moves both orders if an old mistake left one AWB on two", async () => {
     given({ fulfillmentStatus: "delivered" }, { id: "o2", orderNumber: "AARNA-2", ...COD });
     await delivered();
@@ -154,5 +166,14 @@ describe("syncInFlightShipmentStatuses", () => {
     expect(where).toContain(`"orders"."awb_number" <> 'PENDING'`);
     expect(h.trackShipment.mock.calls).toEqual([["WB1"]]);
     expect(h.orders[0].fulfillmentStatus).toBe("delivered");
+  });
+
+  it("also asks about delivered orders whose cash is still due, and only those", async () => {
+    given({ ...COD, fulfillmentStatus: "delivered" });
+    await syncInFlightShipmentStatuses();
+    expect(h.fake.queries[0].where).toContain(
+      `("orders"."fulfillment_status" in ('shipped', 'out_for_delivery') or ("orders"."fulfillment_status" = 'delivered' and "orders"."payment_status" = 'cod_pending' and "orders"."delivered_at" > now() - interval '30 days'))`,
+    );
+    expect(h.orders[0].paymentStatus).toBe("paid");
   });
 });

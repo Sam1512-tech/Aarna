@@ -160,7 +160,7 @@ export function AccountMobileSignin({ linkedMasked }: AccountMobileSigninProps) 
         <div className="mt-4 space-y-4">
           {linkedMasked ? (
             <p className="text-sm leading-6 text-charcoal/72">
-              You can sign in with <span className="font-medium text-charcoal">{linkedMasked}</span> —
+              You can sign in with <span className="font-medium text-charcoal">{linkedMasked}</span> —{" "}
               we&apos;ll text you a one-time code.
             </p>
           ) : (

@@ -102,7 +102,11 @@ vi.mock("@/lib/db/queries/orders", () => ({
   insertCodRefundCreditNote: vi.fn(),
   updateOrderRefundStatus: vi.fn(),
 }));
-vi.mock("@/lib/db/queries/inventory", () => ({ applyStockMovement: h.applyStockMovement }));
+vi.mock("@/lib/db/queries/inventory", () => ({
+  applyStockMovement: h.applyStockMovement,
+  // No replacement put aside yet, in every one of these tests.
+  getStockTakenByOrder: async () => [],
+}));
 vi.mock("@/lib/whatsapp/notify", async (orig) => ({
   ...(await orig<typeof import("@/lib/whatsapp/notify")>()),
   notifyWhatsApp: h.notifyWhatsApp,

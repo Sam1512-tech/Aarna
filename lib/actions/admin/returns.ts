@@ -10,7 +10,12 @@ import { createRefund, razorpayApiErrorDetail } from "@/lib/razorpay";
 import { insertCodRefundCreditNote, updateOrderRefundStatus } from "@/lib/db/queries/orders";
 import { applyStockMovement } from "@/lib/db/queries/inventory";
 import { postgresErrorCode } from "@/lib/db/postgres-error";
-import { findReservedExchanges, takeExchangeStock } from "@/lib/returns/exchange-stock";
+import {
+  findExchangeStock,
+  hasPassedBefore,
+  releaseExchangeStock,
+  takeExchangeStock,
+} from "@/lib/returns/exchange-stock";
 import { findSentRefunds } from "@/lib/returns/existing-refund";
 import { COD_REFERENCE_MAX, RAZORPAY_REFUND_ID_MAX } from "@/lib/returns/limits";
 import {
@@ -137,6 +142,7 @@ export async function getAdminReturns(filters: AdminReturnFilters = {}) {
         // return's money is headed; codRefundReference is the admin's own
         // optional note once recordCodRefundSent confirms it was sent.
         paymentMethod: orders.paymentMethod,
+        paymentStatus: orders.paymentStatus,
         refundUpiId: returns.refundUpiId,
         codRefundReference: returns.codRefundReference,
         orderId: orders.id,
@@ -180,10 +186,15 @@ export async function getAdminReturns(filters: AdminReturnFilters = {}) {
       .where(whereClause),
   ]);
 
-  const [paid, reserved] = await Promise.all([
+  const [paid, exchangeStock] = await Promise.all([
     getPaidPerItem(items.map((i) => ({ id: i.orderId, discount: i.discount }))),
-    findReservedExchanges(
-      items.filter((i) => i.type === "exchange" && i.status === "refunded" && !i.outboundAwb),
+    findExchangeStock(
+      items.filter(
+        (i) =>
+          i.type === "exchange" &&
+          (i.status === "refunded" || i.status === "received") &&
+          !i.outboundAwb,
+      ),
     ),
   ]);
 
@@ -196,7 +207,10 @@ export async function getAdminReturns(filters: AdminReturnFilters = {}) {
         paidAmount,
         refundAmount: refundOf({ ...i, paidAmount }),
         /** The replacement's stock is already taken, so it can't sell out. */
-        replacementReserved: reserved.has(i.id),
+        replacementReserved: exchangeStock.get(i.id) === "held",
+        /** It passed once and that was undone (undoExchangePass): the piece the
+         *  customer sent back is already on sale. */
+        passUndone: exchangeStock.get(i.id) === "released",
       };
     }),
     total: totalRows[0]?.count ?? 0,
@@ -454,7 +468,7 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
   // silently remove that guarantee — recordRefund would then fall into its
   // (non-catastrophic, needsReview-flagged) fallback path instead, but only
   // sometimes and without any signal that the ordering assumption broke.
-  const { row, updated, finalRefund } = await db.transaction(async (tx) => {
+  const { row, updated, finalRefund, alreadyRestocked } = await db.transaction(async (tx) => {
     const [r] = await tx
       .select({
         status: returns.status,
@@ -584,7 +598,9 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
     // now, all of it, or don't pass. Before this it was only taken when it
     // shipped, and could sell to someone else in between. After the Razorpay
     // check above, so a slow answer doesn't hold up someone buying that size.
+    let alreadyRestocked = false;
     if (input.outcome === "pass" && r.type === "exchange") {
+      alreadyRestocked = await hasPassedBefore(tx, { returnId, orderNumber: r.orderNumber });
       if (!r.desiredVariantId) {
         throw new ActionError(
           "No replacement size/colour is recorded for this exchange, so there's nothing to send. Fail the inspection instead, with a refund if one is due, and contact the customer.",
@@ -625,15 +641,16 @@ export async function markReturnQc(returnId: string, input: MarkReturnQcInput) {
     // commits. For a refund it has already told us about, it won't come again.
     if (alreadySent) await updateOrderRefundStatus(tx, { id: r.orderId, discount: r.discount });
 
-    return { row: r, updated: u, finalRefund: computedRefund };
+    return { row: r, updated: u, finalRefund: computedRefund, alreadyRestocked };
   });
 
   revalidatePath("/studio/returns");
   revalidatePath("/account/returns");
 
-  if (input.outcome === "pass") {
+  if (input.outcome === "pass" && !alreadyRestocked) {
     // The piece is physically back and passed inspection — restock the
-    // *returned* variant. (An exchange's replacement was taken above.)
+    // *returned* variant. (An exchange's replacement was taken above.) Not a
+    // second time, for an exchange whose first pass was undone.
     await applyStockMovement(
       [{ variantId: row.variantId, quantity: row.quantity }],
       1,
@@ -733,6 +750,7 @@ export async function recordCodRefundSent(
         orderId: orders.id,
         discount: orders.discount,
         orderNumber: orders.orderNumber,
+        paymentStatus: orders.paymentStatus,
         phone: orders.phone,
         whatsappOptIn: orders.whatsappOptIn,
         shippingAddress: orders.shippingAddress,
@@ -746,6 +764,14 @@ export async function recordCodRefundSent(
     if (r.status !== "refund_pending") {
       throw new ActionError(
         `This return is "${r.status}", not awaiting a COD refund confirmation`,
+      );
+    }
+    // The refund replaces the order's payment status. If the cash was never
+    // marked as collected, "mark cash collected" would refuse from then on, and
+    // the order's coupon and the customer's 4th order would never be counted.
+    if (r.paymentStatus === "cod_pending") {
+      throw new ActionError(
+        `The cash for ${r.orderNumber} isn't marked as collected yet. Open the order, press "mark cash collected", then confirm this refund. Nothing was saved.`,
       );
     }
 
@@ -985,6 +1011,79 @@ export async function recordReturnRefundedExternally(
   });
 
   return updated;
+}
+
+/**
+ * Takes back the pass of an exchange whose replacement isn't going out after
+ * all: the customer wants the money instead, the replacement turned out faulty,
+ * or Pass was pressed by mistake. The replacement goes back on sale and the
+ * request back to "received", where it can be passed again or failed with a
+ * refund (the only way an exchange pays one). Moves no money, sends no message.
+ *
+ * The piece the customer sent back stays on sale: it did pass. markReturnQc
+ * doesn't add it a second time.
+ *
+ * Only before anything was sent. Locked like markReturnQc, so shipping the
+ * replacement (claimExchangeShipment) and this can't both win.
+ */
+export async function undoExchangePass(returnId: string): Promise<{ ok: true }> {
+  const admin = await requireAdmin();
+
+  await db.transaction(async (tx) => {
+    const [r] = await tx
+      .select({
+        status: returns.status,
+        type: returns.type,
+        qcOutcome: returns.qcOutcome,
+        outboundAwb: returns.outboundAwb,
+        orderItemId: orderItems.id,
+        lineTotal: orderItems.lineTotal,
+        orderId: orders.id,
+        orderNumber: orders.orderNumber,
+        discount: orders.discount,
+      })
+      .from(returns)
+      .innerJoin(orderItems, eq(orderItems.id, returns.orderItemId))
+      .innerJoin(orders, eq(orders.id, orderItems.orderId))
+      .where(eq(returns.id, returnId))
+      .for("update");
+    if (!r) throw new ActionError("Return not found");
+    if (r.type !== "exchange") throw new ActionError("Only an exchange's inspection can be undone");
+    if (r.outboundAwb) {
+      throw new ActionError(
+        "A replacement was already sent or its shipment started, so this inspection can't be undone",
+      );
+    }
+    if (r.status !== "refunded" || r.qcOutcome !== "pass") {
+      throw new ActionError("Only an exchange that passed inspection can be undone. Refresh the page.");
+    }
+
+    const released = await releaseExchangeStock(tx, { returnId, orderNumber: r.orderNumber });
+    if (!released) {
+      throw new ActionError(
+        "No replacement is put aside for this exchange, so there's nothing to undo here. Ask your developer.",
+      );
+    }
+
+    // Passing set the refund to 0. While open, it's what was paid for the piece.
+    const paid = await getPaidPerItem([{ id: r.orderId, discount: r.discount }], tx);
+    await tx
+      .update(returns)
+      .set({
+        status: "received",
+        qcOutcome: null,
+        resolvedAt: null,
+        refundAmount: paid.get(r.orderItemId) ?? r.lineTotal,
+      })
+      .where(eq(returns.id, returnId));
+  });
+
+  revalidatePath("/studio/returns");
+  revalidatePath("/account/returns");
+
+  await logAdminAction(admin.id, "return.undo_exchange_pass", "return", returnId);
+
+  return { ok: true };
 }
 
 // ── Exchange outbound shipment ──────────────────────────────────────────────

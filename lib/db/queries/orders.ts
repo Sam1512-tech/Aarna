@@ -1552,9 +1552,11 @@ export async function applyDelhiveryStatus(
       // collected" (see lib/checkout/cod.ts's design notes), the same way a
       // Razorpay capture is trusted as "paid" without waiting for bank
       // settlement. The paid-order side effects (coupon usage) hang on it, so
-      // it comes from the row this UPDATE really changed.
+      // it comes from the row this UPDATE really changed. Not only on a new
+      // delivery: an admin may have set the order to delivered first, and said
+      // the cash wasn't in yet.
       let codJustCollected = false;
-      if (isNew && next === "delivered" && order.paymentMethod === "cod") {
+      if (next === "delivered" && order.paymentMethod === "cod") {
         const flipped = await tx
           .update(orders)
           .set({ paymentStatus: "paid" })
@@ -1612,9 +1614,9 @@ function announceDeliveryChange(
 
   // A COD order only starts to COUNT towards a customer's 4th order now (its
   // cash was just collected on delivery) — tell the admins if it is the 4th.
-  // codJustCollected is true for exactly one caller (the conditional UPDATE
-  // above), so this fires at most once per order; deferred and never-throwing
-  // for the same reason as every other side effect here.
+  // Deferred and never-throwing for the same reason as every other side effect
+  // here. Next runs these after the whole sweep, so two orders of one customer
+  // both see the end result; notifyIfFourthOrder still sends one email.
   if (codJustCollected) {
     after(() => notifyIfFourthOrder(order.id));
   }
@@ -1719,7 +1721,17 @@ export async function syncInFlightShipmentStatuses(): Promise<{
     .from(orders)
     .where(
       and(
-        inArray(orders.fulfillmentStatus, ["shipped", "out_for_delivery"]),
+        or(
+          inArray(orders.fulfillmentStatus, ["shipped", "out_for_delivery"]),
+          // Set to delivered by hand with its cash still due: Delhivery's own
+          // "delivered" marks that as collected. Not forever, because it may
+          // never come (the parcel went another way).
+          and(
+            eq(orders.fulfillmentStatus, "delivered"),
+            eq(orders.paymentStatus, "cod_pending"),
+            gt(orders.deliveredAt, sql`now() - interval '30 days'`),
+          ),
+        ),
         isNotNull(orders.awbNumber),
         // Neither of these is a waybill, so Delhivery has nothing to say about
         // them: a shipment sent some other way (markOrderShippedManually), and
