@@ -20,7 +20,6 @@ export default function ReturnPolicyPage() {
         items={[
           "Returns and exchanges are accepted within 3 days of receiving the order.",
           "Products must be unused, unwashed, and returned in their original packaging with all tags intact.",
-          "Items purchased during sale or promotional periods are not eligible for return or exchange.",
           "Refunds will be processed only after the product passes the quality check upon return.",
           `For return orders, ${formatINR(RETURN_SHIPPING_FEE_PAISE)} will be deducted from the refund amount towards return shipping. Exchanges are not charged this fee.`,
           <>

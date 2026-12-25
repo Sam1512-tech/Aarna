@@ -81,7 +81,7 @@ export default function FaqPage() {
             Yes — within{" "}
             <span className="font-medium text-maroon">3 days of delivery</span>,
             provided the piece is unused, unwashed, and returned with its
-            original packaging and tags intact. Sale items are not eligible.
+            original packaging and tags intact.
             Full details on our{" "}
             <Link href="/return-policy" className="soft-link text-cocoa">
               Return &amp; exchange policy
