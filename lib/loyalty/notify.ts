@@ -22,10 +22,11 @@ function alertRecipient(): string | null {
  * Call it from exactly the places an order BECOMES counted, after that change
  * is committed:
  *   - prepaid: the payment.captured webhook, after markOrderPaid won
- *   - COD:     Delhivery's "delivered" push (applyDelhiveryStatus) and the
- *              admin "cash collected" action (markCodCollected)
- * each of which fires at most once per order (a conditional UPDATE decides
- * who wins), so there is no separate "already notified" record to keep.
+ *   - COD:     Delhivery's "delivered" push (applyDelhiveryStatus), the admin
+ *              "cash collected" action (markCodCollected), and an admin's yes to
+ *              "Was the cash collected?" (updateOrderFulfillmentStatus)
+ * each of which fires at most once per order (a conditional UPDATE or a locked
+ * row decides who wins), so there is no separate "already notified" record to keep.
  *
  * NEVER throws — a failed lookup or email must not touch the payment or
  * delivery that triggered it.

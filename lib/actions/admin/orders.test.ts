@@ -19,6 +19,14 @@ const h = vi.hoisted(() => ({
   stock: 5,
   /** The stock log: what this order took (-) and gave back (+) so far. */
   movements: [] as Array<{ variantId: string; delta: number }>,
+  /** How often the order's coupon was counted as used. */
+  couponUses: 0,
+  /** The coupon has no uses left, so one more can't be counted. */
+  couponUsedUp: false,
+  /** How many paid orders this customer has made with the coupon; it allows 1. */
+  couponOrders: 1,
+  /** Makes reading the coupon fail. */
+  couponUnreadable: false,
   /** Makes the writes it picks fail the way a database timeout does. */
   fails: (_q: FakeQuery): boolean => false,
   createShipment: vi.fn(async (_input: unknown) => ({ waybill: "WB1" })),
@@ -57,11 +65,13 @@ vi.mock("@/lib/delhivery", () => ({
 
 import { createFakeDb } from "@/lib/test-utils/fake-db";
 import { releaseOrderHold } from "@/lib/db/queries/orders";
+import { notifyIfFourthOrder } from "@/lib/loyalty/notify";
 import { UnclearBookingError } from "@/lib/delhivery/unclear-booking";
 import {
   attachAwbNumber,
   clearShipmentClaim,
   createDelhiveryShipment,
+  markCodCollected,
   markOrderShippedManually,
   regenerateInvoicePdfBatch,
   resendOrderConfirmationEmail,
@@ -130,8 +140,18 @@ function answer(q: FakeQuery) {
     if (q.op === "insert") h.movements.push(q.values as (typeof h.movements)[number]);
     return [...h.movements];
   }
+  if (q.table === "coupons") {
+    if (q.op === "select") {
+      if (h.couponUnreadable) throw new Error("canceling statement due to statement timeout");
+      return [{ perCustomerLimit: 1 }];
+    }
+    if (h.couponUsedUp) return [];
+    h.couponUses += 1;
+    return [{ id: "c1" }];
+  }
   if (q.table !== "orders" || !h.order) return [];
   if (q.op === "select") {
+    if (q.where.includes(`"coupon_code" =`)) return [{ count: h.couponOrders }];
     if (!q.where.includes(`"awb_number" =`)) return [{ ...h.order }];
     return h.otherOrder ? [{ orderNumber: h.otherOrder }] : [];
   }
@@ -147,6 +167,7 @@ function given(over: Record<string, unknown>) {
   h.fake = createFakeDb(answer);
   h.order = { ...PAID, ...over };
   h.stock = 5;
+  h.couponUses = 0;
   // Two pieces taken at checkout, and put back if its hold ended.
   const deltas = !h.order.stockReserved ? [] : h.order.paymentStatus === "failed" ? [-2, 2] : [-2];
   h.movements = deltas.map((delta) => ({ variantId: "v1", delta }));
@@ -170,6 +191,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(console, "error").mockImplementation(() => {});
   h.otherOrder = null;
+  h.couponUsedUp = false;
+  h.couponOrders = 1;
+  h.couponUnreadable = false;
   h.fails = () => false;
 });
 
@@ -245,6 +269,116 @@ describe("other status changes", () => {
     expect(h.order!.fulfillmentStatus).toBe("delivered");
     h.order = null;
     expect(await refusal(updateOrderFulfillmentStatus("o1", "cancelled"))).toBe("Order not found");
+  });
+});
+
+describe("the cash of a Cash on Delivery order", () => {
+  const OUT = { ...COD, fulfillmentStatus: "out_for_delivery", awbNumber: "MANUAL:Porter", couponCode: "AARNA", customerId: "c1" };
+  const yes = () => updateOrderFulfillmentStatus("o1", "delivered", { cashCollected: true });
+  const notYet = () => updateOrderFulfillmentStatus("o1", "delivered", { cashCollected: false });
+  const button = () => markCodCollected("o1");
+  const cashLogs = () => h.logAdminAction.mock.calls.filter(([, action]) => action === "order.mark_cod_collected");
+
+  function expectCounted(times: number) {
+    expect(notifyIfFourthOrder).toHaveBeenCalledTimes(times);
+    expect(h.couponUses).toBe(times);
+    expect(cashLogs()).toHaveLength(times);
+  }
+
+  it("is saved together with the delivery when the admin says it was collected", async () => {
+    given(OUT);
+    const saved: string[] = [];
+    vi.mocked(notifyIfFourthOrder).mockImplementationOnce(async () => void saved.push(...h.fake.transactions));
+    expect(await yes()).toMatchObject({ fulfillmentStatus: "delivered", paymentStatus: "paid" });
+    const writes = h.fake.queries.filter((q) => q.op === "update" && q.table === "orders");
+    expect(writes).toHaveLength(1);
+    expect(writes[0].tx).toBe(0);
+    expect(h.fake.queries[0]).toMatchObject({ op: "select", table: "orders", forUpdate: true, tx: 0 });
+    // The 4th-order check reads the order again, so it has to wait for the save.
+    expect(saved).toEqual(["committed"]);
+    expectCounted(1);
+    // Both things the admin did are in the log.
+    expect(h.logAdminAction.mock.calls.map(([, action]) => action)).toEqual([
+      "order.fulfillment_status_update",
+      "order.mark_cod_collected",
+    ]);
+    expect(h.alertAdmin).not.toHaveBeenCalled();
+  });
+
+  it("stays due when it wasn't collected yet, until the button is pressed", async () => {
+    given(OUT);
+    expect(await notYet()).toMatchObject({ fulfillmentStatus: "delivered", paymentStatus: "cod_pending" });
+    expectCounted(0);
+    await button();
+    expect(h.order!.paymentStatus).toBe("paid");
+    expectCounted(1);
+  });
+
+  it("is counted once, however often it's confirmed", async () => {
+    given(OUT);
+    await yes();
+    await yes();
+    expect(await refusal(button())).toContain("already confirmed");
+    expectCounted(1);
+  });
+
+  it("isn't counted again when Delhivery's update got there first", async () => {
+    given({ ...OUT, fulfillmentStatus: "delivered", paymentStatus: "paid" });
+    expect(await yes()).toMatchObject({ paymentStatus: "paid" });
+    expectCounted(0);
+  });
+
+  it("can still be confirmed from a page opened before another admin said not yet", async () => {
+    given({ ...OUT, fulfillmentStatus: "delivered" });
+    expect(await yes()).toMatchObject({ paymentStatus: "paid" });
+    expectCounted(1);
+  });
+
+  it("is only ever marked on a delivered Cash on Delivery order", async () => {
+    given({ ...OUT, fulfillmentStatus: "shipped" });
+    await updateOrderFulfillmentStatus("o1", "out_for_delivery", { cashCollected: true });
+    expect(h.order!.paymentStatus).toBe("cod_pending");
+    expect(await refusal(button())).toContain("must be marked delivered");
+
+    given({ ...OUT, fulfillmentStatus: "cancelled" });
+    expect(await refusal(yes())).toContain("cancelled");
+    expect(h.order!.paymentStatus).toBe("cod_pending");
+
+    for (const paymentStatus of ["partially_refunded", "cod_pending"]) {
+      given({ ...OUT, paymentMethod: "prepaid", paymentStatus });
+      await yes();
+      expect(h.order!.paymentStatus).toBe(paymentStatus);
+      expect(await refusal(button())).toContain("isn't a Cash on Delivery order");
+    }
+    expectCounted(0);
+  });
+
+  it("changes nothing when it can't be saved", async () => {
+    given(OUT);
+    h.fails = (q) => q.table === "orders";
+    await expect(yes()).rejects.toThrow();
+    expect(h.fake.transactions).toEqual(["rolled back"]);
+    expect(h.order).toMatchObject({ fulfillmentStatus: "out_for_delivery", paymentStatus: "cod_pending" });
+    expectCounted(0);
+  });
+
+  it("is saved even when the coupon can't be read or counted", async () => {
+    given(OUT);
+    h.couponUnreadable = true;
+    h.fails = (q) => q.table === "coupons";
+    expect(await yes()).toMatchObject({ fulfillmentStatus: "delivered", paymentStatus: "paid" });
+    expect(console.error).toHaveBeenCalledTimes(2);
+  });
+
+  it("tells the admins when it takes a coupon past one of its limits", async () => {
+    given(OUT);
+    h.couponUsedUp = true;
+    h.couponOrders = 2;
+    await yes();
+    expect(h.alertAdmin.mock.calls.map(([{ event }]) => event)).toEqual([
+      "Coupon redeemed past its usage limit",
+      "Coupon redeemed past its per-customer limit",
+    ]);
   });
 });
 

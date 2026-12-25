@@ -298,19 +298,28 @@ export async function getAdminOrderDetail(idOrOrderNumber: string) {
 
 // ── Status updates ───────────────────────────────────────────────────────────
 
+/**
+ * `cashCollected` is the admin's yes to "Was the cash collected?", asked when a
+ * COD order is set to delivered by hand (Delhivery's own delivered update
+ * confirms the cash itself). It's saved together with the status, so the order
+ * can't end up delivered with the answer lost.
+ */
 export async function updateOrderFulfillmentStatus(
   orderId: string,
   newStatus: FulfillmentStatus,
+  options?: { cashCollected?: boolean },
 ) {
   const admin = await requireAdmin();
 
-  const { updated, changed } = await db.transaction(async (tx) => {
+  const { updated, changed, cashMarked } = await db.transaction(async (tx) => {
     // Locked, so a double click, a second admin or a courier update waits here
     // and then sees what this one did, instead of both acting on the old status.
     const [order] = await tx
       .select({
         orderNumber: orders.orderNumber,
         fulfillmentStatus: orders.fulfillmentStatus,
+        paymentMethod: orders.paymentMethod,
+        paymentStatus: orders.paymentStatus,
       })
       .from(orders)
       .where(eq(orders.id, orderId))
@@ -320,6 +329,14 @@ export async function updateOrderFulfillmentStatus(
 
     assertValidTransition(order.fulfillmentStatus, newStatus);
     const changed = order.fulfillmentStatus !== newStatus;
+
+    // Only cash that is still due: if Delhivery's update or another admin got
+    // here first, the order is already paid and must not be counted again.
+    const cashMarked =
+      options?.cashCollected === true &&
+      newStatus === "delivered" &&
+      order.paymentMethod === "cod" &&
+      order.paymentStatus === "cod_pending";
 
     // Cancelling puts the pieces back on sale, in this same transaction so the
     // order can't end up cancelled with its stock lost. An unpaid order gives up
@@ -340,10 +357,11 @@ export async function updateOrderFulfillmentStatus(
         ...(newStatus === "delivered"
           ? { deliveredAt: sql`coalesce(${orders.deliveredAt}, now())` }
           : {}),
+        ...(cashMarked ? { paymentStatus: "paid" as const } : {}),
       })
       .where(eq(orders.id, orderId))
       .returning();
-    return { updated, changed };
+    return { updated, changed, cashMarked };
   });
 
   revalidatePath("/studio/orders");
@@ -354,6 +372,12 @@ export async function updateOrderFulfillmentStatus(
     await logAdminAction(admin.id, "order.fulfillment_status_update", "order", orderId, {
       newStatus,
     });
+  }
+  if (cashMarked) {
+    await logAdminAction(admin.id, "order.mark_cod_collected", "order", orderId, {
+      orderNumber: updated.orderNumber,
+    });
+    await countCollectedOrder(updated);
   }
 
   return updated;
@@ -751,14 +775,59 @@ export async function markOrderShippedManually(
 }
 
 /**
+ * What follows once an admin has marked a COD order's cash as collected. Call it
+ * after that is committed, and only from the call that really changed
+ * cod_pending to paid, or the order is counted twice. Never throws.
+ */
+async function countCollectedOrder(order: {
+  id: string;
+  orderNumber: string;
+  couponCode: string | null;
+  customerId: string | null;
+}) {
+  // The order starts to count towards the customer's 4th order right here, the
+  // same one-time moment applyDelhiveryStatus fires it at. Email only, never throws.
+  await notifyIfFourthOrder(order.id);
+
+  // Same "spend a coupon's usage only once revenue is real" point the
+  // automatic path fires from — see applyDelhiveryStatus's own comment.
+  if (order.couponCode) {
+    try {
+      const counted = await incrementCouponUsage(order.couponCode);
+      if (!counted) {
+        await alertAdminSuspiciousActivity({
+          event: "Coupon redeemed past its usage limit",
+          detail: `Order ${order.orderNumber} (COD) had its cash collection manually confirmed with coupon "${order.couponCode}", but the coupon's usage limit was already reached — the discount was still honored, just not counted toward the limit. Check /studio/coupons.`,
+        }).catch(() => {});
+      }
+    } catch (err) {
+      console.error("[admin] cash collected: coupon usage increment failed:", err);
+    }
+    if (order.customerId) {
+      try {
+        const overage = await checkCouponPerCustomerOverage(order.customerId, order.couponCode);
+        if (overage?.overLimit) {
+          await alertAdminSuspiciousActivity({
+            event: "Coupon redeemed past its per-customer limit",
+            detail: `Order ${order.orderNumber} (COD) confirmed with coupon "${order.couponCode}" — this customer has now redeemed it ${overage.timesUsed} time(s), over their per-customer limit of ${overage.limit}. Check /studio/coupons and /studio/orders.`,
+          }).catch(() => {});
+        }
+      } catch (err) {
+        console.error("[admin] cash collected: per-customer overage check failed:", err);
+      }
+    }
+  }
+}
+
+/**
  * Manual fallback for COD's automatic "cash collected" confirmation
  * (applyDelhiveryStatus's own newly-delivered branch, lib/db/queries/orders.ts) —
  * that already flips cod_pending -> paid the moment Delhivery confirms
  * delivery, so this button is redundant in the normal case by the time an
- * admin looks. It exists for the rare correction: a courier mis-scan, a
- * status that arrived through some path other than the webhook/sync-cron,
- * or a genuine "the app says X but the money is actually in hand" mismatch
- * a human needs to override.
+ * admin looks. It exists for an order set to delivered by hand before the cash
+ * was in (the order page asks, see updateOrderFulfillmentStatus), a courier
+ * mis-scan, or a genuine "the app says X but the money is actually in hand"
+ * mismatch a human needs to override.
  *
  * Race-safe the same way as every other money-transitioning action in this
  * file: a conditional UPDATE whose WHERE clause re-checks both
@@ -799,39 +868,7 @@ export async function markCodCollected(orderId: string): Promise<{ ok: true }> {
     );
   }
 
-  // The order starts to count towards the customer's 4th order right here —
-  // same one-time moment applyDelhiveryStatus fires it at (the conditional
-  // UPDATE above is won by exactly one caller). Email only, never throws.
-  await notifyIfFourthOrder(orderId);
-
-  // Same "spend a coupon's usage only once revenue is real" point the
-  // automatic path fires from — see applyDelhiveryStatus's own comment.
-  if (order.couponCode) {
-    try {
-      const counted = await incrementCouponUsage(order.couponCode);
-      if (!counted) {
-        await alertAdminSuspiciousActivity({
-          event: "Coupon redeemed past its usage limit",
-          detail: `Order ${order.orderNumber} (COD) had its cash collection manually confirmed with coupon "${order.couponCode}", but the coupon's usage limit was already reached — the discount was still honored, just not counted toward the limit. Check /studio/coupons.`,
-        }).catch(() => {});
-      }
-    } catch (err) {
-      console.error("[admin] markCodCollected coupon usage increment failed:", err);
-    }
-    if (order.customerId) {
-      try {
-        const overage = await checkCouponPerCustomerOverage(order.customerId, order.couponCode);
-        if (overage?.overLimit) {
-          await alertAdminSuspiciousActivity({
-            event: "Coupon redeemed past its per-customer limit",
-            detail: `Order ${order.orderNumber} (COD) confirmed with coupon "${order.couponCode}" — this customer has now redeemed it ${overage.timesUsed} time(s), over their per-customer limit of ${overage.limit}. Check /studio/coupons and /studio/orders.`,
-          }).catch(() => {});
-        }
-      } catch (err) {
-        console.error("[admin] markCodCollected per-customer overage check failed:", err);
-      }
-    }
-  }
+  await countCollectedOrder(order);
 
   revalidatePath("/studio/orders");
   revalidatePath(`/studio/orders/${order.orderNumber}`);
