@@ -147,6 +147,7 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
   } | null>(null);
   const [pending, startTransition] = useTransition();
   const [confirmingCancel, setConfirmingCancel] = useState(false);
+  const [askingAboutCash, setAskingAboutCash] = useState(false);
   const [confirmingNotBooked, setConfirmingNotBooked] = useState(false);
 
   const hasRealAwb = !!order.awbNumber && order.awbNumber !== "PENDING";
@@ -168,6 +169,8 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
 
   const calledOff = isCalledOff(order.fulfillmentStatus);
   const refund = refundNote(order);
+  const cashDue =
+    order.paymentMethod === "cod" && order.paymentStatus === "cod_pending";
 
   function announce(
     msg: string,
@@ -194,23 +197,32 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
       setConfirmingCancel(true);
       return;
     }
+    // Only Delhivery's own delivered update marks the cash as collected. Set by
+    // hand, the order would stay unpaid until somebody noticed.
+    if (next === "delivered" && cashDue) {
+      setAskingAboutCash(true);
+      return;
+    }
     saveStatus(next);
   }
 
-  function saveStatus(next: FulfillmentStatus) {
+  function saveStatus(next: FulfillmentStatus, cashCollected = false) {
     startTransition(async () => {
       try {
-        const updated = await updateOrderFulfillmentStatus(order.id, next);
+        const updated = await updateOrderFulfillmentStatus(order.id, next, { cashCollected });
         setOrder((o) => ({
           ...o,
           fulfillmentStatus: updated.fulfillmentStatus,
           paymentStatus: updated.paymentStatus,
         }));
-        announce(`Status set to ${next.replace(/_/g, " ")}.`);
+        announce(
+          `Status set to ${next.replace(/_/g, " ")}${cashCollected && updated.paymentStatus === "paid" ? " and the cash marked as collected" : ""}.`,
+        );
       } catch (err) {
         announceError(err, "Couldn't update status");
       }
       setConfirmingCancel(false);
+      setAskingAboutCash(false);
     });
   }
 
@@ -298,12 +310,9 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
   // Almost always redundant by the time an admin sees this button —
   // applyDelhiveryStatus already auto-confirms cash collection the moment
   // Delhivery reports the order delivered (see its own comment). This is
-  // the manual correction path for the rare mismatch (a courier mis-scan,
-  // a status that arrived some other way).
-  const canMarkCodCollected =
-    order.paymentMethod === "cod" &&
-    order.paymentStatus === "cod_pending" &&
-    order.fulfillmentStatus === "delivered";
+  // the manual path for the rest: "Not yet" to the question asked when an order
+  // is set to delivered by hand, or a courier mis-scan.
+  const canMarkCodCollected = cashDue && order.fulfillmentStatus === "delivered";
 
   function handleMarkCodCollected() {
     if (!canMarkCodCollected) return;
@@ -556,6 +565,47 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
               </div>
             </div>
           ) : null}
+          {askingAboutCash &&
+          cashDue &&
+          FORWARD_TRANSITIONS[order.fulfillmentStatus].includes("delivered") ? (
+            <div className="mt-3 rounded-xl border border-cocoa/16 bg-cream px-4 py-4">
+              <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-charcoal/55">
+                Was the cash collected?
+              </p>
+              <p className="mt-1 text-xs leading-5 text-charcoal/60">
+                {formatINR(order.total)}{" "}
+                was due on delivery. Both answers set the order to delivered, and
+                that can&apos;t be undone. Yes also marks it paid. If not yet, press
+                &ldquo;mark cash collected&rdquo; below once you have it.
+              </p>
+              <div className="mt-3 flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => saveStatus("delivered", true)}
+                  disabled={pending}
+                  className="inline-flex items-center gap-2 whitespace-nowrap rounded-2xl bg-cocoa px-5 py-2.5 text-[11px] font-medium uppercase tracking-[0.24em] text-cream shadow-[0_18px_40px_rgba(43,38,35,0.14)] transition duration-500 hover:bg-cocoa/90 disabled:opacity-50"
+                >
+                  {pending ? "Saving…" : "Yes, collected"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => saveStatus("delivered")}
+                  disabled={pending}
+                  className="inline-flex items-center whitespace-nowrap rounded-full border border-cocoa/22 bg-cream px-4 py-2 text-[11px] font-medium uppercase tracking-[0.18em] text-cocoa transition duration-500 hover:border-cocoa disabled:opacity-50"
+                >
+                  Not yet
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAskingAboutCash(false)}
+                  disabled={pending}
+                  className="whitespace-nowrap text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/55 hover:text-cocoa disabled:opacity-50"
+                >
+                  Go back
+                </button>
+              </div>
+            </div>
+          ) : null}
         </Card>
 
         <Card>
@@ -729,8 +779,8 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
                 : calledOff
                   ? refund.text
                   : order.fulfillmentStatus !== "delivered"
-                    ? "Confirms automatically once Delhivery reports this order delivered — needs delivered status first."
-                    : "Delivered, but cash collection hasn't auto-confirmed yet. Use this to confirm it by hand."}
+                    ? "Confirms automatically once Delhivery reports this order delivered. If you set it to delivered yourself, you'll be asked about the cash."
+                    : "Delivered, but the cash isn't marked as collected. Press this once you have it."}
             </p>
           </Card>
         ) : null}
