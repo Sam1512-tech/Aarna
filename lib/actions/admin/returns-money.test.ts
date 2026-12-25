@@ -147,6 +147,19 @@ function loseNextSave(columns: Record<string, unknown>) {
   };
 }
 
+/** Fails the next record of a piece coming back into stock, once. */
+function loseNextRestock() {
+  let armed = true;
+  h.shop.failOn = (q) => {
+    const hit =
+      armed && q.op === "insert" && q.table === "inventory_movements" &&
+      (q.values as { reason: string }).reason === "return";
+    if (!hit) return null;
+    armed = false;
+    return new Error("connection terminated");
+  };
+}
+
 describe("a prepaid return passes inspection", () => {
   beforeEach(() =>
     open({
@@ -179,6 +192,18 @@ describe("a prepaid return passes inspection", () => {
     expect(h.createRefund).toHaveBeenCalledTimes(1);
     expect(ret()).toMatchObject({ status: "refunded", razorpayRefundId: "rfnd_1", refundAmount: 90100 });
     expect(h.shop.state.order.paymentStatus).toBe("refunded");
+    expect(h.shop.state.stock["variant-of-a"]).toBe(3);
+  });
+
+  it("isn't saved without its piece going back in stock, and the second try doesn't pay again", async () => {
+    loseNextRestock();
+    await expect(markReturnQc("ret-a", { outcome: "pass" })).rejects.toThrow();
+    expect(ret()).toMatchObject({ status: "received", qcOutcome: null });
+    expect(h.shop.state.stock["variant-of-a"]).toBe(2);
+
+    await markReturnQc("ret-a", { outcome: "pass" });
+    expect(h.createRefund).toHaveBeenCalledTimes(1);
+    expect(ret()).toMatchObject({ status: "refunded", razorpayRefundId: "rfnd_1" });
     expect(h.shop.state.stock["variant-of-a"]).toBe(3);
   });
 
@@ -325,6 +350,27 @@ describe("a refund sent from the Razorpay dashboard", () => {
       note: "Sent from the Razorpay dashboard",
     });
     expect(h.shop.state.order.paymentStatus).toBe("refunded");
+    expect(h.shop.state.stock["variant-of-a"]).toBe(1);
+  });
+
+  it("isn't recorded without its piece going back in stock", async () => {
+    const record = () =>
+      recordReturnRefundedExternally("ret-a", { outcome: "pass", note: "Sent from the Razorpay dashboard" });
+    loseNextRestock();
+    await expect(record()).rejects.toThrow();
+    expect(ret().status).toBe("received");
+    await record();
+    expect(ret().status).toBe("refunded");
+    expect(h.shop.state.stock["variant-of-a"]).toBe(1);
+  });
+
+  it("leaves the stock alone when the piece didn't pass", async () => {
+    await recordReturnRefundedExternally("ret-a", {
+      outcome: "fail",
+      refundAmountPaise: 50000,
+      note: "Sent from the Razorpay dashboard",
+    });
+    expect(h.shop.state.stock["variant-of-a"]).toBe(0);
   });
 
   it("isn't sent a second time without asking first", async () => {
@@ -449,6 +495,25 @@ describe("an exchange's replacement stock", () => {
     await createExchangeShipment("ret-a");
     expect(h.shop.state.stock.want).toBe(1);
     expect(ret()).toMatchObject({ status: "exchange_shipped", outboundAwb: "AWB-1" });
+  });
+
+  it("locks both sizes in the usual order first, so two opposite exchanges can't block each other", async () => {
+    given(1, 1);
+    await markReturnQc("ret-a", { outcome: "pass" });
+    const [first, ...rest] = h.shop.queries.filter((q) => q.table === "product_variants");
+    expect(first).toMatchObject({ op: "select", forUpdate: true, orderBy: ['"product_variants"."id" asc'] });
+    expect(first.where).toContain("'want'");
+    expect(first.where).toContain("'variant-of-a'");
+    expect(first.tx).not.toBeNull();
+    expect(rest.every((q) => q.tx === first.tx)).toBe(true);
+  });
+
+  it("is not taken when the returned piece can't be put back", async () => {
+    given(1, 1);
+    loseNextRestock();
+    await expect(markReturnQc("ret-a", { outcome: "pass" })).rejects.toThrow();
+    expect(h.shop.state.stock).toEqual({ "variant-of-a": 0, want: 1 });
+    expect(ret().status).toBe("received");
   });
 
   it("isn't taken again when it's recorded as sent by hand", async () => {

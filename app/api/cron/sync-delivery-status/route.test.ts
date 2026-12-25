@@ -1,4 +1,4 @@
-/** The 5-minute job runs all four checks, and one failing doesn't stop the rest. */
+/** The 5-minute job runs all five checks, and one failing doesn't stop the rest. */
 import { beforeEach, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
@@ -6,6 +6,7 @@ const h = vi.hoisted(() => ({
   exchanges: vi.fn(),
   pickups: vi.fn(),
   holds: vi.fn(),
+  lost: vi.fn(),
 }));
 vi.mock("@/lib/db/queries/orders", () => ({
   syncInFlightShipmentStatuses: h.orders,
@@ -13,6 +14,7 @@ vi.mock("@/lib/db/queries/orders", () => ({
 }));
 vi.mock("@/lib/db/queries/returns", () => ({ syncInFlightExchangeShipmentStatuses: h.exchanges }));
 vi.mock("@/lib/returns/pickups", () => ({ syncReturnPickups: h.pickups }));
+vi.mock("@/lib/orders/lost-parcels", () => ({ reportLostParcels: h.lost }));
 
 import { GET } from "./route";
 
@@ -32,6 +34,7 @@ it("reports what each check did", async () => {
     exchanges: { did: "exchanges" },
     returnPickups: { did: "pickups" },
     releasedHolds: { did: "holds" },
+    lostParcels: { did: "lost" },
   });
 });
 
@@ -40,6 +43,7 @@ it.each([
   ["exchanges", "exchanges"],
   ["pickups", "returnPickups"],
   ["holds", "releasedHolds"],
+  ["lost", "lostParcels"],
 ] as const)("says so when %s fails, and still runs the rest", async (job, key) => {
   h[job].mockRejectedValue(new Error("pooler timeout"));
   const body = await (await run()).json();

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { releaseExpiredCheckoutHolds, syncInFlightShipmentStatuses } from "@/lib/db/queries/orders";
 import { syncInFlightExchangeShipmentStatuses } from "@/lib/db/queries/returns";
+import { reportLostParcels } from "@/lib/orders/lost-parcels";
 import { syncReturnPickups } from "@/lib/returns/pickups";
 
 export const runtime = "nodejs";
@@ -19,7 +20,8 @@ export const dynamic = "force-dynamic";
  * "webhook silently stopped arriving" failure mode.
  *
  * Also notes the return pickups booked in Delhivery's panel, which nothing else
- * tells the site about (lib/returns/pickups.ts).
+ * tells the site about (lib/returns/pickups.ts), and emails the admins when
+ * Delhivery says it has lost a parcel (lib/orders/lost-parcels.ts).
  *
  * Also puts back on sale the pieces of checkouts nobody finished paying for.
  * Starting another checkout does that too, but a last piece on hold shows as
@@ -52,12 +54,14 @@ export async function GET(req: Request) {
   // one sweep throwing take the whole request (and the other sweep's
   // still-in-flight work) down with it; this way each reports its own
   // outcome and a bad run of one never silently skips the other.
-  const [ordersResult, exchangesResult, pickupsResult, holdsResult] = await Promise.allSettled([
-    syncInFlightShipmentStatuses(),
-    syncInFlightExchangeShipmentStatuses(),
-    syncReturnPickups(),
-    releaseExpiredCheckoutHolds(),
-  ]);
+  const [ordersResult, exchangesResult, pickupsResult, holdsResult, lostResult] =
+    await Promise.allSettled([
+      syncInFlightShipmentStatuses(),
+      syncInFlightExchangeShipmentStatuses(),
+      syncReturnPickups(),
+      releaseExpiredCheckoutHolds(),
+      reportLostParcels(),
+    ]);
 
   if (ordersResult.status === "rejected") {
     console.error("[sync-delivery-status] orders sweep failed:", ordersResult.reason);
@@ -71,9 +75,12 @@ export async function GET(req: Request) {
   if (holdsResult.status === "rejected") {
     console.error("[sync-delivery-status] releasing expired holds failed:", holdsResult.reason);
   }
+  if (lostResult.status === "rejected") {
+    console.error("[sync-delivery-status] lost parcels check failed:", lostResult.reason);
+  }
 
   return NextResponse.json({
-    ok: [ordersResult, exchangesResult, pickupsResult, holdsResult].every(
+    ok: [ordersResult, exchangesResult, pickupsResult, holdsResult, lostResult].every(
       (result) => result.status === "fulfilled",
     ),
     orders:
@@ -92,5 +99,9 @@ export async function GET(req: Request) {
       holdsResult.status === "fulfilled"
         ? holdsResult.value
         : { error: String(holdsResult.reason) },
+    lostParcels:
+      lostResult.status === "fulfilled"
+        ? lostResult.value
+        : { error: String(lostResult.reason) },
   });
 }

@@ -348,6 +348,40 @@ export async function trackShipment(waybill: string) {
   );
 }
 
+/** The most waybills Delhivery answers for in one request. */
+export const TRACK_AT_ONCE = 50;
+
+/**
+ * Which of these parcels Delhivery says it has lost, and since when (its own
+ * time, e.g. "2026-12-11T17:41:16.601"). Up to TRACK_AT_ONCE at a time. Ones it
+ * doesn't know, or no longer does, are left out of its answer.
+ */
+export async function findLostParcels(
+  waybills: string[],
+): Promise<{ awb: string; since: string | undefined }[]> {
+  const answer = await delhiveryFetch<{
+    ShipmentData?: {
+      Shipment?: {
+        AWB?: string;
+        Status?: { Status?: string; StatusType?: string; StatusDateTime?: string };
+      };
+    }[];
+    Error?: string;
+  }>(`/api/v1/packages/json/?waybill=${encodeURIComponent(waybills.join(","))}`);
+
+  if (!answer.ShipmentData) {
+    // How it says it knows none of them.
+    if (/data does not exist/i.test(answer.Error ?? "")) return [];
+    throw new Error(`Delhivery gave no shipments: ${answer.Error ?? "no reason"}`);
+  }
+
+  return answer.ShipmentData.flatMap(({ Shipment: s }) =>
+    s?.AWB && (s.Status?.StatusType === "LT" || /\blost\b/i.test(s.Status?.Status ?? ""))
+      ? [{ awb: s.AWB, since: s.Status?.StatusDateTime }]
+      : [],
+  );
+}
+
 // ── Return pickups ─────────────────────────────────────────────────────────
 
 export interface ReturnPickup {

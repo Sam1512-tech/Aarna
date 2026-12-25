@@ -1456,7 +1456,7 @@ export async function alertStaleShipments(
     event: `${stale.length} order(s) stuck mid-shipment past Delhivery's typical delivery window`,
     detail: `Placed more than ${staleDays} day(s) ago and still showing as in-transit locally, with no further Delhivery status update since: ${stale
       .map((o) => `${o.orderNumber} (AWB ${o.awbNumber ?? "none"}, currently "${o.fulfillmentStatus}")`)
-      .join(", ")}. This almost always means the Delhivery status webhook isn't reaching the app (check the webhook URL and DELHIVERY_WEBHOOK_TOKEN), not that the shipment is genuinely still moving — check each AWB directly on Delhivery's own tracking and correct the status by hand via /studio/orders if it's actually already delivered.`,
+      .join(", ")}. This almost always means the Delhivery status webhook isn't reaching the app (check the webhook URL and DELHIVERY_WEBHOOK_TOKEN), not that the shipment is genuinely still moving — check each AWB directly on Delhivery's own tracking and correct the status by hand via /studio/orders if it's actually already delivered. If Delhivery has lost one, its tracking says so.`,
   }).catch((err) => {
     console.error("[cleanup-orders] failed to alert admin about stale shipments:", err);
   });

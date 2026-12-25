@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { asc, eq, inArray } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
 
 const { productVariants, inventoryMovements } = schema;
@@ -13,8 +13,8 @@ export interface StockMovementLine {
 }
 
 /**
- * Atomically applies a signed stock change to each line inside one
- * transaction, row-locking every variant (SELECT ... FOR UPDATE) so
+ * Applies a signed stock change to each line, row-locking every variant
+ * (SELECT ... FOR UPDATE) so
  * concurrent movements on the same variant (two sales, a sale racing a
  * restock) can't silently lose an update the way a plain read-then-write
  * would under Postgres's default READ COMMITTED isolation.
@@ -25,9 +25,8 @@ export interface StockMovementLine {
  * paid order. The *actual* applied delta (not the requested one) is what
  * gets logged to inventory_movements, so the audit trail stays accurate.
  *
- * Pass `tx` to make the movement part of a bigger change (an order's status and
- * its stock must move together or not at all); without it, it's its own
- * transaction.
+ * `tx` is the transaction of the change it belongs to: an order's or a return's
+ * status and its stock must move together or not at all.
  *
  * Variants are always locked in the same order, so two orders holding the same
  * pieces in opposite bag order wait for each other instead of deadlocking.
@@ -40,41 +39,49 @@ export async function applyStockMovement(
   direction: 1 | -1,
   reason: MovementReason,
   referenceId: string,
-  tx?: Tx,
+  tx: Tx,
 ): Promise<{ missing: number }> {
-  if (lines.length === 0) return { missing: 0 };
+  let missing = 0;
+  for (const line of inLockOrder(lines)) {
+    const [variant] = await tx
+      .select({ stock: productVariants.stock })
+      .from(productVariants)
+      .where(eq(productVariants.id, line.variantId))
+      .for("update");
+    if (!variant) continue;
 
-  const apply = async (tx: Tx) => {
-    let missing = 0;
-    for (const line of inLockOrder(lines)) {
-      const [variant] = await tx
-        .select({ stock: productVariants.stock })
-        .from(productVariants)
-        .where(eq(productVariants.id, line.variantId))
-        .for("update");
-      if (!variant) continue;
+    const newStock = Math.max(0, variant.stock + direction * line.quantity);
+    const actualDelta = newStock - variant.stock;
+    missing += Math.abs(direction * line.quantity - actualDelta);
+    if (actualDelta === 0) continue;
 
-      const newStock = Math.max(0, variant.stock + direction * line.quantity);
-      const actualDelta = newStock - variant.stock;
-      missing += Math.abs(direction * line.quantity - actualDelta);
-      if (actualDelta === 0) continue;
+    await tx
+      .update(productVariants)
+      .set({ stock: newStock })
+      .where(eq(productVariants.id, line.variantId));
 
-      await tx
-        .update(productVariants)
-        .set({ stock: newStock })
-        .where(eq(productVariants.id, line.variantId));
+    await tx.insert(inventoryMovements).values({
+      variantId: line.variantId,
+      delta: actualDelta,
+      reason,
+      referenceId,
+    });
+  }
+  return { missing };
+}
 
-      await tx.insert(inventoryMovements).values({
-        variantId: line.variantId,
-        delta: actualDelta,
-        reason,
-        referenceId,
-      });
-    }
-    return { missing };
-  };
-
-  return tx ? apply(tx) : db.transaction(apply);
+/**
+ * Locks these variants in the usual order. For a change that takes one variant
+ * and gives back another in separate steps, which would otherwise lock them in
+ * the order of the steps.
+ */
+export async function lockVariants(variantIds: string[], tx: Tx): Promise<void> {
+  await tx
+    .select({ id: productVariants.id })
+    .from(productVariants)
+    .where(inArray(productVariants.id, variantIds))
+    .orderBy(asc(productVariants.id))
+    .for("update");
 }
 
 /**
