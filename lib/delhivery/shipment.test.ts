@@ -149,7 +149,7 @@ describe("createShipment / fetchWaybill error reporting", () => {
     const err = await createShipment({ ...input, pincode: "571104" }).catch((e) => e);
     const message = actionErrorMessage(err, "fallback");
     expect(message).toContain("can't ship to pincode 571104");
-    expect(message).toContain("temporary embargo");
+    expect(message).toContain("try again later");
     expect(message).toContain("Shipped a different way?");
     // The crash-sounding Delhivery text is for the logs, not the admin.
     expect(message).not.toContain("Crashing");

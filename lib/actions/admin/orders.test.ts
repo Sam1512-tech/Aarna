@@ -32,6 +32,7 @@ const h = vi.hoisted(() => ({
   createShipment: vi.fn(async (_input: unknown) => ({ waybill: "WB1" })),
   alertAdmin: vi.fn(async (_input: { event: string; detail: string }) => {}),
   sendEmail: vi.fn(async (_input: unknown) => {}),
+  notifyWhatsApp: vi.fn(async (_message: unknown) => {}),
   logAdminAction: vi.fn(async (..._args: unknown[]) => {}),
   printBatch: vi.fn(async (_invoices: unknown[]) => Buffer.from("pdf")),
 }));
@@ -43,7 +44,7 @@ vi.mock("@/lib/db", async () => ({
   schema: await import("@/lib/db/schema"),
 }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
-vi.mock("next/server", () => ({ after: vi.fn() }));
+vi.mock("next/server", () => ({ after: vi.fn((run: () => unknown) => run()) }));
 vi.mock("@/lib/actions/auth", () => ({ requireAdmin: async () => ({ id: "admin-1" }) }));
 vi.mock("@/lib/audit/log-admin-action", () => ({ logAdminAction: h.logAdminAction }));
 vi.mock("@/lib/security/alert-admin", () => ({ alertAdminSuspiciousActivity: h.alertAdmin }));
@@ -51,7 +52,7 @@ vi.mock("@/lib/resend", () => ({ sendEmail: h.sendEmail }));
 vi.mock("@/lib/loyalty/notify", () => ({ notifyIfFourthOrder: vi.fn() }));
 vi.mock("@/lib/db/queries/loyalty", () => ({}));
 vi.mock("@/lib/db/queries/credit-notes", () => ({}));
-vi.mock("@/lib/whatsapp/notify", () => ({}));
+vi.mock("@/lib/whatsapp/notify", () => ({ notifyWhatsApp: h.notifyWhatsApp, firstNameFromAddress: () => "Test" }));
 vi.mock("@/lib/razorpay", () => ({}));
 vi.mock("@/lib/invoice/generate", async (orig) => ({
   ...(await orig<typeof import("@/lib/invoice/generate")>()),
@@ -63,6 +64,7 @@ vi.mock("@/lib/delhivery", () => ({
   createShipment: h.createShipment,
 }));
 
+import { after } from "next/server";
 import { createFakeDb } from "@/lib/test-utils/fake-db";
 import { releaseOrderHold } from "@/lib/db/queries/orders";
 import { notifyIfFourthOrder } from "@/lib/loyalty/notify";
@@ -269,6 +271,47 @@ describe("other status changes", () => {
     expect(h.order!.fulfillmentStatus).toBe("delivered");
     h.order = null;
     expect(await refusal(updateOrderFulfillmentStatus("o1", "cancelled"))).toBe("Order not found");
+  });
+});
+
+describe("telling the customer their order has arrived", () => {
+  const SENT = { fulfillmentStatus: "shipped", phone: "9999999999", whatsappOptIn: true };
+  const MANUAL = { ...SENT, awbNumber: "MANUAL:India Post · EK123" };
+
+  it("is done once, after the change is saved, when it was sent another way", async () => {
+    given(MANUAL);
+    const saved: string[] = [];
+    h.notifyWhatsApp.mockImplementationOnce(async () => void saved.push(...h.fake.transactions));
+    await updateOrderFulfillmentStatus("o1", "delivered");
+    await updateOrderFulfillmentStatus("o1", "delivered");
+    expect(saved).toEqual(["committed"]);
+    // Behind the response, so a slow WhatsApp service doesn't keep the admin waiting.
+    expect(after).toHaveBeenCalledTimes(1);
+    expect(h.notifyWhatsApp.mock.calls).toEqual([
+      [{ orderId: "o1", phone: "9999999999", whatsappOptIn: true, templateKey: "delivered", bodyValues: ["Test", "AARNA-1"] }],
+    ]);
+  });
+
+  it.each([
+    ["with a courier's name in place of the AWB", { awbNumber: "porter" }],
+    ["with another courier's number in place of the AWB", { awbNumber: "EK123456789IN" }],
+    ["without any number", { awbNumber: null }],
+    ["as Cash on Delivery, with the cash not in yet", { ...COD, awbNumber: "MANUAL:Porter" }],
+  ])("is done for an order sent %s", async (_name, over) => {
+    given({ ...SENT, ...over });
+    await updateOrderFulfillmentStatus("o1", "delivered");
+    expect(h.notifyWhatsApp).toHaveBeenCalledTimes(1);
+  });
+
+  it("isn't done for a parcel Delhivery carries, or for any other status", async () => {
+    given({ ...SENT, awbNumber: "1234567890123" });
+    await updateOrderFulfillmentStatus("o1", "delivered");
+    given(MANUAL);
+    await updateOrderFulfillmentStatus("o1", "out_for_delivery");
+    given({ ...MANUAL, fulfillmentStatus: "processing", awbNumber: null });
+    await updateOrderFulfillmentStatus("o1", "shipped");
+    await updateOrderFulfillmentStatus("o1", "shipped");
+    expect(h.notifyWhatsApp).not.toHaveBeenCalled();
   });
 });
 

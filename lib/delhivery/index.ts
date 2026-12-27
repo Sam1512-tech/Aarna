@@ -250,7 +250,7 @@ export interface CreateShipmentInput {
  */
 export function explainShipmentRejection(reason: string, pincode: string): string {
   if (/non[\s-]?serviceable/i.test(reason)) {
-    return `Delhivery can't ship to pincode ${pincode} right now — it has that pincode marked non-serviceable (usually a temporary embargo). Try again later, or use "Shipped a different way?" to send it by another courier.`;
+    return `Delhivery can't ship to pincode ${pincode}. Send it another way and record it under "Shipped a different way?". You can also try again later, in case Delhivery has only stopped there for now.`;
   }
   return `Delhivery rejected this shipment: ${reason}`;
 }

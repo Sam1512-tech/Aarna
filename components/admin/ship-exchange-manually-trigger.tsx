@@ -63,9 +63,9 @@ export function ShipExchangeManuallyTrigger({ returnId }: { returnId: string }) 
         Record a manual shipment
       </p>
       <p className="mt-1 text-xs leading-5 text-charcoal/60">
-        For a replacement already sent outside Delhivery — a local courier
-        for an in-city order, or handed over in person. This only records
-        it; it doesn&apos;t book anything.
+        For a replacement already sent outside Delhivery — with another
+        courier, or handed over in person. This only records it; it
+        doesn&apos;t book anything.
       </p>
       <div className="mt-3 grid gap-2 sm:grid-cols-2">
         <input

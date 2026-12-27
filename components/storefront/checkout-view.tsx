@@ -16,6 +16,12 @@ import { clearStoredCoupon, getStoredCoupon } from "@/lib/cart/coupon-storage";
 import { COD_CONVENIENCE_FEE_PAISE } from "@/lib/checkout/cod";
 import { fetchIndiaPostal } from "@/lib/checkout/india-postal";
 import { PAYMENT_MAY_STILL_ARRIVE } from "@/lib/checkout/messages";
+import {
+  CHECKING_PINCODE,
+  pincodeMessage,
+  pincodeStatus as readPincode,
+  type PincodeStatus,
+} from "@/lib/checkout/pincode-status";
 import { clearCheckoutDraft, openingAddress, readCheckoutDraft, writeCheckoutDraft } from "@/lib/checkout/draft";
 import { INDIA_STATES } from "@/lib/checkout/india-states";
 import type { AddressRow, CartState } from "@/lib/types";
@@ -122,17 +128,7 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
   // The same value for the draft's auto-save, which runs between renders (picking
   // an address sets several fields before React has re-rendered).
   const selectedAddressIdRef = useRef(selectedAddressId);
-  const [pincodeStatus, setPincodeStatus] = useState<
-    null | {
-      serviceable: boolean;
-      checking: boolean;
-      verified: boolean;
-      postalHint: string | null;
-      etaDays?: string;
-      reason?: string;
-      codServiceable?: boolean;
-    }
-  >(null);
+  const [pincodeStatus, setPincodeStatus] = useState<PincodeStatus | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   // They've read PAYMENT_MAY_STILL_ARRIVE, so the next press is their answer.
@@ -149,10 +145,7 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
   // COD-serviceable by Delhivery (a pincode can be prepaid-only) — same
   // never-trust-a-broader-flag-alone reasoning
   // checkPincodeServiceability's own fail-closed defaults follow.
-  const codAvailableForPincode =
-    Boolean(pincodeStatus?.verified) &&
-    Boolean(pincodeStatus?.serviceable) &&
-    pincodeStatus?.codServiceable === true;
+  const codAvailableForPincode = pincodeStatus?.codServiceable === true;
 
   // If the customer had COD selected and then changes to an address where
   // it's not serviceable, silently fall back to prepaid rather than letting
@@ -312,12 +305,7 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
     if (pincode === lastPin.current) return;
     lastPin.current = pincode;
     let cancelled = false;
-    setPincodeStatus({
-      serviceable: false,
-      checking: true,
-      verified: false,
-      postalHint: null,
-    });
+    setPincodeStatus(CHECKING_PINCODE);
     const t = window.setTimeout(async () => {
       const [postal, delhivery] = await Promise.all([
         fetchIndiaPostal(pincode),
@@ -325,12 +313,7 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
         // (network blip, cold start, etc.) — checkPincodeServiceability's own
         // try/catch already absorbs every real Delhivery-API failure and
         // fails open, so this call only ever rejects on something outside
-        // Delhivery's answer. Failing this to `serviceable: false` (as this
-        // used to) is indistinguishable in the UI from Delhivery genuinely
-        // saying no, and intermittently rejects valid pincodes on nothing
-        // more than a transient network hiccup — same class of bug as the
-        // postal-lookup masking fixed above, just on the Delhivery call.
-        // Fail open instead, and log so a real recurrence is visible.
+        // Delhivery's answer. Fail open, and log so a real recurrence is visible.
         checkPincodeServiceability(pincode).catch((err) => {
           console.error(
             "[checkout] pincode serviceability call failed (network/transport error, not a Delhivery answer):",
@@ -345,62 +328,17 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
       ]);
       if (cancelled) return;
 
-      // Postal API confirmed this pincode doesn't exist — hard block.
-      if (postal.status === "not_found") {
-        setPincodeStatus({
-          serviceable: false,
-          checking: false,
-          verified: false,
-          postalHint: null,
-          reason: "This pincode isn't in the postal database",
-        });
-        return;
-      }
-
-      // Postal lookup failed (timeout/5xx/blocked) — don't penalize the
-      // customer for a third-party API hiccup. Skip auto-fill and defer to
-      // Delhivery's own serviceability check: if Delhivery confirms it ships
-      // here, treat the pincode as verified (no postal-district hint, but no
-      // scary "couldn't verify" message and no submit block either) — only
-      // stay unverified/blocked if Delhivery itself says it can't deliver.
-      if (postal.status === "unknown") {
-        setPincodeStatus({
-          serviceable: delhivery.serviceable,
-          checking: false,
-          verified: delhivery.serviceable,
-          postalHint: null,
-          etaDays: delhivery.serviceable
-            ? (delhivery as { etaDays?: string }).etaDays
-            : undefined,
-          reason: delhivery.serviceable
-            ? undefined
-            : "We don't deliver to this pincode yet",
-          codServiceable: (delhivery as { codServiceable?: boolean }).codServiceable ?? false,
-        });
-        return;
-      }
-
       // Auto-fill from the postal record: state is 1:1 with pincode so we
       // always overwrite; city we only fill if empty (users often use a
-      // locality name that differs from the postal district).
-      setValue("state", postal.record.state, { shouldValidate: true });
-      if (!watch("city")?.trim()) {
-        setValue("city", postal.record.district, { shouldValidate: true });
+      // locality name that differs from the postal district). Nothing to fill
+      // when the lookup failed, and that never stops an order.
+      if (postal.status === "found") {
+        setValue("state", postal.record.state, { shouldValidate: true });
+        if (!watch("city")?.trim()) {
+          setValue("city", postal.record.district, { shouldValidate: true });
+        }
       }
-
-      setPincodeStatus({
-        serviceable: delhivery.serviceable,
-        checking: false,
-        verified: true,
-        postalHint: `${postal.record.district}, ${postal.record.state}`,
-        etaDays: delhivery.serviceable
-          ? (delhivery as { etaDays?: string }).etaDays
-          : undefined,
-        reason: delhivery.serviceable
-          ? undefined
-          : "We don't deliver to this pincode yet",
-        codServiceable: (delhivery as { codServiceable?: boolean }).codServiceable ?? false,
-      });
+      setPincodeStatus(readPincode(postal, delhivery));
     }, 350);
     return () => {
       cancelled = true;
@@ -409,10 +347,9 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
   }, [pincode, setValue, watch]);
 
   // Simple "has something been typed" check — deliberately not format
-  // validation (see REQUIRED_FIELDS' comment at the top of the file). The
-  // pincode's own serviceability — a real "can we deliver here" check, not a
-  // format check — still separately gates the button below via
-  // pincodeStatus; this only covers "did the customer fill in the box."
+  // validation (see REQUIRED_FIELDS' comment at the top of the file). Whether
+  // the pincode exists separately gates the button below via pincodeStatus;
+  // this only covers "did the customer fill in the box."
   const watchedRequiredFields = watch(REQUIRED_FIELDS);
   const allRequiredFieldsFilled = watchedRequiredFields.every(
     (v) => typeof v === "string" && v.trim().length > 0,
@@ -536,41 +473,17 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
     // direct API calls happening client-side, right here, before that.
     const trimmedPincode = data.pincode.trim();
     try {
-      // Belt-and-braces: at submit time, re-verify the pincode is REAL AND
-      // serviceable in case the debounced check hasn't landed or the user
-      // bypassed the disabled state. We never trust client gating for
-      // something that would let a gibberish/unfulfillable order through.
+      // Belt-and-braces: at submit time, check again that the pincode exists, in
+      // case the debounced check hasn't landed or the user bypassed the disabled
+      // state. Whether Delhivery delivers there doesn't stop the order.
       const [postal, gate] = await Promise.all([
         fetchIndiaPostal(trimmedPincode),
         checkPincodeServiceability(trimmedPincode),
       ]);
-      if (postal.status === "not_found") {
-        setPincodeStatus({
-          serviceable: false,
-          checking: false,
-          verified: false,
-          postalHint: null,
-          reason: "This pincode isn't in the postal database",
-        });
+      const now = readPincode(postal, gate);
+      if (now.notFound) {
+        setPincodeStatus(now);
         throw new FormMessage("Please enter a valid Indian pincode.");
-      }
-      // postal.status === "unknown" (lookup failed) falls through and defers
-      // to Delhivery's own serviceability check, same as the debounced check.
-      if (!gate.serviceable) {
-        setPincodeStatus({
-          serviceable: false,
-          checking: false,
-          verified: postal.status === "found",
-          postalHint:
-            postal.status === "found"
-              ? `${postal.record.district}, ${postal.record.state}`
-              : null,
-          reason: "We don't deliver to this pincode yet",
-          codServiceable: gate.codServiceable,
-        });
-        throw new FormMessage(
-          "Sorry — we don't deliver to that pincode yet.",
-        );
       }
 
       // Same never-trust-client-gating reasoning, specifically for COD: the
@@ -578,18 +491,8 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
       // customer picked COD right before the pincode finished re-verifying).
       // initCheckout re-checks this again server-side regardless — this is
       // just a friendlier client-side error than a round-tripped ActionError.
-      if (paymentMethod === "cod" && !gate.codServiceable) {
-        setPincodeStatus({
-          serviceable: gate.serviceable,
-          checking: false,
-          verified: true,
-          postalHint:
-            postal.status === "found"
-              ? `${postal.record.district}, ${postal.record.state}`
-              : null,
-          etaDays: gate.etaDays,
-          codServiceable: false,
-        });
+      if (paymentMethod === "cod" && !now.codServiceable) {
+        setPincodeStatus(now);
         setPaymentMethod("prepaid");
         throw new FormMessage(
           "Cash on Delivery isn't available for this pincode — switched you to online payment.",
@@ -735,7 +638,7 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
             <fieldset className="space-y-5">
               <div className="flex items-center gap-3">
                 <Legend>Shipping address</Legend>
-                {pincodeStatus?.verified && pincodeStatus.serviceable ? (
+                {pincodeStatus?.verified ? (
                   <span className="inline-flex items-center gap-1 rounded-full border border-cocoa/30 bg-cocoa/6 px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.14em] text-cocoa">
                     <Check className="h-2.5 w-2.5" aria-hidden="true" />
                     verified
@@ -814,28 +717,12 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
                     className={`mt-2 text-xs tracking-wide ${
                       pincodeStatus.checking
                         ? "text-charcoal/55"
-                        : pincodeStatus.verified && pincodeStatus.serviceable
+                        : pincodeStatus.verified
                           ? "text-cocoa"
                           : "text-burnt-red"
                     }`}
                   >
-                    {pincodeStatus.checking
-                      ? "Verifying address…"
-                      : !pincodeStatus.verified
-                        ? (pincodeStatus.reason ??
-                          "We couldn't verify this pincode")
-                        : !pincodeStatus.serviceable
-                          ? (pincodeStatus.reason ??
-                            "Sorry, we don't deliver here yet")
-                          : `✓ Verified${
-                              pincodeStatus.postalHint
-                                ? ` · ${pincodeStatus.postalHint}`
-                                : ""
-                            }${
-                              pincodeStatus.etaDays
-                                ? ` · Delivery in ${pincodeStatus.etaDays} days`
-                                : ""
-                            }`}
+                    {pincodeMessage(pincodeStatus)}
                   </p>
                 ) : null}
               </div>
@@ -874,7 +761,7 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
                   hint={
                     codAvailableForPincode
                       ? "Pay in cash when your order arrives"
-                      : pincodeStatus?.verified && pincodeStatus.serviceable
+                      : pincodeStatus && !pincodeStatus.checking && !pincodeStatus.notFound
                         ? "Not available for this pincode"
                         : "Verify your pincode above to check availability"
                   }
@@ -895,8 +782,7 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
                   !allRequiredFieldsFilled ||
                   !pincodeStatus ||
                   pincodeStatus.checking ||
-                  !pincodeStatus.verified ||
-                  !pincodeStatus.serviceable ||
+                  pincodeStatus.notFound ||
                   (paymentMethod === "cod" && !codAvailableForPincode)
                 }
                 className="group/cta flex min-h-[60px] w-full items-center justify-center rounded-2xl bg-maroon px-6 shadow-[0_18px_40px_rgba(74,31,31,0.22)] transition duration-700 hover:bg-maroon/90 hover:shadow-[0_22px_52px_rgba(74,31,31,0.3)] disabled:opacity-50 disabled:hover:bg-maroon disabled:hover:shadow-[0_18px_40px_rgba(74,31,31,0.22)]"

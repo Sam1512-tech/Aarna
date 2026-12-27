@@ -111,6 +111,16 @@ export function isCourierName(awb: string): boolean {
   return !/\d/.test(awb);
 }
 
+/**
+ * True when Delhivery is carrying the order under this number, so its updates
+ * reach the site by themselves. Its numbers are digits only. Anything else is an
+ * order sent another way (another courier's number typed as the AWB included),
+ * one without a number, or a booking that never got its AWB ("PENDING").
+ */
+export function isDelhiveryWaybill(awb: string | null): boolean {
+  return awb !== null && /^\d+$/.test(awb);
+}
+
 /** The value saved for a shipment sent outside Delhivery: `MANUAL:Porter · ORD-9921`. */
 export function manualShipmentReference(carrier: string, trackingReference = ""): string {
   return MANUAL_SHIPMENT_PREFIX + manualShipmentText(carrier, trackingReference);

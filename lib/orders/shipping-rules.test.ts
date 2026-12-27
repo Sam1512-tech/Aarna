@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { isManualShipmentRef } from "@/lib/returns/manual-shipment";
 import {
   AWB_MAX_LENGTH,
+  isDelhiveryWaybill,
   manualShipmentProblem,
   manualShipmentReference,
   whyNoNewShipment,
@@ -71,4 +72,17 @@ describe("a shipment recorded by hand", () => {
   it("needs a carrier", () => {
     expect(manualShipmentProblem("  ", "ORD-1")).toContain("required");
   });
+});
+
+it.each([
+  ["1234567890123", true],
+  ["MANUAL:India Post · EK123", false],
+  ["Porter ORD-9921", false],
+  ["EK123456789IN", false],
+  ["porter", false],
+  ["PENDING", false],
+  ["", false],
+  [null, false],
+])("isDelhiveryWaybill(%s) is %s", (awb, expected) => {
+  expect(isDelhiveryWaybill(awb)).toBe(expected);
 });
