@@ -117,8 +117,8 @@ export function cleanConsigneeCity(value: string): string {
 export interface ServiceabilityResult {
   serviceable: boolean; // prepaid serviceable
   prepaid: boolean;
-  // Independent from prepaid serviceability — a pincode can be prepaid-only,
-  // so this must be checked separately before ever offering COD there.
+  // Independent from prepaid serviceability: a pincode can be prepaid-only.
+  // Checkout offers COD everywhere; this is for the admin order page's note.
   codServiceable: boolean;
   pickup: boolean;
   /** Delhivery has this pincode under an embargo — see isEmbargoed. When true,

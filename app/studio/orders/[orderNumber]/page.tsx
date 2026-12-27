@@ -33,16 +33,20 @@ export default async function AdminOrderDetailPage({
     );
   }
 
-  // Orders are taken for any real pincode, so say when Delhivery may refuse this
-  // one. Only while it still has to be shipped; no answer in 3 s means no note.
+  // Orders are taken for any real pincode, Cash on Delivery too, so say when
+  // Delhivery may refuse this one. Only while it still has to be shipped; no
+  // answer in 3 s means no note.
   const pincode = (order.shippingAddress as { pincode?: string } | null)?.pincode;
   const delhiveryMayRefuse =
-    !!pincode &&
-    whyNoNewShipment(order) === null &&
-    (await safeDbRead(
-      checkServiceability(pincode).then((answer) => !answer.serviceable),
-      { timeoutMs: 3000, fallback: false, label: "Delhivery pincode check for an order" },
-    ));
+    pincode && whyNoNewShipment(order) === null
+      ? await safeDbRead(
+          checkServiceability(pincode).then((answer) => {
+            if (!answer.serviceable) return "delivery";
+            return order.paymentMethod === "cod" && !answer.codServiceable ? "cash" : null;
+          }),
+          { timeoutMs: 3000, fallback: null, label: "Delhivery pincode check for an order" },
+        )
+      : null;
 
   return (
     <div>

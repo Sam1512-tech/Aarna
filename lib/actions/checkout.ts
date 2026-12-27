@@ -162,19 +162,6 @@ export async function initCheckout(
     shippingAddress = { ...shippingAddress, state: postal.record.state };
   }
 
-  // 1c. Cash on Delivery pincode gate — never trust the client's own read of
-  // codServiceable (checkPincodeServiceability's own client consumer only
-  // uses it to decide what to *show*). Re-checked here, independently,
-  // before a COD order is ever allowed to be created.
-  if (input.paymentMethod === "cod") {
-    const pincodeCheck = await checkPincodeServiceability(input.shippingAddress.pincode);
-    if (!pincodeCheck.codServiceable) {
-      throw new ActionError(
-        "Cash on Delivery isn't available for this pincode — please choose online payment",
-      );
-    }
-  }
-
   // 2. Apply coupon (re-validate server-side; don't trust client)
   let discount = 0;
   let couponCode: string | null = null;
@@ -598,20 +585,17 @@ function estimatedDeliveryWindow(pincode: string): string {
 
 export async function checkPincodeServiceability(
   pincode: string,
-): Promise<{ serviceable: boolean; etaDays?: string; codServiceable: boolean }> {
+): Promise<{ serviceable: boolean; etaDays?: string }> {
   // Basic Indian pincode validation — 6 digits
   if (!/^\d{6}$/.test(pincode)) {
-    return { serviceable: false, codServiceable: false };
+    return { serviceable: false };
   }
 
   // Pre-KYC: if the Delhivery token isn't set yet, stay optimistic so Vismaya's
   // checkout UI keeps working. Once DELHIVERY_API_TOKEN is configured this hits
-  // the real pincode serviceability API. COD stays false here (fail closed —
-  // without a real answer from Delhivery, offering COD would be a guess, and
-  // silently letting a customer choose an unserviceable payment method is a
-  // worse failure than just not offering it).
+  // the real pincode serviceability API.
   if (!process.env.DELHIVERY_API_TOKEN) {
-    return { serviceable: true, etaDays: estimatedDeliveryWindow(pincode), codServiceable: false };
+    return { serviceable: true, etaDays: estimatedDeliveryWindow(pincode) };
   }
 
   try {
@@ -621,18 +605,16 @@ export async function checkPincodeServiceability(
     // logs alone instead of guessing whether Delhivery said no or something
     // upstream of Delhivery's answer went wrong.
     console.log(`[checkout] Delhivery serviceability for ${pincode}:`, result);
-    // `serviceable` is whether Delhivery delivers there. Checkout takes the
-    // order either way (lib/checkout/pincode-status.ts); only COD needs a yes,
-    // from codServiceable, which is independent: a pincode can be prepaid-only.
+    // Whether Delhivery delivers there. Checkout takes the order either way
+    // (lib/checkout/pincode-status.ts).
     return {
       serviceable: result.serviceable,
       etaDays: result.serviceable ? estimatedDeliveryWindow(pincode) : undefined,
-      codServiceable: result.codServiceable,
     };
   } catch (err) {
     console.error(`[checkout] Delhivery serviceability call failed for ${pincode}:`, err);
-    // Don't block checkout on a logistics-API hiccup — but COD stays false,
-    // same fail-closed reasoning as the pre-KYC branch above.
-    return { serviceable: true, etaDays: estimatedDeliveryWindow(pincode), codServiceable: false };
+    // Not known, so not said: no number of days, and this doesn't confirm that
+    // the pincode exists. It never blocks checkout.
+    return { serviceable: false };
   }
 }

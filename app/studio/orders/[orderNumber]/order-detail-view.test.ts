@@ -35,7 +35,7 @@ const PAID = {
   creditNotes: [],
 } as unknown as Order;
 
-const page = (over: Partial<Order>, delhiveryMayRefuse?: boolean) =>
+const page = (over: Partial<Order>, delhiveryMayRefuse?: "delivery" | "cash") =>
   renderToStaticMarkup(createElement(OrderDetailView, { order: { ...PAID, ...over }, delhiveryMayRefuse }));
 
 const REFUND_DUE = "₹2,148 was paid and still has to be refunded in Razorpay.";
@@ -60,12 +60,22 @@ it("asks for the cash only while it is due", () => {
   const cod = (over: Partial<Order>) => page({ paymentMethod: "cod", fulfillmentStatus: "delivered", ...over });
   const DUE = "marked as collected. Press this once you have it.";
   const AUTOMATIC = "own delivered update also marks it";
-  expect(cod({ paymentStatus: "cod_pending", awbNumber: "WB1" })).toContain(DUE);
-  expect(cod({ paymentStatus: "cod_pending", awbNumber: "WB1" })).toContain(AUTOMATIC);
+  expect(cod({ paymentStatus: "cod_pending", awbNumber: "1234567890123" })).toContain(DUE);
+  expect(cod({ paymentStatus: "cod_pending", awbNumber: "1234567890123" })).toContain(AUTOMATIC);
   // Nothing reports a delivery Delhivery didn't make.
   expect(cod({ paymentStatus: "cod_pending", awbNumber: "MANUAL:Porter" })).not.toContain(AUTOMATIC);
+  expect(cod({ paymentStatus: "cod_pending", awbNumber: "EK123456789IN" })).not.toContain(AUTOMATIC);
   expect(cod({ paymentStatus: "cod_pending", awbNumber: null })).not.toContain(AUTOMATIC);
-  expect(cod({ paymentStatus: "partially_refunded", awbNumber: "WB1" })).not.toContain(DUE);
+  expect(cod({ paymentStatus: "partially_refunded", awbNumber: "1234567890123" })).not.toContain(DUE);
+});
+
+it("says how the cash gets marked on a parcel still on its way", () => {
+  const onItsWay = (awbNumber: string) =>
+    page({ paymentMethod: "cod", paymentStatus: "cod_pending", fulfillmentStatus: "shipped", awbNumber });
+  const AUTOMATIC = "Confirms automatically once Delhivery reports";
+  expect(onItsWay("1234567890123")).toContain(AUTOMATIC);
+  expect(onItsWay("MANUAL:Porter")).not.toContain(AUTOMATIC);
+  expect(onItsWay("MANUAL:Porter")).toContain("Set the order to delivered once it has arrived");
 });
 
 it("offers the confirmation email again only while the order stands", () => {
@@ -86,14 +96,26 @@ it("only offers to attach an AWB where that would be accepted", () => {
 it("says to try Delhivery once, or ship another way, where it may refuse the pincode", () => {
   const NOTE = "Delhivery may not deliver to pincode 682555";
   const shippingAddress = { pincode: "682555" };
-  const html = page({ shippingAddress }, true);
+  const html = page({ shippingAddress }, "delivery");
   expect(html).toContain(NOTE);
   // Both ways it names are there to press.
   expect(html).toContain("create shipment</button>");
   expect(html).toContain("Shipped a different way?</button>");
   expect(page({ shippingAddress })).not.toContain(NOTE);
   // Nothing left to advise once it's shipped.
-  expect(page({ shippingAddress, awbNumber: "MANUAL:Porter", fulfillmentStatus: "shipped" }, true)).not.toContain(NOTE);
+  expect(page({ shippingAddress, awbNumber: "MANUAL:Porter", fulfillmentStatus: "shipped" }, "delivery")).not.toContain(NOTE);
+});
+
+it("says what still has to be collected when a Cash on Delivery order may have to go another way", () => {
+  const shippingAddress = { pincode: "682555" };
+  const cod = { shippingAddress, paymentMethod: "cod", paymentStatus: "cod_pending" } as const;
+  const CASH = "₹2,148 still has to be collected from the customer.";
+  expect(page(cod, "cash")).toContain("Delhivery may not collect cash at pincode 682555");
+  expect(page(cod, "cash")).toContain(CASH);
+  expect(page(cod, "delivery")).toContain("Delhivery may not deliver to pincode 682555");
+  expect(page(cod, "delivery")).toContain(CASH);
+  expect(page(cod)).not.toContain(CASH);
+  expect(page({ shippingAddress }, "delivery")).not.toContain("still has to be collected");
 });
 
 it("says that delivered messages the customer, only where it does", () => {

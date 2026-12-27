@@ -2,8 +2,9 @@ import type { PostalLookup } from "./india-postal";
 
 /**
  * What checkout knows about the pincode in the address. Where Delhivery doesn't
- * deliver, the order is still taken and sent another way (client decision, Dec
- * 27, 2026). The customer isn't told; the admin order page is where it's said.
+ * deliver, or doesn't collect cash, the order is still taken, Cash on Delivery
+ * too, and the shop sends it another way (client decision, Dec 27, 2026). The
+ * customer isn't told; the admin order page is where it's said.
  */
 export interface PincodeStatus {
   checking: boolean;
@@ -11,7 +12,6 @@ export interface PincodeStatus {
   notFound: boolean;
   /** India Post knows it, or Delhivery delivers there. */
   verified: boolean;
-  codServiceable: boolean;
   postalHint: string | null;
   etaDays?: string;
 }
@@ -20,13 +20,12 @@ export const CHECKING_PINCODE: PincodeStatus = {
   checking: true,
   notFound: false,
   verified: false,
-  codServiceable: false,
   postalHint: null,
 };
 
 export function pincodeStatus(
   postal: PostalLookup,
-  delhivery: { serviceable: boolean; codServiceable: boolean; etaDays?: string },
+  delhivery: { serviceable: boolean; etaDays?: string },
 ): PincodeStatus {
   if (postal.status === "not_found") {
     return { ...CHECKING_PINCODE, checking: false, notFound: true };
@@ -35,8 +34,6 @@ export function pincodeStatus(
     checking: false,
     notFound: false,
     verified: postal.status === "found" || delhivery.serviceable,
-    // Delhivery is who collects the cash, so never where it doesn't deliver.
-    codServiceable: delhivery.serviceable && delhivery.codServiceable,
     postalHint:
       postal.status === "found" ? `${postal.record.district}, ${postal.record.state}` : null,
     etaDays: delhivery.serviceable ? delhivery.etaDays : undefined,

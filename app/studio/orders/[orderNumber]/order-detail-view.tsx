@@ -111,11 +111,11 @@ function toneForFulfillment(s: FulfillmentStatus) {
 
 export function OrderDetailView({
   order: initial,
-  delhiveryMayRefuse = false,
+  delhiveryMayRefuse = null,
 }: {
   order: Order;
-  /** Delhivery says it doesn't deliver to this order's pincode. */
-  delhiveryMayRefuse?: boolean;
+  /** What Delhivery says it doesn't do at this order's pincode. */
+  delhiveryMayRefuse?: "delivery" | "cash" | null;
 }) {
   const router = useRouter();
   const [order, setOrder] = useState(initial);
@@ -623,10 +623,14 @@ export function OrderDetailView({
           <SectionTitle>Shipment</SectionTitle>
           {delhiveryMayRefuse && canCreateShipment ? (
             <p className="mt-2 text-xs text-burnt-red">
-              Delhivery may not deliver to pincode {shipping?.pincode}. Try
-              &ldquo;create shipment&rdquo; once. If it fails, send the order
-              another way and record it under &ldquo;Shipped a different
-              way?&rdquo; below.
+              Delhivery may not{" "}
+              {delhiveryMayRefuse === "cash" ? "collect cash at" : "deliver to"}{" "}
+              pincode {shipping?.pincode}. Try &ldquo;create shipment&rdquo;
+              once. If it fails, send the order another way and record it under
+              &ldquo;Shipped a different way?&rdquo; below.
+              {cashDue
+                ? ` ${formatINR(order.total)} still has to be collected from the customer.`
+                : null}
             </p>
           ) : null}
           <button
@@ -798,10 +802,12 @@ export function OrderDetailView({
                 : calledOff
                   ? refund.text
                   : order.fulfillmentStatus !== "delivered"
-                    ? "Confirms automatically once Delhivery reports this order delivered. If you set it to delivered yourself, you'll be asked about the cash."
+                    ? order.awbNumber === null || isDelhiveryWaybill(order.awbNumber)
+                      ? "Confirms automatically once Delhivery reports this order delivered. If you set it to delivered yourself, you'll be asked about the cash."
+                      : "Set the order to delivered once it has arrived, and you'll be asked about the cash."
                     : !cashDue
                       ? "The cash was collected. This order has been refunded since, in full or in part."
-                      : `Delivered, but the cash isn't marked as collected. Press this once you have it.${hasRealAwb && !isManualAwb ? " Delhivery's own delivered update also marks it." : ""}`}
+                      : `Delivered, but the cash isn't marked as collected. Press this once you have it.${isDelhiveryWaybill(order.awbNumber) ? " Delhivery's own delivered update also marks it." : ""}`}
             </p>
           </Card>
         ) : null}

@@ -71,8 +71,7 @@ export default function FaqPage() {
             All Indian cards, UPI, netbanking, and popular wallets — processed
             securely through Razorpay. We also offer{" "}
             <span className="font-medium text-maroon">Cash on Delivery</span>{" "}
-            wherever our courier supports it for your pincode, for{" "}
-            {formatINR(COD_CONVENIENCE_FEE_PAISE)} extra.
+            for {formatINR(COD_CONVENIENCE_FEE_PAISE)} extra.
           </p>
         </FaqItem>
 
