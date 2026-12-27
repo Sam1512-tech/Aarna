@@ -78,6 +78,41 @@ it("says how the cash gets marked on a parcel still on its way", () => {
   expect(onItsWay("MANUAL:Porter")).toContain("Set the order to delivered once it has arrived");
 });
 
+it("lets the cash be marked before delivery, and taken back until it's delivered or with Delhivery", () => {
+  const cod = (over: Partial<Order>) => page({ paymentMethod: "cod", paymentStatus: "cod_pending", ...over });
+  const canMark = (over: Partial<Order>) => !cod(over).match(/<button[^>]*>(?:(?!<\/button>).)*mark cash collected/)![0].includes('disabled=""');
+  const UNDO = "Not paid, or money sent back";
+
+  expect(canMark({})).toBe(true);
+  expect(canMark({ fulfillmentStatus: "shipped", awbNumber: "1234567890123" })).toBe(true);
+  expect(canMark({ awbNumber: "PENDING" })).toBe(false);
+  expect(cod({ awbNumber: "PENDING" })).toContain("A shipment is being created for this order, so this can&#x27;t change right now.");
+  expect(canMark({ fulfillmentStatus: "cancelled" })).toBe(false);
+  expect(canMark({ paymentStatus: "paid" })).toBe(false);
+
+  const paid = (over: Partial<Order> = {}) => cod({ paymentStatus: "paid", ...over });
+  expect(paid()).toContain("books it as prepaid");
+  // Stays there: whoever marked it may not have called Delhivery yet.
+  const WITH_DELHIVERY = "ask them to change it to prepaid, or the courier will ask for the cash again. Delhivery is already carrying this order, so it stays paid";
+  expect(paid({ fulfillmentStatus: "shipped", awbNumber: "1234567890123" })).toContain(WITH_DELHIVERY);
+  expect(paid({ fulfillmentStatus: "shipped", awbNumber: "MANUAL:Porter" })).not.toContain("Delhivery has it");
+  expect(paid({ fulfillmentStatus: "delivered", awbNumber: "1234567890123" })).not.toContain("Delhivery has it");
+  expect(paid({ awbNumber: "PENDING" })).toContain("A shipment is being created for this order");
+  expect(paid()).toContain(UNDO);
+  expect(paid({ fulfillmentStatus: "shipped", awbNumber: "MANUAL:Porter" })).toContain(UNDO);
+  expect(paid({ fulfillmentStatus: "shipped", awbNumber: "1234567890123" })).not.toContain(UNDO);
+  expect(paid({ fulfillmentStatus: "delivered" })).not.toContain(UNDO);
+  expect(cod({})).not.toContain(UNDO);
+  expect(page({})).not.toContain(UNDO);
+});
+
+it("says how a cancelled order that was paid before delivery gets cleared", () => {
+  const html = page({ paymentMethod: "cod", fulfillmentStatus: "cancelled" });
+  expect(html).toContain("₹2,148 was paid and still has to be refunded by UPI.");
+  expect(html).toContain("Not paid, or money sent back…");
+  expect(html).not.toContain("goes away once the refund is done");
+});
+
 it("offers the confirmation email again only while the order stands", () => {
   expect(page({})).toMatch(/resend confirmation/i);
   expect(page({ fulfillmentStatus: "cancelled" })).not.toMatch(/resend confirmation/i);

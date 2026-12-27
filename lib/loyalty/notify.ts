@@ -22,9 +22,10 @@ function alertRecipient(): string | null {
  * Call it from exactly the places an order BECOMES counted, after that change
  * is committed:
  *   - prepaid: the payment.captured webhook, after markOrderPaid won
- *   - COD:     Delhivery's "delivered" push (applyDelhiveryStatus), the admin
- *              "cash collected" action (markCodCollected), and an admin's yes to
- *              "Was the cash collected?" (updateOrderFulfillmentStatus)
+ *   - COD:     once it's both paid and delivered: Delhivery's "delivered" push
+ *              (applyDelhiveryStatus), the admin "cash collected" action
+ *              (markCodCollected), or an admin setting it to delivered
+ *              (updateOrderFulfillmentStatus)
  * It's safe to call twice, or for two orders at once: claimFourthOrderAlert
  * keeps the record that makes it one email per customer.
  *

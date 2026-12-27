@@ -12,6 +12,7 @@ import {
   clearShipmentClaim,
   createDelhiveryShipment,
   markCodCollected,
+  undoCodCollected,
   resendOrderConfirmationEmail,
   updateOrderFulfillmentStatus,
 } from "@/lib/actions/admin/orders";
@@ -19,6 +20,7 @@ import { formatINR } from "@/lib/utils";
 import { actionErrorMessage } from "@/lib/action-error";
 import { optimizedImageUrl } from "@/lib/media";
 import { isCalledOff, refundNote } from "@/lib/orders/called-off";
+import { whyCashCantBeMarked, whyCashCantBeUndone } from "@/lib/orders/cod-cash";
 import { isDelhiveryWaybill, whyNoNewShipment, whyNotAttachable } from "@/lib/orders/shipping-rules";
 
 type FulfillmentStatus =
@@ -156,6 +158,7 @@ export function OrderDetailView({
   const [confirmingCancel, setConfirmingCancel] = useState(false);
   const [askingAboutCash, setAskingAboutCash] = useState(false);
   const [confirmingNotBooked, setConfirmingNotBooked] = useState(false);
+  const [confirmingCash, setConfirmingCash] = useState<"paid" | "not paid" | null>(null);
 
   const hasRealAwb = !!order.awbNumber && order.awbNumber !== "PENDING";
   // A manually-recorded shipment (order.ship_manually — e.g. handed to
@@ -314,23 +317,39 @@ export function OrderDetailView({
     announce("Shipment recorded — order moved to shipped.", false, "shipment");
   }
 
-  // Almost always redundant by the time an admin sees this button —
-  // applyDelhiveryStatus already auto-confirms cash collection the moment
-  // Delhivery reports the order delivered (see its own comment). This is
-  // the manual path for the rest: "Not yet" to the question asked when an order
-  // is set to delivered by hand, or a courier mis-scan.
-  const canMarkCodCollected = cashDue && order.fulfillmentStatus === "delivered";
+  // Delhivery's delivered update marks the cash by itself (applyDelhiveryStatus).
+  // This is for the rest: a customer who paid before the parcel arrived, "Not
+  // yet" to the question asked when an order is set to delivered by hand, or a
+  // courier mis-scan.
+  const delivered = order.fulfillmentStatus === "delivered";
+  const cashProblem = whyCashCantBeMarked(order);
+  const canMarkCodCollected = cashProblem === null;
+  const undoProblem = whyCashCantBeUndone(order);
+  const canUndoCash = undoProblem === null;
 
   function handleMarkCodCollected() {
-    if (!canMarkCodCollected) return;
     startTransition(async () => {
       try {
-        await markCodCollected(order.id);
-        setOrder((o) => ({ ...o, paymentStatus: "paid" }));
+        const { awbNumber } = await markCodCollected(order.id);
+        setOrder((o) => ({ ...o, paymentStatus: "paid", awbNumber }));
         announce("Cash collection confirmed — order marked paid.");
       } catch (err) {
         announceError(err, "Couldn't confirm cash collection");
       }
+      setConfirmingCash(null);
+    });
+  }
+
+  function handleUndoCash() {
+    startTransition(async () => {
+      try {
+        await undoCodCollected(order.id);
+        setOrder((o) => ({ ...o, paymentStatus: "cod_pending" }));
+        announce("Order marked as not paid.");
+      } catch (err) {
+        announceError(err, "Couldn't mark it as not paid");
+      }
+      setConfirmingCash(null);
     });
   }
 
@@ -365,7 +384,10 @@ export function OrderDetailView({
             <div className="flex flex-wrap items-center gap-3">
               <StatusPill label="refund due" tone="bad" />
               <p className="text-sm text-charcoal/80">
-                {refund.text} This note goes away once the refund is done.
+                {refund.text}{" "}
+                {order.paymentMethod === "cod"
+                  ? "Once you've sent it, press “not paid, or money sent back” under Cash on Delivery."
+                  : "This note goes away once the refund is done."}
               </p>
             </div>
           </Card>
@@ -789,7 +811,9 @@ export function OrderDetailView({
             <SectionTitle>Cash on Delivery</SectionTitle>
             <button
               type="button"
-              onClick={handleMarkCodCollected}
+              onClick={() =>
+                delivered ? handleMarkCodCollected() : setConfirmingCash("paid")
+              }
               disabled={!canMarkCodCollected || pending}
               className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-full bg-cocoa px-5 py-2.5 text-[11px] font-medium uppercase tracking-[0.18em] text-cream shadow-[0_10px_28px_rgba(140,106,90,0.22)] transition duration-500 hover:bg-cocoa/90 disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -797,18 +821,75 @@ export function OrderDetailView({
               {pending ? "working…" : "mark cash collected"}
             </button>
             <p className="mt-2 text-xs text-charcoal/55">
-              {order.paymentStatus === "paid"
-                ? "Already confirmed — cash collection is marked paid."
+              {order.paymentStatus === "paid" && !calledOff
+                ? delivered
+                  ? "Already confirmed — cash collection is marked paid."
+                  : `Paid before delivery. ${
+                      canCreateShipment
+                        ? "“Create shipment” books it as prepaid, so the courier won't ask for the cash. If you book it in Delhivery's panel, choose prepaid there too."
+                        : isDelhiveryWaybill(order.awbNumber)
+                          ? "If Delhivery has it as Cash on Delivery, ask them to change it to prepaid, or the courier will ask for the cash again."
+                          : ""
+                    } ${undoProblem ?? ""}`
                 : calledOff
                   ? refund.text
-                  : order.fulfillmentStatus !== "delivered"
-                    ? order.awbNumber === null || isDelhiveryWaybill(order.awbNumber)
-                      ? "Confirms automatically once Delhivery reports this order delivered. If you set it to delivered yourself, you'll be asked about the cash."
-                      : "Set the order to delivered once it has arrived, and you'll be asked about the cash."
-                    : !cashDue
-                      ? "The cash was collected. This order has been refunded since, in full or in part."
-                      : `Delivered, but the cash isn't marked as collected. Press this once you have it.${isDelhiveryWaybill(order.awbNumber) ? " Delhivery's own delivered update also marks it." : ""}`}
+                  : cashDue && cashProblem
+                    ? cashProblem
+                    : !delivered
+                      ? order.awbNumber === null || isDelhiveryWaybill(order.awbNumber)
+                        ? "Confirms automatically once Delhivery reports this order delivered. If you set it to delivered yourself, you'll be asked about the cash. Press this only if the customer pays before that."
+                        : "Set the order to delivered once it has arrived, and you'll be asked about the cash. Press this only if the customer pays before that."
+                      : !cashDue
+                        ? "The cash was collected. This order has been refunded since, in full or in part."
+                        : `Delivered, but the cash isn't marked as collected. Press this once you have it.${isDelhiveryWaybill(order.awbNumber) ? " Delhivery's own delivered update also marks it." : ""}`}
             </p>
+            {(confirmingCash === "paid" && canMarkCodCollected) ||
+            (confirmingCash === "not paid" && canUndoCash) ? (
+              <div className="mt-3 rounded-xl border border-cocoa/16 bg-cream px-4 py-4">
+                <p className="text-[10px] font-medium uppercase tracking-[0.16em] text-charcoal/55">
+                  {cashDue ? "Has the customer already paid?" : "Mark it as not paid?"}
+                </p>
+                <p className="mt-1 text-xs leading-5 text-charcoal/60">
+                  {cashDue
+                    ? `Only say yes if you have the ${formatINR(order.total)}. The order is then marked as paid.`
+                    : `Only if it was marked paid by mistake, or you've already sent the ${formatINR(order.total)} back to the customer. This doesn't send any money.${calledOff ? " You can't mark it as paid again after this." : ""}`}
+                </p>
+                {cashDue && isDelhiveryWaybill(order.awbNumber) ? (
+                  <p className="mt-2 text-xs leading-5 text-burnt-red">
+                    This parcel is already with Delhivery. If it was booked as
+                    Cash on Delivery, ask Delhivery to change it to prepaid, or
+                    the courier will ask the customer for the cash again. You
+                    can&apos;t take this back while Delhivery has the parcel.
+                  </p>
+                ) : null}
+                <div className="mt-3 flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={cashDue ? handleMarkCodCollected : handleUndoCash}
+                    disabled={pending}
+                    className="inline-flex items-center gap-2 whitespace-nowrap rounded-2xl bg-cocoa px-5 py-2.5 text-[11px] font-medium uppercase tracking-[0.24em] text-cream shadow-[0_18px_40px_rgba(43,38,35,0.14)] transition duration-500 hover:bg-cocoa/90 disabled:opacity-50"
+                  >
+                    {pending ? "Saving…" : cashDue ? "Yes, paid" : "Not paid"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingCash(null)}
+                    disabled={pending}
+                    className="whitespace-nowrap text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/55 hover:text-cocoa disabled:opacity-50"
+                  >
+                    Go back
+                  </button>
+                </div>
+              </div>
+            ) : canUndoCash ? (
+              <button
+                type="button"
+                onClick={() => setConfirmingCash("not paid")}
+                className="soft-link mt-2 text-[11px] font-medium uppercase tracking-[0.16em] text-charcoal/55"
+              >
+                Not paid, or money sent back…
+              </button>
+            ) : null}
           </Card>
         ) : null}
 

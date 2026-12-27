@@ -36,7 +36,8 @@ export const orderPaymentStatus = pgEnum("order_payment_status", [
   // razorpayOrderId), never touched by releaseExpiredCheckoutHolds /
   // releaseOrderHold / deleteStaleUnpaidOrders (all keyed on
   // "pending"/"failed"), and invisible to getOrderStats's revenue calc
-  // until applyDelhiveryStatus flips it to "paid" on confirmed delivery.
+  // until it becomes "paid": on confirmed delivery (applyDelhiveryStatus), or
+  // when an admin marks the cash as collected, which can be before delivery.
   "cod_pending",
 ]);
 

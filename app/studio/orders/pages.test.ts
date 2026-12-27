@@ -100,6 +100,9 @@ describe("the admin's order page", () => {
       h.checkServiceability.mockResolvedValue({ serviceable: true, codServiceable: false });
       order({ paymentMethod: "cod", paymentStatus: "cod_pending" });
       expect(await adminOrder()).toContain("WARNED: cash");
+      // Paid before delivery: it's booked as prepaid.
+      order({ paymentMethod: "cod" });
+      expect(await adminOrder()).toContain("NOT WARNED");
       order();
       expect(await adminOrder()).toContain("NOT WARNED");
     });

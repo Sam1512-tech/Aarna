@@ -14,6 +14,8 @@ import type { FakeQuery } from "@/lib/test-utils/fake-db";
 const h = vi.hoisted(() => ({
   fake: null as unknown as ReturnType<typeof import("@/lib/test-utils/fake-db").createFakeDb>,
   orders: [] as Record<string, unknown>[],
+  /** How often a coupon was counted as used. */
+  couponUses: 0,
   trackShipment: vi.fn(async (_awb: string) => ({
     ShipmentData: [{ Shipment: { Status: { Status: "Delivered", StatusType: "DL" } } }],
   })),
@@ -56,6 +58,10 @@ const ORDER = {
 const COD = { paymentMethod: "cod", paymentStatus: "cod_pending" };
 
 function answer(q: FakeQuery) {
+  if (q.table === "coupons" && q.op === "update") {
+    h.couponUses += 1;
+    return [{ id: "c1" }];
+  }
   if (q.table !== "orders") return [];
   const id = /"orders"\."id" = '([^']*)'/.exec(q.where)?.[1];
   const awb = /"orders"\."awb_number" = '([^']*)'/.exec(q.where)?.[1];
@@ -80,6 +86,7 @@ function answer(q: FakeQuery) {
 function given(...orders: Record<string, unknown>[]) {
   h.fake = createFakeDb(answer);
   h.orders = orders.map((over) => ({ ...ORDER, ...over }));
+  h.couponUses = 0;
 }
 const delivered = () => applyDelhiveryStatus("WB1", "Delivered", "DL");
 
@@ -130,6 +137,24 @@ describe("applyDelhiveryStatus", () => {
     expect(h.orders[0]).toMatchObject({ paymentStatus: "paid", deliveredAt: new Date("2026-12-20") });
     expect(h.notifyIfFourthOrder).toHaveBeenCalledTimes(1);
     expect(h.notifyWhatsApp).not.toHaveBeenCalled();
+  });
+
+  it("counts an order paid before delivery when it arrives, once", async () => {
+    given({ ...COD, paymentStatus: "paid", couponCode: "AARNA" });
+    await applyDelhiveryStatus("WB1", "Dispatched", "UD");
+    expect(h.notifyIfFourthOrder).not.toHaveBeenCalled();
+    expect(h.couponUses).toBe(0);
+    await delivered();
+    await delivered();
+    expect(h.couponUses).toBe(1);
+    expect(h.orders[0]).toMatchObject({ fulfillmentStatus: "delivered", paymentStatus: "paid" });
+    expect(h.notifyIfFourthOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it("doesn't count a prepaid order again on delivery", async () => {
+    given({});
+    await delivered();
+    expect(h.notifyIfFourthOrder).not.toHaveBeenCalled();
   });
 
   it("moves both orders if an old mistake left one AWB on two", async () => {

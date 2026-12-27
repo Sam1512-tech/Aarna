@@ -16,7 +16,8 @@ interface OrderMoney {
  * What has to happen to the customer's money when an order is called off, in one
  * sentence for the admin. Nothing is refunded automatically: `due` means the
  * money still has to go back. Refunding it in Razorpay changes the payment
- * status (refund webhook), which is what clears it.
+ * status (refund webhook), which is what clears it. A COD order paid before
+ * delivery is cleared by the admin, once the money was sent (undoCodCollected).
  */
 export function refundNote(order: OrderMoney): { due: boolean; text: string } {
   switch (order.paymentStatus) {
@@ -30,7 +31,7 @@ export function refundNote(order: OrderMoney): { due: boolean; text: string } {
     case "partially_refunded":
       return { due: false, text: "Part of the payment has already been refunded. Check Razorpay for the rest." };
     case "cod_pending":
-      return { due: false, text: "It's Cash on Delivery and no cash was collected, so there is nothing to refund." };
+      return { due: false, text: "It's Cash on Delivery and isn't marked as paid. Unless the customer already paid another way, there is nothing to refund." };
     default:
       return { due: false, text: "It was never paid, so there is nothing to refund." };
   }

@@ -34,6 +34,8 @@ function answer(q: FakeQuery): unknown {
     }
     case "execute null":
       if (!q.where.includes("ranked")) return [];
+      // Paid isn't enough for Cash on Delivery: a customer can pay before it arrives.
+      expect(q.where).toContain("(o.payment_method <> 'cod' or o.fulfillment_status = 'delivered')");
       return h.counted.flatMap(([id, at], i) => (i === 3 ? [{ id, qualified_at: at, rn: 4 }] : []));
     case "select message_log":
       expect(q.where).toContain(`"message_log"."template_key" = 'fourth_order_alert'`);

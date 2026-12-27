@@ -25,8 +25,8 @@ export type LoyaltyDb = Pick<typeof db, "execute" | "select">;
  * lists used here); change them together.
  *
  *   counted   = paid / partially refunded, and not cancelled / returned.
- *               A COD order only becomes "paid" on delivery, so "COD counts
- *               once delivered" needs no special case beyond qualified_at.
+ *               A COD order also has to be delivered: a customer can pay for
+ *               one before it arrives.
  *   rank      = the order in which a customer's counted orders started to
  *               count: COD → when delivered, prepaid → when paid (placed_at).
  *               Ties break on id so the ranking is deterministic.
@@ -49,6 +49,7 @@ function rankedCountedOrders(scope: SQL | null): SQL {
       where o.customer_id is not null
         and o.payment_status in (${list(COUNTED_PAYMENT_STATUSES)})
         and o.fulfillment_status not in (${list(UNCOUNTED_FULFILLMENT_STATUSES)})
+        and (o.payment_method <> 'cod' or o.fulfillment_status = 'delivered')
         ${scope ? sql`and ${scope}` : sql``}
     ) q`;
 }

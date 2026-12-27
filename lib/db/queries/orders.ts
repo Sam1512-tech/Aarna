@@ -21,6 +21,7 @@ import { fetchRazorpayOrderStatus } from "@/lib/razorpay";
 import { alertAdminSuspiciousActivity } from "@/lib/security/alert-admin";
 import { mapDelhiveryStatus, trackShipment } from "@/lib/delhivery";
 import { refundNote } from "@/lib/orders/called-off";
+import { codCounts } from "@/lib/orders/cod-cash";
 import { canTransitionFulfillment } from "@/lib/orders/fulfillment-transitions";
 import { notifyWhatsApp, firstNameFromAddress } from "@/lib/whatsapp/notify";
 import { notifyIfFourthOrder } from "@/lib/loyalty/notify";
@@ -1576,22 +1577,23 @@ export async function applyDelhiveryStatus(
       // settlement. The paid-order side effects (coupon usage) hang on it, so
       // it comes from the row this UPDATE really changed. Not only on a new
       // delivery: an admin may have set the order to delivered first, and said
-      // the cash wasn't in yet.
-      let codJustCollected = false;
+      // the cash wasn't in yet. An order paid before it was delivered counts from
+      // its delivery.
+      let codStartsToCount = isNew && codCounts({ ...order, fulfillmentStatus: next });
       if (next === "delivered" && order.paymentMethod === "cod") {
         const flipped = await tx
           .update(orders)
           .set({ paymentStatus: "paid" })
           .where(and(eq(orders.id, order.id), eq(orders.paymentStatus, "cod_pending")))
           .returning({ id: orders.id });
-        codJustCollected = flipped.length > 0;
+        if (flipped.length > 0) codStartsToCount = true;
       }
 
       changes.push({
         order,
         newlyDelivered: isNew && next === "delivered",
         newlyReturned: isNew && next === "returned",
-        codJustCollected,
+        codStartsToCount,
       });
     }
     return { found, changes };
@@ -1614,7 +1616,8 @@ interface DeliveryChange {
   order: OrderRow;
   newlyDelivered: boolean;
   newlyReturned: boolean;
-  codJustCollected: boolean;
+  /** A COD order that is now both paid and delivered, and wasn't before. */
+  codStartsToCount: boolean;
 }
 
 /**
@@ -1635,19 +1638,19 @@ export function sendDeliveredMessage(
 
 /** The messages and coupon counting that follow a delivery status change. */
 function announceDeliveryChange(
-  { order, newlyDelivered, newlyReturned, codJustCollected }: DeliveryChange,
+  { order, newlyDelivered, newlyReturned, codStartsToCount }: DeliveryChange,
   awb: string,
 ): void {
   if (newlyDelivered) {
     after(() => sendDeliveredMessage(order));
   }
 
-  // A COD order only starts to COUNT towards a customer's 4th order now (its
-  // cash was just collected on delivery) — tell the admins if it is the 4th.
+  // A COD order only starts to COUNT towards a customer's 4th order now (it is
+  // delivered and paid) — tell the admins if it is the 4th.
   // Deferred and never-throwing for the same reason as every other side effect
   // here. Next runs these after the whole sweep, so two orders of one customer
   // both see the end result; notifyIfFourthOrder still sends one email.
-  if (codJustCollected) {
+  if (codStartsToCount) {
     after(() => notifyIfFourthOrder(order.id));
   }
 
@@ -1658,7 +1661,7 @@ function announceDeliveryChange(
   // never-collected COD order can't exhaust a coupon's budget. Deferred via
   // after() for the same P99-response-time reason the notifications above
   // are — this must never slow down the webhook's own response to Delhivery.
-  if (codJustCollected && order.couponCode) {
+  if (codStartsToCount && order.couponCode) {
     after(async () => {
       try {
         const counted = await incrementCouponUsage(order.couponCode!);

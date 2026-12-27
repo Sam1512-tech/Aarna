@@ -37,7 +37,7 @@ export function OrderConfirmationView({
   const stillVerifying = !hasDetail || paymentStatus === "pending";
   const isCod = paymentMethod === "cod";
   const paymentMethodLabel = isCod
-    ? `Cash on Delivery${codFee ? ` · pay ₹${(codFee / 100).toLocaleString("en-IN")} extra at delivery` : ""}`
+    ? `Cash on Delivery${codFee && paymentStatus === "cod_pending" ? ` · pay ₹${(codFee / 100).toLocaleString("en-IN")} extra at delivery` : ""}`
     : "Razorpay · secure online payment";
 
   return (

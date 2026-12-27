@@ -77,6 +77,7 @@ import {
   markOrderShippedManually,
   regenerateInvoicePdfBatch,
   resendOrderConfirmationEmail,
+  undoCodCollected,
   updateOrderFulfillmentStatus,
 } from "./orders";
 
@@ -377,14 +378,14 @@ describe("the cash of a Cash on Delivery order", () => {
     expectCounted(1);
   });
 
-  it("is only ever marked on a delivered Cash on Delivery order", async () => {
+  it("isn't marked by any other status, or on an order that isn't Cash on Delivery or was called off", async () => {
     given({ ...OUT, fulfillmentStatus: "shipped" });
     await updateOrderFulfillmentStatus("o1", "out_for_delivery", { cashCollected: true });
     expect(h.order!.paymentStatus).toBe("cod_pending");
-    expect(await refusal(button())).toContain("must be marked delivered");
 
     given({ ...OUT, fulfillmentStatus: "cancelled" });
     expect(await refusal(yes())).toContain("cancelled");
+    expect(await refusal(button())).toContain("Order is cancelled");
     expect(h.order!.paymentStatus).toBe("cod_pending");
 
     for (const paymentStatus of ["partially_refunded", "cod_pending"]) {
@@ -422,6 +423,91 @@ describe("the cash of a Cash on Delivery order", () => {
       "Coupon redeemed past its usage limit",
       "Coupon redeemed past its per-customer limit",
     ]);
+  });
+});
+
+describe("a Cash on Delivery order paid before delivery", () => {
+  const WAITING = { ...COD, couponCode: "AARNA", customerId: "c1" };
+  const counted = () => [vi.mocked(notifyIfFourthOrder).mock.calls.length, h.couponUses];
+
+  it("is paid at once, and counted once, when it's delivered", async () => {
+    given(WAITING);
+    expect(await markCodCollected("o1")).toEqual({ awbNumber: null });
+    expect(h.order).toMatchObject({ paymentStatus: "paid", fulfillmentStatus: "processing" });
+    expectOneLockedTransaction();
+    expect(counted()).toEqual([0, 0]);
+
+    await markOrderShippedManually("o1", { carrier: "Porter" });
+    expect(counted()).toEqual([0, 0]);
+    await updateOrderFulfillmentStatus("o1", "delivered");
+    expect(counted()).toEqual([1, 1]);
+    await updateOrderFulfillmentStatus("o1", "delivered");
+    expect(await refusal(markCodCollected("o1"))).toContain("already confirmed");
+    expect(counted()).toEqual([1, 1]);
+    // The cash was marked once, by the button, and the log says when.
+    const marks = h.logAdminAction.mock.calls.filter(([, action]) => action === "order.mark_cod_collected");
+    expect(marks.map(([, , , , details]) => details)).toEqual([{ orderNumber: "AARNA-1", beforeDelivery: true }]);
+  });
+
+  it("is booked as prepaid, so the courier doesn't ask for the cash again", async () => {
+    given(WAITING);
+    await createDelhiveryShipment("o1");
+    expect(h.createShipment).toHaveBeenLastCalledWith(expect.objectContaining({ paymentMode: "COD", codAmount: 2148 }));
+
+    given(WAITING);
+    await markCodCollected("o1");
+    await createDelhiveryShipment("o1");
+    expect(h.createShipment).toHaveBeenLastCalledWith(
+      expect.objectContaining({ paymentMode: "Prepaid", codAmount: undefined }),
+    );
+  });
+
+  it("can't change while Delhivery is being booked, in either direction", async () => {
+    given({ ...WAITING, awbNumber: "PENDING" });
+    expect(await refusal(markCodCollected("o1"))).toContain("A shipment is being created");
+    expect(h.order!.paymentStatus).toBe("cod_pending");
+    given({ ...WAITING, awbNumber: "PENDING", paymentStatus: "paid" });
+    expect(await refusal(undoCodCollected("o1"))).toContain("A shipment is being created");
+    expect(h.order!.paymentStatus).toBe("paid");
+  });
+
+  it("tells a page opened before the parcel was booked which AWB it has now", async () => {
+    given({ ...WAITING, fulfillmentStatus: "shipped", awbNumber: "1234567890123" });
+    expect(await markCodCollected("o1")).toEqual({ awbNumber: "1234567890123" });
+    expect(h.order!.paymentStatus).toBe("paid");
+  });
+
+  it("can still be marked on a delivered order that was left at PENDING", async () => {
+    given({ ...WAITING, fulfillmentStatus: "delivered", awbNumber: "PENDING" });
+    await markCodCollected("o1");
+    expect(h.order!.paymentStatus).toBe("paid");
+    expect(counted()).toEqual([1, 1]);
+  });
+
+  it.each([
+    ["was marked by mistake", { fulfillmentStatus: "processing" }],
+    ["was cancelled and the money sent back", { fulfillmentStatus: "cancelled" }],
+    ["came back and the money was sent back", { fulfillmentStatus: "returned", awbNumber: "1234567890123" }],
+  ])("can be set back to unpaid when it %s", async (_name, over) => {
+    given({ ...WAITING, paymentStatus: "paid", ...over });
+    await undoCodCollected("o1");
+    expect(h.order).toMatchObject({ paymentStatus: "cod_pending", ...over });
+    expectOneLockedTransaction();
+    expect(counted()).toEqual([0, 0]);
+    expect(h.logAdminAction).toHaveBeenCalledWith("admin-1", "order.undo_cod_collected", "order", "o1", { orderNumber: "AARNA-1" });
+  });
+
+  it.each([
+    ["it was delivered", { fulfillmentStatus: "delivered" }, "stays paid"],
+    ["Delhivery is carrying it", { fulfillmentStatus: "shipped", awbNumber: "1234567890123" }, "already carrying"],
+    ["it isn't paid", { paymentStatus: "cod_pending" }, "isn't marked as paid"],
+    ["it was paid online", { paymentMethod: "prepaid" }, "isn't a Cash on Delivery order"],
+  ])("can't be set back when %s", async (_name, over, why) => {
+    given({ ...WAITING, paymentStatus: "paid", ...over });
+    const before = h.order!.paymentStatus;
+    expect(await refusal(undoCodCollected("o1"))).toContain(why);
+    expect(h.order!.paymentStatus).toBe(before);
+    expect(h.logAdminAction).not.toHaveBeenCalled();
   });
 });
 

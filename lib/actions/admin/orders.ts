@@ -27,6 +27,7 @@ import {
   type FulfillmentStatus,
 } from "@/lib/orders/fulfillment-transitions";
 import { isCalledOff } from "@/lib/orders/called-off";
+import { codCounts, whyCashCantBeMarked, whyCashCantBeUndone } from "@/lib/orders/cod-cash";
 import {
   AWB_MAX_LENGTH,
   isCourierName,
@@ -386,8 +387,10 @@ export async function updateOrderFulfillmentStatus(
     await logAdminAction(admin.id, "order.mark_cod_collected", "order", orderId, {
       orderNumber: updated.orderNumber,
     });
-    await countCollectedOrder(updated);
   }
+  // Paid just now, or before it was delivered. Otherwise it's counted when the
+  // cash comes in.
+  if ((changed || cashMarked) && codCounts(updated)) await countCollectedOrder(updated);
 
   return updated;
 }
@@ -553,6 +556,8 @@ export async function createDelhiveryShipment(orderId: string) {
     pincode: string;
   };
 
+  const collectCash = order.paymentMethod === "cod" && order.paymentStatus === "cod_pending";
+
   let waybill: string;
   try {
     // Total parcel weight = sum of variant weights × quantities (fallback per item)
@@ -590,12 +595,14 @@ export async function createDelhiveryShipment(orderId: string) {
       phone: shipping.phone,
       totalAmount: Math.round(order.total / 100), // Delhivery expects rupees
       weightGrams: Math.max(weightGrams, 100),
-      paymentMode: order.paymentMethod === "cod" ? "COD" : "Prepaid",
+      // A COD order the customer has already paid must not be collected again.
+      // The payment status can't change under this: the claim above only wins
+      // while it's still the one read, and a claimed order refuses a change.
+      paymentMode: collectCash ? "COD" : "Prepaid",
       // order.total already includes codFee (see initCheckout) — the full
       // amount Delhivery's courier collects at the door, not just the
       // merchandise value.
-      codAmount:
-        order.paymentMethod === "cod" ? Math.round(order.total / 100) : undefined,
+      codAmount: collectCash ? Math.round(order.total / 100) : undefined,
     }));
   } catch (err) {
     // It may be booked: keep the claim, so nobody books a second parcel without
@@ -784,9 +791,9 @@ export async function markOrderShippedManually(
 }
 
 /**
- * What follows once an admin has marked a COD order's cash as collected. Call it
- * after that is committed, and only from the call that really changed
- * cod_pending to paid, or the order is counted twice. Never throws.
+ * What follows once a COD order is both paid and delivered (codCounts), whichever
+ * came last. Call it after that is committed, and only from the call that made it
+ * so, or the order is counted twice. Never throws.
  */
 async function countCollectedOrder(order: {
   id: string;
@@ -829,64 +836,81 @@ async function countCollectedOrder(order: {
 }
 
 /**
- * Manual fallback for COD's automatic "cash collected" confirmation
- * (applyDelhiveryStatus, lib/db/queries/orders.ts) —
- * that already flips cod_pending -> paid the moment Delhivery confirms
- * delivery, so this button is redundant in the normal case by the time an
- * admin looks. It exists for an order set to delivered by hand before the cash
- * was in (the order page asks, see updateOrderFulfillmentStatus), a courier
- * mis-scan, or a genuine "the app says X but the money is actually in hand"
- * mismatch a human needs to override.
+ * Marks a COD order's cash as collected. Delhivery's delivered update does this
+ * by itself (applyDelhiveryStatus), so this is for the rest: a customer who paid
+ * before the parcel arrived, an order set to delivered by hand before the cash
+ * was in, or a courier's mis-scan.
  *
- * Race-safe the same way as every other money-transitioning action in this
- * file: a conditional UPDATE whose WHERE clause re-checks both
- * payment_status and fulfillment_status at write time (not from a snapshot
- * read earlier), so a double-click or two admin tabs can't both "win" and
- * double-count the coupon-usage side effect below.
+ * Before delivery it only changes the payment status: createDelhiveryShipment
+ * then books the parcel as prepaid, and the order is counted when it's delivered.
+ *
+ * Returns the AWB as it is now: a page opened before the parcel was booked has to
+ * warn that the courier may still collect the cash.
  */
-export async function markCodCollected(orderId: string): Promise<{ ok: true }> {
+export async function markCodCollected(orderId: string): Promise<{ awbNumber: string | null }> {
   const admin = await requireAdmin();
+  const order = await setCodPayment(orderId, "paid", whyCashCantBeMarked);
 
-  const [order] = await db
-    .select()
-    .from(orders)
-    .where(eq(orders.id, orderId))
-    .limit(1);
-  if (!order) throw new ActionError("Order not found");
-  if (order.paymentMethod !== "cod") {
-    throw new ActionError("This isn't a Cash on Delivery order");
-  }
-
-  const updated = await db
-    .update(orders)
-    .set({ paymentStatus: "paid", updatedAt: new Date() })
-    .where(
-      and(
-        eq(orders.id, orderId),
-        eq(orders.paymentStatus, "cod_pending"),
-        eq(orders.fulfillmentStatus, "delivered"),
-      ),
-    )
-    .returning({ id: orders.id });
-
-  if (updated.length === 0) {
-    throw new ActionError(
-      order.paymentStatus !== "cod_pending"
-        ? "This order's cash collection is already confirmed"
-        : "Order must be marked delivered before cash collection can be confirmed",
-    );
-  }
-
-  await countCollectedOrder(order);
-
-  revalidatePath("/studio/orders");
-  revalidatePath(`/studio/orders/${order.orderNumber}`);
+  if (codCounts(order)) await countCollectedOrder(order);
 
   await logAdminAction(admin.id, "order.mark_cod_collected", "order", orderId, {
     orderNumber: order.orderNumber,
+    ...(order.fulfillmentStatus !== "delivered" && { beforeDelivery: true }),
+  });
+  return { awbNumber: order.awbNumber };
+}
+
+/**
+ * Takes "paid" back from a COD order that hasn't been delivered: it was a wrong
+ * click, or the money was sent back to the customer. Moves no money. Nothing has
+ * to be uncounted, because an order is only counted once it's delivered.
+ */
+export async function undoCodCollected(orderId: string): Promise<{ ok: true }> {
+  const admin = await requireAdmin();
+  const order = await setCodPayment(orderId, "cod_pending", whyCashCantBeUndone);
+
+  await logAdminAction(admin.id, "order.undo_cod_collected", "order", orderId, {
+    orderNumber: order.orderNumber,
+  });
+  return { ok: true };
+}
+
+/** Returns the order as it is after the change. */
+async function setCodPayment(
+  orderId: string,
+  paymentStatus: "paid" | "cod_pending",
+  whyNot: typeof whyCashCantBeMarked,
+) {
+  const updated = await db.transaction(async (tx) => {
+    // Locked, so a second click, a delivered update or a booking that starts at
+    // the same moment waits here, or is seen here, and nothing is counted twice.
+    const [order] = await tx
+      .select({
+        paymentMethod: orders.paymentMethod,
+        paymentStatus: orders.paymentStatus,
+        fulfillmentStatus: orders.fulfillmentStatus,
+        awbNumber: orders.awbNumber,
+      })
+      .from(orders)
+      .where(eq(orders.id, orderId))
+      .limit(1)
+      .for("update");
+    if (!order) throw new ActionError("Order not found");
+    const problem = whyNot(order);
+    if (problem) throw new ActionError(problem);
+
+    const [updated] = await tx
+      .update(orders)
+      .set({ paymentStatus, updatedAt: new Date() })
+      .where(eq(orders.id, orderId))
+      .returning();
+    return updated;
   });
 
-  return { ok: true };
+  revalidatePath("/studio/orders");
+  revalidatePath(`/studio/orders/${updated.orderNumber}`);
+  revalidatePath("/account/orders"); // the customer sees the payment status there
+  return updated;
 }
 
 // ── Invoice ──────────────────────────────────────────────────────────────────
@@ -1122,10 +1146,9 @@ export async function getOrderStats(daysBack: number | null = 30) {
   // portion the customer never got back — understating real kept revenue on
   // every partially-refunded order, not just the refunded slice of it.
   //
-  // A COD order also reaches "paid" here (via applyDelhiveryStatus on
-  // confirmed delivery — see order_payment_status's own comment) even
-  // though that money is cash collected by the courier, never a Razorpay
-  // capture. Split out separately (prepaidRevenue/codRevenue below) rather
+  // A COD order also reaches "paid" here (on confirmed delivery, or when an
+  // admin marks the cash as collected — see order_payment_status's own
+  // comment) even though that money is never a Razorpay capture. Split out separately (prepaidRevenue/codRevenue below) rather
   // than silently folded into one number — found the hard way when this
   // combined total didn't match Razorpay's own dashboard and the gap turned
   // out to be exactly the COD cash total, not a real discrepancy.
