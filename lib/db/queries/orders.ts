@@ -10,7 +10,11 @@ import {
   isInterStateOrder,
 } from "@/lib/invoice/generate";
 import { applyStockMovement } from "@/lib/db/queries/inventory";
-import { MANUAL_SHIPMENT_LIKE } from "@/lib/returns/manual-shipment";
+import { isDelhiveryWaybill } from "@/lib/orders/shipping-rules";
+import {
+  MANUAL_SHIPMENT_LIKE,
+  MANUAL_SHIPMENT_PREFIX,
+} from "@/lib/returns/manual-shipment";
 import { getPaidPerItem, inShareOrder } from "@/lib/returns/paid-amount";
 import { orderRefundStatus, returnShippingFeeKept } from "@/lib/returns/shipping-fee";
 import { fetchRazorpayOrderStatus } from "@/lib/razorpay";
@@ -1452,11 +1456,29 @@ export async function alertStaleShipments(
     return { staleCount: 0, orderNumbers: [] };
   }
 
+  // Without a Delhivery number no update is missing: somebody has to set these
+  // to delivered.
+  const byDelhivery = stale.filter((o) => isDelhiveryWaybill(o.awbNumber));
+  const byHand = stale.filter((o) => !isDelhiveryWaybill(o.awbNumber));
+  const details: string[] = [];
+  if (byDelhivery.length > 0) {
+    details.push(
+      `Placed more than ${staleDays} day(s) ago and still showing as in-transit locally, with no further Delhivery status update since: ${byDelhivery
+        .map((o) => `${o.orderNumber} (AWB ${o.awbNumber}, currently "${o.fulfillmentStatus}")`)
+        .join(", ")}. This almost always means the Delhivery status webhook isn't reaching the app (check the webhook URL and DELHIVERY_WEBHOOK_TOKEN), not that the shipment is genuinely still moving — check each AWB directly on Delhivery's own tracking and correct the status by hand via /studio/orders if it's actually already delivered. If Delhivery has lost one, its tracking says so.`,
+    );
+  }
+  if (byHand.length > 0) {
+    details.push(
+      `Without a Delhivery AWB, so nothing updates them by itself: ${byHand
+        .map((o) => `${o.orderNumber} (${o.awbNumber?.replace(MANUAL_SHIPMENT_PREFIX, "") ?? "no number"})`)
+        .join(", ")}. Once one has arrived, set it to delivered on its page in /studio/orders.`,
+    );
+  }
+
   await alertAdminSuspiciousActivity({
-    event: `${stale.length} order(s) stuck mid-shipment past Delhivery's typical delivery window`,
-    detail: `Placed more than ${staleDays} day(s) ago and still showing as in-transit locally, with no further Delhivery status update since: ${stale
-      .map((o) => `${o.orderNumber} (AWB ${o.awbNumber ?? "none"}, currently "${o.fulfillmentStatus}")`)
-      .join(", ")}. This almost always means the Delhivery status webhook isn't reaching the app (check the webhook URL and DELHIVERY_WEBHOOK_TOKEN), not that the shipment is genuinely still moving — check each AWB directly on Delhivery's own tracking and correct the status by hand via /studio/orders if it's actually already delivered. If Delhivery has lost one, its tracking says so.`,
+    event: `${stale.length} order(s) placed more than ${staleDays} day(s) ago and not delivered yet`,
+    detail: details.join(" "),
   }).catch((err) => {
     console.error("[cleanup-orders] failed to alert admin about stale shipments:", err);
   });
@@ -1595,21 +1617,29 @@ interface DeliveryChange {
   codJustCollected: boolean;
 }
 
+/**
+ * Tells the customer their order has arrived. Call it only from the change that
+ * really made the order delivered, or it goes out twice. Never throws.
+ */
+export function sendDeliveredMessage(
+  order: Pick<OrderRow, "id" | "phone" | "whatsappOptIn" | "shippingAddress" | "orderNumber">,
+): Promise<void> {
+  return notifyWhatsApp({
+    orderId: order.id,
+    phone: order.phone,
+    whatsappOptIn: order.whatsappOptIn,
+    templateKey: "delivered",
+    bodyValues: [firstNameFromAddress(order.shippingAddress), order.orderNumber],
+  });
+}
+
 /** The messages and coupon counting that follow a delivery status change. */
 function announceDeliveryChange(
   { order, newlyDelivered, newlyReturned, codJustCollected }: DeliveryChange,
   awb: string,
 ): void {
   if (newlyDelivered) {
-    after(() =>
-      notifyWhatsApp({
-        orderId: order.id,
-        phone: order.phone,
-        whatsappOptIn: order.whatsappOptIn,
-        templateKey: "delivered",
-        bodyValues: [firstNameFromAddress(order.shippingAddress), order.orderNumber],
-      }),
-    );
+    after(() => sendDeliveredMessage(order));
   }
 
   // A COD order only starts to COUNT towards a customer's 4th order now (its

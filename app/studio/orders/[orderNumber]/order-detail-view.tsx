@@ -19,7 +19,7 @@ import { formatINR } from "@/lib/utils";
 import { actionErrorMessage } from "@/lib/action-error";
 import { optimizedImageUrl } from "@/lib/media";
 import { isCalledOff, refundNote } from "@/lib/orders/called-off";
-import { whyNoNewShipment, whyNotAttachable } from "@/lib/orders/shipping-rules";
+import { isDelhiveryWaybill, whyNoNewShipment, whyNotAttachable } from "@/lib/orders/shipping-rules";
 
 type FulfillmentStatus =
   | "pending"
@@ -109,7 +109,14 @@ function toneForFulfillment(s: FulfillmentStatus) {
   return "muted" as const;
 }
 
-export function OrderDetailView({ order: initial }: { order: Order }) {
+export function OrderDetailView({
+  order: initial,
+  delhiveryMayRefuse = false,
+}: {
+  order: Order;
+  /** Delhivery says it doesn't deliver to this order's pincode. */
+  delhiveryMayRefuse?: boolean;
+}) {
   const router = useRouter();
   const [order, setOrder] = useState(initial);
   // Every refresh of the page brings a new `initial`. Take it over, so what's
@@ -527,6 +534,10 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
               {FORWARD_TRANSITIONS[order.fulfillmentStatus].length === 0
                 ? "This is a final status — nothing to move it to from here."
                 : "Only shows moves that are actually valid from here."}
+              {FORWARD_TRANSITIONS[order.fulfillmentStatus].includes("delivered") &&
+              !isDelhiveryWaybill(order.awbNumber)
+                ? " Setting it to delivered tells the customer on WhatsApp, if they get our updates there."
+                : null}
             </p>
           </label>
           {confirmingCancel &&
@@ -610,6 +621,14 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
 
         <Card>
           <SectionTitle>Shipment</SectionTitle>
+          {delhiveryMayRefuse && canCreateShipment ? (
+            <p className="mt-2 text-xs text-burnt-red">
+              Delhivery may not deliver to pincode {shipping?.pincode}. Try
+              &ldquo;create shipment&rdquo; once. If it fails, send the order
+              another way and record it under &ldquo;Shipped a different
+              way?&rdquo; below.
+            </p>
+          ) : null}
           <button
             type="button"
             onClick={handleCreateShipment}
@@ -744,7 +763,7 @@ export function OrderDetailView({ order: initial }: { order: Order }) {
                     </button>
                   ) : (
                     <p className="mt-1 text-xs text-charcoal/50">
-                      Use this when the shipment was created manually.
+                      Only for a parcel booked in Delhivery&apos;s panel.
                       Auto-advances to shipped when currently processing.
                     </p>
                   )}

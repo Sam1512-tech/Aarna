@@ -35,8 +35,8 @@ const PAID = {
   creditNotes: [],
 } as unknown as Order;
 
-const page = (over: Partial<Order>) =>
-  renderToStaticMarkup(createElement(OrderDetailView, { order: { ...PAID, ...over } }));
+const page = (over: Partial<Order>, delhiveryMayRefuse?: boolean) =>
+  renderToStaticMarkup(createElement(OrderDetailView, { order: { ...PAID, ...over }, delhiveryMayRefuse }));
 
 const REFUND_DUE = "₹2,148 was paid and still has to be refunded in Razorpay.";
 
@@ -81,6 +81,30 @@ it("only offers to attach an AWB where that would be accepted", () => {
   expect(page({ fulfillmentStatus: "cancelled" })).not.toContain(field);
   expect(page({ fulfillmentStatus: "shipped", awbNumber: "WB1" })).toContain("Replace shipment");
   expect(page({ fulfillmentStatus: "delivered", awbNumber: "WB1" })).not.toContain("Replace shipment");
+});
+
+it("says to try Delhivery once, or ship another way, where it may refuse the pincode", () => {
+  const NOTE = "Delhivery may not deliver to pincode 682555";
+  const shippingAddress = { pincode: "682555" };
+  const html = page({ shippingAddress }, true);
+  expect(html).toContain(NOTE);
+  // Both ways it names are there to press.
+  expect(html).toContain("create shipment</button>");
+  expect(html).toContain("Shipped a different way?</button>");
+  expect(page({ shippingAddress })).not.toContain(NOTE);
+  // Nothing left to advise once it's shipped.
+  expect(page({ shippingAddress, awbNumber: "MANUAL:Porter", fulfillmentStatus: "shipped" }, true)).not.toContain(NOTE);
+});
+
+it("says that delivered messages the customer, only where it does", () => {
+  const HINT = "Setting it to delivered tells the customer on WhatsApp";
+  const shipped = (awbNumber: string | null) => page({ fulfillmentStatus: "shipped", awbNumber });
+  expect(shipped("MANUAL:Porter")).toContain(HINT);
+  expect(shipped(null)).toContain(HINT);
+  expect(shipped("1234567890123")).not.toContain(HINT);
+  // Delivered isn't a choice yet, or any more.
+  expect(page({})).not.toContain(HINT);
+  expect(page({ fulfillmentStatus: "delivered", awbNumber: "MANUAL:Porter" })).not.toContain(HINT);
 });
 
 it("sends an order left at PENDING to the AWB field, not to a second shipment", () => {

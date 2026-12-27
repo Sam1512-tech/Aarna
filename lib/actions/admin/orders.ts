@@ -2,6 +2,7 @@
 
 import { and, desc, eq, gte, ilike, inArray, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
+import { after } from "next/server";
 import { db, schema } from "@/lib/db";
 import { requireAdmin } from "@/lib/actions/auth";
 import { UnclearBookingError } from "@/lib/delhivery/unclear-booking";
@@ -11,6 +12,7 @@ import {
   checkCouponPerCustomerOverage,
   incrementCouponUsage,
   releaseOrderHold,
+  sendDeliveredMessage,
 } from "@/lib/db/queries/orders";
 import { getCreditNotesForOrder } from "@/lib/db/queries/credit-notes";
 import { sendEmail } from "@/lib/resend";
@@ -28,6 +30,7 @@ import { isCalledOff } from "@/lib/orders/called-off";
 import {
   AWB_MAX_LENGTH,
   isCourierName,
+  isDelhiveryWaybill,
   manualShipmentProblem,
   manualShipmentReference,
   SHIPMENT_CLAIM_MINUTES,
@@ -363,6 +366,12 @@ export async function updateOrderFulfillmentStatus(
       .returning();
     return { updated, changed, cashMarked };
   });
+
+  // Nobody else tells the customer about a parcel Delhivery isn't carrying.
+  // First, so nothing below can keep it from going out.
+  if (changed && newStatus === "delivered" && !isDelhiveryWaybill(updated.awbNumber)) {
+    after(() => sendDeliveredMessage(updated));
+  }
 
   revalidatePath("/studio/orders");
   revalidatePath(`/studio/orders/${updated.orderNumber}`);

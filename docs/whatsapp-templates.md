@@ -105,7 +105,7 @@ We'd love to see how you style it — tag us @aarna_arpithabhishek 💛
 | {{1}} | Customer first name | Priya |
 | {{2}} | Order number | AARNA-000123 |
 
-**Trigger:** Delhivery webhook, on `DELIVERED` status → `fulfillment_status = "delivered"`.
+**Trigger:** the order becoming `delivered`: from Delhivery's update, or when an admin sets it by hand on an order Delhivery isn't carrying (`updateOrderFulfillmentStatus`).
 
 ---
 

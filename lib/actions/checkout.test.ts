@@ -40,6 +40,7 @@ const h = vi.hoisted(() => ({
   readBackFails: false,
   alerts: [] as Array<{ detail: string }>,
   whatsapps: 0,
+  delhiveryDelivers: true,
   fake: null as unknown as ReturnType<typeof import("@/lib/test-utils/fake-db").createFakeDb>,
 }));
 
@@ -58,7 +59,10 @@ vi.mock("@/lib/razorpay", () => ({
   razorpayApiErrorDetail: () => undefined,
 }));
 vi.mock("@/lib/delhivery", () => ({
-  checkServiceability: async () => ({ serviceable: true, codServiceable: true }),
+  checkServiceability: async () => ({
+    serviceable: h.delhiveryDelivers,
+    codServiceable: h.delhiveryDelivers,
+  }),
 }));
 vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServerClient: async () => ({
@@ -184,9 +188,28 @@ beforeEach(() => {
   h.readBackFails = false;
   h.alerts = [];
   h.whatsapps = 0;
+  h.delhiveryDelivers = true;
   h.fake = createFakeDb(answer);
   vi.spyOn(console, "error").mockImplementation(() => undefined);
   vi.spyOn(console, "log").mockImplementation(() => undefined);
+});
+
+describe("initCheckout — where Delhivery doesn't deliver", () => {
+  beforeEach(() => {
+    h.delhiveryDelivers = false;
+  });
+
+  it("takes an order that's paid online: it's sent with another courier", async () => {
+    await expect(initCheckout(INPUT)).resolves.toMatchObject({ paymentMethod: "prepaid" });
+    expect(orderRow()).toMatchObject({ total: 200000 });
+  });
+
+  it("doesn't take Cash on Delivery: nothing is written", async () => {
+    await expect(initCheckout({ ...INPUT, paymentMethod: "cod" })).rejects.toThrow(
+      /Cash on Delivery isn't available for this pincode/,
+    );
+    expect(orderRow()).toBeUndefined();
+  });
 });
 
 describe("initCheckout — the total the customer saw", () => {

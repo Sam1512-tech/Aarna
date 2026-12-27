@@ -621,8 +621,9 @@ export async function checkPincodeServiceability(
     // logs alone instead of guessing whether Delhivery said no or something
     // upstream of Delhivery's answer went wrong.
     console.log(`[checkout] Delhivery serviceability for ${pincode}:`, result);
-    // prepaid serviceability drives the general "can we ship here" answer;
-    // codServiceable is independent — a pincode can be prepaid-only.
+    // `serviceable` is whether Delhivery delivers there. Checkout takes the
+    // order either way (lib/checkout/pincode-status.ts); only COD needs a yes,
+    // from codServiceable, which is independent: a pincode can be prepaid-only.
     return {
       serviceable: result.serviceable,
       etaDays: result.serviceable ? estimatedDeliveryWindow(pincode) : undefined,

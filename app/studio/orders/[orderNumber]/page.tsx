@@ -2,6 +2,9 @@ import type { Metadata } from "next";
 import { notFound, unstable_rethrow } from "next/navigation";
 import { AdminLoadError, AdminPageHeader } from "@/components/admin/admin-primitives";
 import { getAdminOrderDetail } from "@/lib/actions/admin/orders";
+import { safeDbRead } from "@/lib/db/safe-query";
+import { checkServiceability } from "@/lib/delhivery";
+import { whyNoNewShipment } from "@/lib/orders/shipping-rules";
 import { OrderDetailView } from "./order-detail-view";
 
 export const metadata: Metadata = { title: "Admin · order" };
@@ -30,6 +33,17 @@ export default async function AdminOrderDetailPage({
     );
   }
 
+  // Orders are taken for any real pincode, so say when Delhivery may refuse this
+  // one. Only while it still has to be shipped; no answer in 3 s means no note.
+  const pincode = (order.shippingAddress as { pincode?: string } | null)?.pincode;
+  const delhiveryMayRefuse =
+    !!pincode &&
+    whyNoNewShipment(order) === null &&
+    (await safeDbRead(
+      checkServiceability(pincode).then((answer) => !answer.serviceable),
+      { timeoutMs: 3000, fallback: false, label: "Delhivery pincode check for an order" },
+    ));
+
   return (
     <div>
       <AdminPageHeader
@@ -37,7 +51,7 @@ export default async function AdminOrderDetailPage({
         title={`order ${order.orderNumber}`}
         intro={`placed ${new Date(order.createdAt).toLocaleString("en-IN", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: true, timeZone: "Asia/Kolkata" })} IST`}
       />
-      <OrderDetailView order={order} />
+      <OrderDetailView order={order} delhiveryMayRefuse={delhiveryMayRefuse} />
     </div>
   );
 }

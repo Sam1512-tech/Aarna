@@ -11,6 +11,7 @@ const h = vi.hoisted(() => ({
   getAdminOrders: vi.fn(),
   getAdminOrderDetail: vi.fn(),
   getMyOrders: vi.fn(),
+  checkServiceability: vi.fn(),
 }));
 
 vi.mock("next/navigation", async (original) => ({
@@ -26,7 +27,10 @@ vi.mock("@/lib/actions/admin/orders", () => ({
   getAdminOrderDetail: h.getAdminOrderDetail,
 }));
 vi.mock("./orders-table", () => ({ OrdersTable: () => null }));
-vi.mock("./[orderNumber]/order-detail-view", () => ({ OrderDetailView: () => null }));
+vi.mock("./[orderNumber]/order-detail-view", () => ({
+  OrderDetailView: (p: { delhiveryMayRefuse: boolean }) => (p.delhiveryMayRefuse ? "WARNED" : "NOT WARNED"),
+}));
+vi.mock("@/lib/delhivery", () => ({ checkServiceability: h.checkServiceability }));
 vi.mock("@/lib/actions/account", () => ({ getMyOrders: h.getMyOrders, getMyReturns: async () => [] }));
 vi.mock("@/lib/actions/reviews", () => ({ getReviewableItems: async () => [] }));
 vi.mock("@/components/storefront/rate-product-button", () => ({ RateProductButton: () => null }));
@@ -68,6 +72,62 @@ describe("the admin's order page", () => {
   it("is a real 404 for an order that doesn't exist", async () => {
     h.getAdminOrderDetail.mockResolvedValueOnce(null);
     await expect(adminOrder()).rejects.toThrow("404");
+  });
+
+  describe("asks Delhivery about the pincode of an order still to be shipped", () => {
+    const order = (over = {}) =>
+      h.getAdminOrderDetail.mockResolvedValueOnce({
+        orderNumber: "AARNA-1",
+        createdAt: new Date("2026-12-27T06:00:00Z"),
+        paymentMethod: "prepaid",
+        paymentStatus: "paid",
+        fulfillmentStatus: "processing",
+        awbNumber: null,
+        shippingAddress: { pincode: "682555" },
+        ...over,
+      });
+    beforeEach(() => {
+      h.checkServiceability.mockReset().mockResolvedValue({ serviceable: false });
+    });
+
+    it("warns when it doesn't deliver there", async () => {
+      order();
+      const page = await adminOrder();
+      expect(page).toContain("WARNED");
+      expect(page).not.toContain("NOT WARNED");
+      expect(h.checkServiceability).toHaveBeenCalledWith("682555");
+    });
+
+    it("doesn't when it does", async () => {
+      h.checkServiceability.mockResolvedValue({ serviceable: true });
+      order();
+      expect(await adminOrder()).toContain("NOT WARNED");
+    });
+
+    it.each([
+      ["already has a shipment", { awbNumber: "WB1", fulfillmentStatus: "shipped" }],
+      ["isn't paid", { paymentStatus: "pending" }],
+      ["was cancelled", { fulfillmentStatus: "cancelled" }],
+      ["has no address", { shippingAddress: null }],
+    ])("doesn't ask when the order %s", async (_name, over) => {
+      order(over);
+      expect(await adminOrder()).toContain("NOT WARNED");
+      expect(h.checkServiceability).not.toHaveBeenCalled();
+    });
+
+    it("still opens the order when Delhivery fails or never answers", async () => {
+      h.checkServiceability.mockRejectedValueOnce(new Error("503"));
+      order();
+      expect(await adminOrder()).toContain("NOT WARNED");
+
+      vi.useFakeTimers();
+      h.checkServiceability.mockReturnValueOnce(new Promise(() => {}));
+      order();
+      const page = adminOrder();
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(await page).toContain("NOT WARNED");
+      vi.useRealTimers();
+    });
   });
 });
 
