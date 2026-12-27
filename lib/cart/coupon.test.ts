@@ -79,8 +79,10 @@ describe("priceCoupon", () => {
     expect(await price()).toEqual({ ok: false, message: "Coupon usage limit reached" });
     const everyone = asked.find((q) => q.table === "orders")!;
     expect(everyone.where).toContain("'cod_pending'");
-    // Paid ones are already in usedCount — counting them here would double them.
-    expect(everyone.where).not.toContain("'paid'");
+    // Prepaid ones and delivered paid ones are already in usedCount — counting
+    // them here would double them. One paid before delivery isn't yet.
+    expect(everyone.where).toContain(`"orders"."payment_method" = 'cod'`);
+    expect(everyone.where).toContain(`"orders"."payment_status" = 'paid' and "orders"."fulfillment_status" <> 'delivered'`);
   });
 
   it("a guest isn't counted against anyone", async () => {

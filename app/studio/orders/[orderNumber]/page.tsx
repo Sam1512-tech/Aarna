@@ -42,7 +42,7 @@ export default async function AdminOrderDetailPage({
       ? await safeDbRead(
           checkServiceability(pincode).then((answer) => {
             if (!answer.serviceable) return "delivery";
-            return order.paymentMethod === "cod" && !answer.codServiceable ? "cash" : null;
+            return order.paymentStatus === "cod_pending" && !answer.codServiceable ? "cash" : null;
           }),
           { timeoutMs: 3000, fallback: null, label: "Delhivery pincode check for an order" },
         )

@@ -1,4 +1,4 @@
-import { and, eq, inArray, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
 import { couponEnd, couponStart } from "@/lib/coupons/dates";
 
@@ -13,12 +13,18 @@ export type CouponPrice =
 
 /**
  * An order that has used its coupon up: paid for, or a Cash on Delivery order
- * on its way. COD orders only become "paid" on delivery, so counting paid ones
- * alone let one customer place any number of COD orders on a one-use coupon.
+ * on its way. COD orders mostly become "paid" on delivery, so counting paid ones
+ * alone let one customer place any number of COD orders on a one-use coupon. One
+ * that was paid early is still on its way: usedCount only goes up once a COD
+ * order is delivered too (codCounts in lib/orders/cod-cash.ts).
  */
 const codOnItsWay = and(
-  eq(orders.paymentStatus, "cod_pending"),
+  eq(orders.paymentMethod, "cod"),
   notInArray(orders.fulfillmentStatus, ["cancelled", "returned"]),
+  or(
+    eq(orders.paymentStatus, "cod_pending"),
+    and(eq(orders.paymentStatus, "paid"), ne(orders.fulfillmentStatus, "delivered")),
+  ),
 );
 const couponIsSpent = or(
   inArray(orders.paymentStatus, ["paid", "partially_refunded", "refunded"]),
@@ -61,7 +67,7 @@ export async function priceCoupon(
   }
 
   if (c.usageLimit !== null) {
-    // usedCount goes up when money arrives; COD orders on their way aren't in it.
+    // usedCount goes up when an order counts; COD orders on their way aren't in it.
     const [onTheWay] = await exec
       .select({ count: sql<number>`count(*)::int` })
       .from(orders)

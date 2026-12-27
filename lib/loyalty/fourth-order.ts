@@ -6,8 +6,8 @@
  *
  * What counts as an order (client decision):
  *   - prepaid: once paid                      → payment_status paid / partially_refunded
- *   - COD:     only once it was delivered     → a COD order only becomes "paid"
- *                                               on delivery (cash collected)
+ *   - COD:     only once it was delivered     → paid AND delivered (a customer
+ *                                               can pay before it arrives)
  *   - never:   cancelled, returned (RTO), fully refunded, failed, unpaid
  *
  * A customer's orders are ranked in the order they started to count; the one
