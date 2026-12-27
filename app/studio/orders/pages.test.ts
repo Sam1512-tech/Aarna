@@ -28,7 +28,7 @@ vi.mock("@/lib/actions/admin/orders", () => ({
 }));
 vi.mock("./orders-table", () => ({ OrdersTable: () => null }));
 vi.mock("./[orderNumber]/order-detail-view", () => ({
-  OrderDetailView: (p: { delhiveryMayRefuse: boolean }) => (p.delhiveryMayRefuse ? "WARNED" : "NOT WARNED"),
+  OrderDetailView: (p: { delhiveryMayRefuse: string | null }) => (p.delhiveryMayRefuse ? `WARNED: ${p.delhiveryMayRefuse}` : "NOT WARNED"),
 }));
 vi.mock("@/lib/delhivery", () => ({ checkServiceability: h.checkServiceability }));
 vi.mock("@/lib/actions/account", () => ({ getMyOrders: h.getMyOrders, getMyReturns: async () => [] }));
@@ -92,15 +92,21 @@ describe("the admin's order page", () => {
 
     it("warns when it doesn't deliver there", async () => {
       order();
-      const page = await adminOrder();
-      expect(page).toContain("WARNED");
-      expect(page).not.toContain("NOT WARNED");
+      expect(await adminOrder()).toContain("WARNED: delivery");
       expect(h.checkServiceability).toHaveBeenCalledWith("682555");
     });
 
-    it("doesn't when it does", async () => {
-      h.checkServiceability.mockResolvedValue({ serviceable: true });
+    it("warns when it delivers but doesn't collect cash, only for Cash on Delivery", async () => {
+      h.checkServiceability.mockResolvedValue({ serviceable: true, codServiceable: false });
+      order({ paymentMethod: "cod", paymentStatus: "cod_pending" });
+      expect(await adminOrder()).toContain("WARNED: cash");
       order();
+      expect(await adminOrder()).toContain("NOT WARNED");
+    });
+
+    it("doesn't when it does both", async () => {
+      h.checkServiceability.mockResolvedValue({ serviceable: true, codServiceable: true });
+      order({ paymentMethod: "cod", paymentStatus: "cod_pending" });
       expect(await adminOrder()).toContain("NOT WARNED");
     });
 

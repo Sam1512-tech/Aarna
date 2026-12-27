@@ -141,23 +141,6 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
   const [phoneError, setPhoneError] = useState<string | null>(null);
   const [paymentMethod, setPaymentMethod] = useState<"prepaid" | "cod">("prepaid");
 
-  // COD is only actually selectable once the entered pincode is confirmed
-  // COD-serviceable by Delhivery (a pincode can be prepaid-only) — same
-  // never-trust-a-broader-flag-alone reasoning
-  // checkPincodeServiceability's own fail-closed defaults follow.
-  const codAvailableForPincode = pincodeStatus?.codServiceable === true;
-
-  // If the customer had COD selected and then changes to an address where
-  // it's not serviceable, silently fall back to prepaid rather than letting
-  // a stale selection reach submit (which the server would reject anyway —
-  // this just avoids a confusing round-trip error for something the UI
-  // already knows).
-  useEffect(() => {
-    if (paymentMethod === "cod" && !codAvailableForPincode) {
-      setPaymentMethod("prepaid");
-    }
-  }, [paymentMethod, codAvailableForPincode]);
-
   // Restore a coupon applied on /cart — re-validate rather than trust the
   // stored discount, since stock/cart contents may have changed since. Runs
   // again whenever the bag's value changes or the server refused the order.
@@ -311,19 +294,15 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
         fetchIndiaPostal(pincode),
         // A rejection here means the server-action round-trip itself failed
         // (network blip, cold start, etc.) — checkPincodeServiceability's own
-        // try/catch already absorbs every real Delhivery-API failure and
-        // fails open, so this call only ever rejects on something outside
-        // Delhivery's answer. Fail open, and log so a real recurrence is visible.
+        // try/catch already absorbs every real Delhivery-API failure, so this
+        // call only ever rejects on something outside Delhivery's answer. It
+        // never blocks an order; log it so a real recurrence is visible.
         checkPincodeServiceability(pincode).catch((err) => {
           console.error(
             "[checkout] pincode serviceability call failed (network/transport error, not a Delhivery answer):",
             err,
           );
-          // Fail open on general deliverability (existing behaviour) but
-          // fail closed on COD — same reasoning as
-          // checkPincodeServiceability's own server-side fail-closed
-          // defaults for COD.
-          return { serviceable: true, etaDays: "5", codServiceable: false };
+          return { serviceable: false };
         }),
       ]);
       if (cancelled) return;
@@ -467,36 +446,19 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
     // bug already fixed once for the debounced pincode check above (see the
     // `pincode` const's own comment): without the removed client schema's
     // .trim(), a stray trailing space from mobile autofill would otherwise
-    // reach the postal/Delhivery API calls below untouched. The server's own
+    // reach the postal lookup below untouched. The server's own
     // shippingAddressSchema (lib/checkout/address-schema.ts) already trims
-    // every field before validating, so this is only needed for the two
-    // direct API calls happening client-side, right here, before that.
+    // every field before validating, so this is only needed for the direct
+    // API call happening client-side, right here, before that.
     const trimmedPincode = data.pincode.trim();
     try {
       // Belt-and-braces: at submit time, check again that the pincode exists, in
       // case the debounced check hasn't landed or the user bypassed the disabled
       // state. Whether Delhivery delivers there doesn't stop the order.
-      const [postal, gate] = await Promise.all([
-        fetchIndiaPostal(trimmedPincode),
-        checkPincodeServiceability(trimmedPincode),
-      ]);
-      const now = readPincode(postal, gate);
-      if (now.notFound) {
-        setPincodeStatus(now);
+      const postal = await fetchIndiaPostal(trimmedPincode);
+      if (postal.status === "not_found") {
+        setPincodeStatus(readPincode(postal, { serviceable: false }));
         throw new FormMessage("Please enter a valid Indian pincode.");
-      }
-
-      // Same never-trust-client-gating reasoning, specifically for COD: the
-      // debounced check above may be stale (address edited fast, or the
-      // customer picked COD right before the pincode finished re-verifying).
-      // initCheckout re-checks this again server-side regardless — this is
-      // just a friendlier client-side error than a round-tripped ActionError.
-      if (paymentMethod === "cod" && !now.codServiceable) {
-        setPincodeStatus(now);
-        setPaymentMethod("prepaid");
-        throw new FormMessage(
-          "Cash on Delivery isn't available for this pincode — switched you to online payment.",
-        );
       }
 
       const shippingAddress = {
@@ -758,15 +720,8 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
                 <PaymentOption
                   icon={<Banknote className="h-3.5 w-3.5" aria-hidden="true" />}
                   label={`Cash on Delivery · pay ${formatINR(COD_CONVENIENCE_FEE_PAISE)} extra`}
-                  hint={
-                    codAvailableForPincode
-                      ? "Pay in cash when your order arrives"
-                      : pincodeStatus && !pincodeStatus.checking && !pincodeStatus.notFound
-                        ? "Not available for this pincode"
-                        : "Verify your pincode above to check availability"
-                  }
+                  hint="Pay in cash when your order arrives"
                   selected={paymentMethod === "cod"}
-                  disabled={!codAvailableForPincode}
                   onSelect={() => setPaymentMethod("cod")}
                 />
               </div>
@@ -782,8 +737,7 @@ export function CheckoutView({ cart, customerId, prefill, addresses }: CheckoutV
                   !allRequiredFieldsFilled ||
                   !pincodeStatus ||
                   pincodeStatus.checking ||
-                  pincodeStatus.notFound ||
-                  (paymentMethod === "cod" && !codAvailableForPincode)
+                  pincodeStatus.notFound
                 }
                 className="group/cta flex min-h-[60px] w-full items-center justify-center rounded-2xl bg-maroon px-6 shadow-[0_18px_40px_rgba(74,31,31,0.22)] transition duration-700 hover:bg-maroon/90 hover:shadow-[0_22px_52px_rgba(74,31,31,0.3)] disabled:opacity-50 disabled:hover:bg-maroon disabled:hover:shadow-[0_18px_40px_rgba(74,31,31,0.22)]"
               >
@@ -912,14 +866,12 @@ function PaymentOption({
   label,
   hint,
   selected,
-  disabled,
   onSelect,
 }: {
   icon: React.ReactNode;
   label: string;
   hint?: string;
   selected: boolean;
-  disabled?: boolean;
   onSelect: () => void;
 }) {
   return (
@@ -927,19 +879,16 @@ function PaymentOption({
       type="button"
       role="radio"
       aria-checked={selected}
-      disabled={disabled}
       onClick={onSelect}
       className={`flex w-full items-start gap-3 rounded-2xl border px-4 py-3.5 text-left transition duration-500 ${
-        disabled
-          ? "cursor-not-allowed border-cocoa/10 opacity-50"
-          : selected
-            ? "border-cocoa bg-cocoa/6"
-            : "border-cocoa/18 hover:border-cocoa/40"
+        selected
+          ? "border-cocoa bg-cocoa/6"
+          : "border-cocoa/18 hover:border-cocoa/40"
       }`}
     >
       <span
         className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full border ${
-          selected && !disabled
+          selected
             ? "border-cocoa bg-cocoa text-cream"
             : "border-cocoa/30 text-cocoa"
         }`}

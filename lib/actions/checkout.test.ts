@@ -40,7 +40,8 @@ const h = vi.hoisted(() => ({
   readBackFails: false,
   alerts: [] as Array<{ detail: string }>,
   whatsapps: 0,
-  delhiveryDelivers: true,
+  postal: { status: "unknown" },
+  checkServiceability: vi.fn(),
   fake: null as unknown as ReturnType<typeof import("@/lib/test-utils/fake-db").createFakeDb>,
 }));
 
@@ -59,10 +60,7 @@ vi.mock("@/lib/razorpay", () => ({
   razorpayApiErrorDetail: () => undefined,
 }));
 vi.mock("@/lib/delhivery", () => ({
-  checkServiceability: async () => ({
-    serviceable: h.delhiveryDelivers,
-    codServiceable: h.delhiveryDelivers,
-  }),
+  checkServiceability: h.checkServiceability,
 }));
 vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServerClient: async () => ({
@@ -126,7 +124,7 @@ vi.mock("@/lib/whatsapp/notify", () => ({
 vi.mock("@/lib/security/alert-admin", () => ({
   alertAdminSuspiciousActivity: async (a: { detail: string }) => void h.alerts.push(a),
 }));
-vi.mock("@/lib/checkout/india-postal", () => ({ fetchIndiaPostal: async () => ({ status: "unknown" }) }));
+vi.mock("@/lib/checkout/india-postal", () => ({ fetchIndiaPostal: async () => h.postal }));
 vi.mock("@/lib/checkout/abandoned-checkouts", () => ({
   releaseAbandonedCheckouts: async () => {
     h.order.push("release own abandoned");
@@ -136,7 +134,7 @@ vi.mock("@/lib/checkout/abandoned-checkouts", () => ({
 
 import { createFakeDb } from "@/lib/test-utils/fake-db";
 import { PAYMENT_MAY_STILL_ARRIVE } from "@/lib/checkout/messages";
-import { initCheckout, releaseMyCheckoutHold } from "./checkout";
+import { checkPincodeServiceability, initCheckout, releaseMyCheckoutHold } from "./checkout";
 
 function answer(q: FakeQuery) {
   if (q.op === "execute") return q.where.includes("nextval") ? [{ seq: 1500 }] : [];
@@ -188,27 +186,39 @@ beforeEach(() => {
   h.readBackFails = false;
   h.alerts = [];
   h.whatsapps = 0;
-  h.delhiveryDelivers = true;
+  h.postal = { status: "unknown" };
+  h.checkServiceability.mockReset().mockResolvedValue({ serviceable: false, codServiceable: false });
   h.fake = createFakeDb(answer);
   vi.spyOn(console, "error").mockImplementation(() => undefined);
   vi.spyOn(console, "log").mockImplementation(() => undefined);
 });
 
-describe("initCheckout — where Delhivery doesn't deliver", () => {
-  beforeEach(() => {
-    h.delhiveryDelivers = false;
-  });
-
-  it("takes an order that's paid online: it's sent with another courier", async () => {
+describe("initCheckout — which pincodes it takes", () => {
+  it("doesn't ask what Delhivery does there, for either way of paying", async () => {
     await expect(initCheckout(INPUT)).resolves.toMatchObject({ paymentMethod: "prepaid" });
     expect(orderRow()).toMatchObject({ total: 200000 });
+
+    h.fake = createFakeDb(answer);
+    await expect(initCheckout({ ...INPUT, paymentMethod: "cod" })).resolves.toMatchObject({ paymentMethod: "cod" });
+    expect(orderRow()).toMatchObject({ total: 204900, codFee: 4900, paymentStatus: "cod_pending" });
+    expect(h.checkServiceability).not.toHaveBeenCalled();
   });
 
-  it("doesn't take Cash on Delivery: nothing is written", async () => {
-    await expect(initCheckout({ ...INPUT, paymentMethod: "cod" })).rejects.toThrow(
-      /Cash on Delivery isn't available for this pincode/,
-    );
+  it.each(["prepaid", "cod"] as const)("refuses one that doesn't exist (%s): nothing is written", async (paymentMethod) => {
+    h.postal = { status: "not_found" };
+    await expect(initCheckout({ ...INPUT, paymentMethod })).rejects.toThrow(/pincode doesn't appear to be valid/);
     expect(orderRow()).toBeUndefined();
+  });
+});
+
+describe("checkPincodeServiceability", () => {
+  it("promises no number of days, and confirms nothing, when Delhivery can't answer", async () => {
+    vi.stubEnv("DELHIVERY_API_TOKEN", "test");
+    h.checkServiceability.mockResolvedValueOnce({ serviceable: true });
+    expect(await checkPincodeServiceability("560001")).toMatchObject({ serviceable: true, etaDays: expect.any(String) });
+    h.checkServiceability.mockRejectedValueOnce(new Error("503"));
+    expect(await checkPincodeServiceability("560001")).toEqual({ serviceable: false });
+    vi.unstubAllEnvs();
   });
 });
 

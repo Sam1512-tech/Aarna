@@ -6,8 +6,8 @@ const found: PostalLookup = {
   status: "found",
   record: { district: "Leh", state: "Jammu & Kashmir" },
 };
-const delivers = { serviceable: true, codServiceable: true, etaDays: "5" };
-const doesNot = { serviceable: false, codServiceable: false };
+const delivers = { serviceable: true, etaDays: "5" };
+const doesNot = { serviceable: false };
 
 describe("which pincodes an order is taken for", () => {
   it.each([
@@ -19,21 +19,6 @@ describe("which pincodes an order is taken for", () => {
     ["there's no such pincode, whatever Delhivery says", { status: "not_found" }, delivers, true],
   ] as const)("%s", (_name, postal, delhivery, notFound) => {
     expect(pincodeStatus(postal, delhivery).notFound).toBe(notFound);
-  });
-});
-
-describe("Cash on Delivery", () => {
-  it.each([
-    ["where Delhivery collects cash", delivers, true],
-    ["not where it only takes paid parcels", { ...delivers, codServiceable: false }, false],
-    ["not where another courier has to deliver", { serviceable: false, codServiceable: true }, false],
-  ])("%s", (_name, delhivery, cod) => {
-    expect(pincodeStatus(found, delhivery).codServiceable).toBe(cod);
-  });
-
-  it("not for a pincode that doesn't exist, or before we know", () => {
-    expect(pincodeStatus({ status: "not_found" }, delivers).codServiceable).toBe(false);
-    expect(CHECKING_PINCODE.codServiceable).toBe(false);
   });
 });
 
